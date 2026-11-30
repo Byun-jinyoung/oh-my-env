@@ -3,7 +3,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, notify } from "herdr";
+import { isLive, isEnded, resolveStandLabel, collectStandWarnings } from "./stand.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -83,6 +84,7 @@ export default class Agents extends View {
     this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]");
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
+    this.standDiag = { warned: new Map() };
     cx.timer.every(30000, (cx) => cx.notify());
   }
 
@@ -250,26 +252,28 @@ export default class Agents extends View {
     // the root agent now in that tab instead.
     // Judged by the core's program, not agents(): a pane can keep its agent entry after the
     // program is gone (observed: Herdr still showed "pi" over the shell left behind).
-    const live = (addr) => byAddr.get(addr)?.state === "live";
-    const ended = (addr) => {
-      const prog = byAddr.get(addr)?.program;
-      return !live(addr) || prog?.shell === true || prog?.agent === false;
-    };
+    const live = (addr) => isLive(byAddr, addr);
+    const ended = (addr) => isEnded(byAddr, addr);
     const ps = panes();
     const tabOf = new Map(ps.filter((p) => p.terminal).map((p) => [p.terminal, p.tab]));
     this.stand = new Map();
+    const standDiagnostics = [];
+    const seenParents = new Set();
     for (const k of all) {
       const p = k.parent;
-      if (!p || this.stand.has(p)) continue;
-      // `hc label <old main> herdr.stand=<new main>` names the stand-in when the new main is not in
-      // the old one's tab (a remote label omits the "machine/" prefix).
-      const named = byAddr.get(p)?.labels?.["herdr.stand"];
+      if (!p || seenParents.has(p)) continue;
+      seenParents.add(p);
+      // `hc label <old main> herdr.stand=<address|name:<name>>` names the stand-in when the new
+      // main is not in the old one's tab (a remote label omits the "machine/" prefix).
+      const named = String(byAddr.get(p)?.labels?.["herdr.stand"] ?? "").trim();
       if (named) {
-        const to = named.includes("/") ? named : p.slice(0, p.lastIndexOf("/") + 1) + named;
-        if (to !== p && live(to) && !ended(to) && this.listed.has(to)) {
-          this.stand.set(p, to);
-          continue;
+        const resolved = resolveStandLabel(p, named, all, byAddr);
+        if (resolved.diagnostic) standDiagnostics.push(resolved.diagnostic);
+        if (resolved.target && this.listed.has(resolved.target)) {
+          this.stand.set(p, resolved.target);
         }
+        // Explicit herdr.stand fails closed and never falls through to same-tab fallback.
+        continue;
       }
       if (!ended(p)) continue;
       const tab = tabOf.get(p);
@@ -279,6 +283,11 @@ export default class Agents extends View {
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
+    this.standDiag ??= { warned: new Map() };
+    const standWarnings = collectStandWarnings(standDiagnostics, now, this.standDiag);
+    if (!checking()) {
+      for (const w of standWarnings) notify({ title: w.title, body: w.body, level: "warning" });
+    }
     this.track(list, now);
     this.hold(list);
     const byPriority = sort.id === "priority";
