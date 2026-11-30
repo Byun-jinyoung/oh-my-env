@@ -46,8 +46,8 @@ Two distinct paths in `runtimes/herdr-app/bin/agy-app-herdr` operate on remote `
 ## 4. Agreed End Conditions & L2 Decision Record (3/3 Consensus)
 
 - **Agreed end conditions**:
-  - `E1`: Primary evidence explains `t13f` death, `t13w` risk, and current un-nesting (facts vs inferences labeled).
-  - `E2`: L2 3-way consensus covers stand-in death (H2), address churn (H3), and pane-less remote stand-ins (H4) within hard constraints.
+  - `E1`: Primary evidence explains `t13f` replacement/deletion (superseding the earlier prior-death premise), `t13w` risk, and current un-nesting (facts vs inferences labeled).
+  - `E2`: L2 3-way consensus covers stand-in replacement/deletion (H2), address churn (H3), and pane-less remote stand-ins (H4) within hard constraints.
   - `E3`: Scoped fix and tests in `oh-my-env` on a feature branch (one drafts, one reviews; no default-branch commit), checks green.
   - `E4'`: Feature-branch PR opened (no merge) with `docs/` analysis/design/fix records and updated `graft`/`graphify`/`oms graph` scoped strictly to `oh-my-env` (never the vault); post-merge sync to Mac + `lcdd-local`, user confirms Boltz-MRR sidebar, and refresh docs/graphs if anything changed.
   - `E5'`: Regression tests cover (a) H2 — local `up()` never matches, `hc kill`s, or `hc rm`s any remote `machine/...` address (`find()` and non-live cleanup), and (b) the L2-chosen mechanisms for H3 and H4; `herdr-app check` passes when `my-agents` is modified.
@@ -56,8 +56,8 @@ Two distinct paths in `runtimes/herdr-app/bin/agy-app-herdr` operate on remote `
 - **H3 decision**: Extract pure resolver logic into `runtimes/herdr-app/mods/my-agents/stand.js`, imported by `main.js` and deployed by `lib/sync/agent-clis.sh:241` (asserted in `tests/smoke-refactor.sh`):
   - Unprefixed `herdr.stand=<addr>` retains legacy exact-address semantics.
   - `herdr.stand=name:<name>` matches only a single (`matches.length === 1`) same-machine, live, non-ended, root (`!k.parent`) terminal with `k.name === <name>`; `0` or `>1` matches fail closed (no stand-in). `rawParent()`/`herdr.parent` in the stand loop is deferred.
-  - `stand.js` returns structured diagnostics; `main.js` emits a deduplicated `notify({ level: "warning" })` guarded by `!checking()` (immediate on `>1` ambiguity; 30s grace period on persistent `0`-match `name:` labels, cleared upon resolution).
+  - `stand.js` returns structured diagnostics; `main.js` emits an immediate deduplicated `notify({ level: "warning" })` on `>1` ambiguity and malformed empty `name:` (`invalid`), guarded by `!checking()`. Under H4, reviewer-accepted persistent `0`-match `name:` labels emit one deduplicated warning after a bounded 30s grace period (`MISSING_STAND_GRACE_MS = 30000`, cleared on resolution), and unplaceable pane-less stand-ins emit an immediate deduplicated `no_space` warning.
   - Post-merge rollout relabels `lcdd-local/t135`: `hc label lcdd-local/t135 herdr.stand=name:agy-app`.
-- **H4 — Status: pending user answer**:
-  - Agreed candidate design: synthesize a pane-less virtual root row in `my-agents` (separate `paneBacked` set for `pane.focus` vs `terminal.peek`, fail-closed ambiguity, exclude pane-less root from `setAgentOrder`, parent-pane space placement with first pane-backed child fallback and no split headers, no `rawParent`).
-  - Held pending the user's answer on whether a tab-less stand-in row after churn (where `mods/spaces` status dot reflects kept sub-agents rather than `agy-app` itself) is acceptable vs requiring automatic tab recreation.
+- **H4 — Status: user approved tree-only self-heal (2026-11-30); automatic tab recreation out of scope**:
+  - User confirmed that after churn the sidebar tree recovers automatically, the 7 sub-agents keep their own tabs, the `agy-app` stand-in row appears without a tab and opens via `terminal.peek`, and the `mods/spaces` status dot reflects only the 7 kept sub-agents (automatic tab recreation is out of scope).
+  - Implemented in `runtimes/herdr-app/mods/my-agents/stand.js` and `main.js`: synthesize one pane-less virtual root row in `list` + `this.listed`, keep a separate `paneBacked` set so `pane.focus` vs `terminal.peek` and `setAgentOrder` behave accurately, enforce fail-closed explicit `herdr.stand` labels (no same-tab fallback when explicit label fails), derive space from the labelled parent's pane with first pane-backed child fallback (failing closed with `no_space` rather than fabricating a space ID), keep Grouped space headers unsplit, and defer `rawParent()`.
