@@ -257,6 +257,9 @@ if [ "$TESTS" = 1 ]; then
   if [ -f runtimes/claude/hooks/test-uptake-record.js ]; then
     stage "uptake-record fixtures" node runtimes/claude/hooks/test-uptake-record.js
   fi
+  if [ -f tests/test_agy_app_herdr.py ]; then
+    stage "agy-app-herdr tests" python3 -m unittest tests/test_agy_app_herdr.py
+  fi
 fi
 
 if [ "$FAILED" = 0 ]; then
