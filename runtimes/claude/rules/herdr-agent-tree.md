@@ -100,9 +100,9 @@ herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 nam
 - 결과: 2026-11-09 사용자가 IF-DLM 사이드바에서 새 main 아래 7개가 트리로 표시되는 것을 확인했다. 따라서 `program.shell`/`program.agent` 기반 `ended()` 판정이 실제로 동작한다.
 
 ### 명시적 대리 부모 라벨 (`herdr.stand`)
-- 다른 탭·pane 없는 대리 부모에는 `hc label <parent> herdr.stand=name:<name>`을 붙인다. 같은 머신의 live·비종료(shell/비-agent 제외) 최상위(`!parent`) 터미널이 **정확히 1개**일 때만 연결된다.
+- 다른 탭·pane 없는 대리 부모에는 `hc label <parent> herdr.stand=name:<name>`을 붙인다. 같은 머신에서 이름이 `<name>`인 live·비종료(shell/비-agent 제외) 최상위(`!parent`) 터미널이 **정확히 1개**일 때만 연결된다.
 - 접두사 없는 `herdr.stand=<addr>`은 정확 주소(live·비종료)만 매칭한다. 명시 라벨이 실패하면 같은 탭 fallback 없이 대리 부모를 잡지 않는다(fail-closed).
-- 경고: 다중 매칭(`>1`)·빈 `name:`(`invalid`)·space 미배치(`no_space`)는 즉시, 0매칭(`missing`)은 30초 유예 뒤 중복 억제 경고를 1회 띄운다.
+- 경고: `name:` 다중 매칭(`>1`)·빈 `name:`(`invalid`)·space 미배치(`no_space`)는 즉시, `name:` 0매칭(`missing`)은 30초 유예 뒤 중복 억제 경고를 1회 띄운다(미존재 bare 주소는 경고 없음).
 - pane 없는 대리 부모는 탭 없는 가상 최상위 행으로 표시되고 클릭 시 `terminal.peek`로 연다.
 - 상세 분석·설계·롤아웃 기록(Boltz-MRR 사이드바 사용자 시각 확인은 미완료): `docs/herdr-stand-in-tree.md`.
 
