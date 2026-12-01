@@ -238,7 +238,7 @@ sync_herdr_app() {
   if command -v herdr-app >/dev/null 2>&1; then
     make_link "$src/bin/herdr-keep-missing" "$HOME/.local/bin/herdr-keep-missing"
     if mkdir -p "$app_dir/mods/my-agents" "$app_dir/layouts" \
-      && cp -f "$src/mods/my-agents/main.js" "$src/mods/my-agents/mod.json" "$app_dir/mods/my-agents/" \
+      && cp -f "$src/mods/my-agents/main.js" "$src/mods/my-agents/stand.js" "$src/mods/my-agents/mod.json" "$app_dir/mods/my-agents/" \
       && cp -f "$src/layouts/my-layout.json" "$app_dir/layouts/"; then
       log_and_print "    [OK] herdr-app my-agents mod + my-layout installed -> $app_dir"
     else

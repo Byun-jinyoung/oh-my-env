@@ -2224,6 +2224,27 @@ out34="$(HOME="$h34" PATH="$h34/sysbin" "$BASH" --norc --noprofile -c ". '$ROOT/
 test ! -e "$h34/.local/bin/herdr-keep-missing" \
   || fail "[34] herdr-keep-missing linked without herdr-app"
 test ! -e "$h34/.config/herdr-app" || fail "[34] herdr-app mod installed without herdr-app"
+h34_app="$t34/home-herdr-app"; b34_app="$t34/bin-herdr-app"
+mkdir -p "$h34_app" "$b34_app"
+printf '#!/bin/sh\nexit 0\n' > "$b34_app/herdr-app"
+chmod +x "$b34_app/herdr-app"
+HOME="$h34_app" PATH="$b34_app:$b34:/usr/bin:/bin" \
+bash -c "
+  SCRIPT_DIR='$ROOT'
+  LOG_FILE='$t34/herdr-app.log'
+  WARNINGS=0
+  ERRORS=0
+  source '$ROOT/lib/common.sh'
+  source '$ROOT/lib/sync/agent-clis.sh'
+  sync_herdr_app
+  test \"\$ERRORS\" -eq 0
+" >/dev/null || fail "[34] sync_herdr_app failed with herdr-app present"
+test -L "$h34_app/.local/bin/herdr-keep-missing" \
+  || fail "[34] herdr-keep-missing not linked with herdr-app present"
+for f34 in mods/my-agents/main.js mods/my-agents/stand.js mods/my-agents/mod.json layouts/my-layout.json; do
+  cmp -s "$ROOT/runtimes/herdr-app/$f34" "$h34_app/.config/herdr-app/$f34" \
+    || fail "[34] herdr-app file missing or different after sync: $f34"
+done
 for skill_root in \
   "$h34/.gjc/agent/skills" \
   "$h34/.claude/skills" \

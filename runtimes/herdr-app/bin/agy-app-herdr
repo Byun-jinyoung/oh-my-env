@@ -203,11 +203,20 @@ def j(*cmd):
     return json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
 
 
+def is_local(addr):
+    """True for a bare local terminal address ('t7b'), False for remote ('machine/t7b')."""
+    return isinstance(addr, str) and bool(addr) and '/' not in addr
+
+
+def _terminals(ls):
+    return ls if isinstance(ls, list) else ls.get('terminals', [])
+
+
 def find():
-    ls = j('hc', 'ls', '--json')
-    for t in ls if isinstance(ls, list) else ls.get('terminals', []):
-        if t.get('name') == NAME and t.get('state') == 'live':
-            return t['address']
+    for t in _terminals(j('hc', 'ls', '--json')):
+        addr = t.get('address')
+        if is_local(addr) and t.get('name') == NAME and t.get('state') == 'live':
+            return addr
     return None
 
 
@@ -235,17 +244,17 @@ def up():
     with open(os.path.join(DIR, 'lock'), 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         addr = find()
-        if addr and not serving():
+        if addr and is_local(addr) and not serving():
             # keep turned a dead `serve` into a shell: replace the terminal
             log(f'up: {addr} has no serve; replacing')
             subprocess.run(['hc', 'kill', addr], capture_output=True)
             subprocess.run(['hc', 'rm', addr], capture_output=True)
             addr = None
         if not addr:
-            ls = j('hc', 'ls', '--json')
-            for t in ls if isinstance(ls, list) else ls.get('terminals', []):
-                if t.get('name') == NAME and t.get('state') != 'live':
-                    subprocess.run(['hc', 'rm', t['address']], capture_output=True)
+            for t in _terminals(j('hc', 'ls', '--json')):
+                dead_addr = t.get('address')
+                if is_local(dead_addr) and t.get('name') == NAME and t.get('state') != 'live':
+                    subprocess.run(['hc', 'rm', dead_addr], capture_output=True)
             # --no-parent: a stand-in for the app, not anyone's sub-agent; must not end with
             # whatever terminal `up` happened to be run from.
             r = subprocess.run(['hc', 'run', '--bg', '--json', '--name', NAME, '--no-parent', '--no-notify',

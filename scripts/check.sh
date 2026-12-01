@@ -83,7 +83,7 @@ lint_bash_syntax() {
 
 lint_node_syntax() {
   local f
-  for f in runtimes/claude/hooks/*.js ui/statusline/*.mjs; do
+  for f in runtimes/claude/hooks/*.js ui/statusline/*.mjs tests/test-my-agents-stand.mjs; do
     [ -f "$f" ] || continue
     node --check "$f" || return 1
   done
@@ -256,6 +256,12 @@ if [ "$TESTS" = 1 ]; then
   fi
   if [ -f runtimes/claude/hooks/test-uptake-record.js ]; then
     stage "uptake-record fixtures" node runtimes/claude/hooks/test-uptake-record.js
+  fi
+  if [ -f tests/test_agy_app_herdr.py ]; then
+    stage "agy-app-herdr tests" python3 -m unittest tests/test_agy_app_herdr.py
+  fi
+  if [ -f tests/test-my-agents-stand.mjs ]; then
+    stage "my-agents stand tests" node tests/test-my-agents-stand.mjs
   fi
 fi
 

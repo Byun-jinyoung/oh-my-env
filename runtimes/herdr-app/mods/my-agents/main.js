@@ -3,7 +3,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, notify } from "herdr";
+import { resolveStands, collectStandWarnings, agentClickAction, buildAgentOrder, groupAgents } from "./stand.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -83,6 +84,7 @@ export default class Agents extends View {
     this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]");
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
+    this.standDiag = { warned: new Map(), missingSince: new Map() };
     cx.timer.every(30000, (cx) => cx.notify());
   }
 
@@ -169,8 +171,13 @@ export default class Agents extends View {
 
   peek(addr) {
     // A kept sub-agent has a pane (and a tab): go there. A pane-less one is peeked.
-    if (this.listed?.has(addr)) run("pane.focus", { terminal: addr });
+    if (this.paneBacked?.has(addr)) run("pane.focus", { terminal: addr });
     else run("terminal.peek", { terminal: addr });
+  }
+
+  activateRow(a) {
+    const act = agentClickAction(a, this.paneBacked);
+    run(act.command, act.args);
   }
 
   // The parent a sub-agent is shown under: its own (or, when it has none, the label
@@ -241,44 +248,34 @@ export default class Agents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
-    let list = agents();
-    this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     const byAddr = new Map(all.map((k) => [k.address, k]));
-    // A parent whose program ended (a main restarted in another pane of its tab leaves a shell)
-    // is no longer an agent, and there is no re-parent command: its sub-agents are shown under
-    // the root agent now in that tab instead.
-    // Judged by the core's program, not agents(): a pane can keep its agent entry after the
-    // program is gone (observed: Herdr still showed "pi" over the shell left behind).
-    const live = (addr) => byAddr.get(addr)?.state === "live";
-    const ended = (addr) => {
-      const prog = byAddr.get(addr)?.program;
-      return !live(addr) || prog?.shell === true || prog?.agent === false;
-    };
     const ps = panes();
-    const tabOf = new Map(ps.filter((p) => p.terminal).map((p) => [p.terminal, p.tab]));
-    this.stand = new Map();
-    for (const k of all) {
-      const p = k.parent;
-      if (!p || this.stand.has(p)) continue;
-      // `hc label <old main> herdr.stand=<new main>` names the stand-in when the new main is not in
-      // the old one's tab (a remote label omits the "machine/" prefix).
-      const named = byAddr.get(p)?.labels?.["herdr.stand"];
-      if (named) {
-        const to = named.includes("/") ? named : p.slice(0, p.lastIndexOf("/") + 1) + named;
-        if (to !== p && live(to) && !ended(to) && this.listed.has(to)) {
-          this.stand.set(p, to);
-          continue;
-        }
-      }
-      if (!ended(p)) continue;
-      const tab = tabOf.get(p);
-      const root = tab && ps.find((x) => x.tab === tab && x.terminal && x.terminal !== p && live(x.terminal) && !ended(x.terminal) && this.listed.has(x.terminal) && !byAddr.get(x.terminal)?.parent);
-      if (root) this.stand.set(p, root.terminal);
-    }
+    const allSpaces = spaces();
+    const focusState = focused();
+    // Resolve `herdr.stand` labels (`<addr>` or `name:<name>`) and same-tab stand-ins;
+    // pane-less remote stand-ins get a virtual root row in `list`/`this.listed` while
+    // `this.paneBacked` keeps pane-only actions (`pane.focus`, `setAgentOrder`) separate.
+    const standState = resolveStands({
+      list: agents(),
+      all,
+      byAddr,
+      panes: ps,
+      spaces: allSpaces,
+      focusedTerminal: focusState?.terminal ?? null,
+    });
+    let list = standState.list;
+    this.listed = standState.listed;
+    this.paneBacked = standState.paneBacked;
+    this.stand = standState.stand;
     this.migratePins(all);
-    const shown = focused()?.agent;
+    const shown = focusState?.agent;
     const now = Date.now();
+    this.standDiag ??= { warned: new Map(), missingSince: new Map() };
+    const standWarnings = collectStandWarnings(standState.diagnostics, now, this.standDiag);
+    if (!checking()) {
+      for (const w of standWarnings) notify({ title: w.title, body: w.body, level: "warning" });
+    }
     this.track(list, now);
     this.hold(list);
     const byPriority = sort.id === "priority";
@@ -296,8 +293,8 @@ export default class Agents extends View {
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    // agent.next / agent.prev follow the visual order: parent, then its kept sub-agents.
-    setAgentOrder(list.flatMap((a) => [a.address, ...this.tree(all, a.address).map((s) => s.t.address).filter((x) => this.listed.has(x))]));
+    // agent.next / agent.prev follow the visual order: pane-backed parent, then kept sub-agents.
+    setAgentOrder(buildAgentOrder(list, this.paneBacked, (addr) => this.tree(all, addr)));
 
     const withKids = (a, i) => {
       const subs = collapsed ? [] : this.tree(all, a.address);
@@ -336,8 +333,8 @@ export default class Agents extends View {
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
     // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
-    const tabLabels = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, title(tab, leads.get(tab.id))]));
+    const leads = leadPanes(ps);
+    const tabLabels = new Map(allSpaces.flatMap(s => s.tabs).map(tab => [tab.id, title(tab, leads.get(tab.id))]));
     const labels = new Map(list.map(a => [a.address, tabLabels.get(a.tab) ?? (a.title || a.program?.name || "")]));
     const label = (a) => labels.get(a.address);
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
@@ -361,7 +358,7 @@ export default class Agents extends View {
           .items_center()
           .gap(4)
           .hover((s) => s.bg(t.hover))
-          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_click(() => this.activateRow(a))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
@@ -405,7 +402,7 @@ export default class Agents extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_click(() => this.activateRow(a))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
@@ -424,13 +421,16 @@ export default class Agents extends View {
 
     // Groups in list order: spaces (grouped) or priority sections. Agents of a
     // space are next to each other in agents(), so neighbours make a group.
-    const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
-    for (const a of rest) {
-      const r = rankOf(a) || RANK.idle;
-      const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
-      if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
-      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
-    }
+    const grouped = groupAgents(rest, {
+      byPriority,
+      rankOf,
+      sectionLabels: SECTION,
+      sectionStatus: SECTION_STATUS,
+      idleRank: RANK.idle,
+    });
+    const groups = pinned.length
+      ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }, ...grouped]
+      : grouped;
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
     const header = (g) => {
       const open = !this.folded.has(g.id);
