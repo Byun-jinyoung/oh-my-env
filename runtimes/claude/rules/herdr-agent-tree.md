@@ -96,8 +96,15 @@ herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 nam
 - `parent`를 바꾸는 명령은 없다(`hc --help`에 re-parent 없음).
 - 사용자 선택에 따라 세션은 건드리지 않고 `my-agents`에서 처리한다. 부모의 프로그램이 끝났으면(코어 `program`이 shell이거나 agent가 아님) 같은 탭에 있는 최상위 live agent를 **대리 부모**로 삼아 그 밑에 트리로 표시하고, 옛 main 행은 숨긴다.
 - 실제 `parent`는 바뀌지 않는다. `hc ls`/`herdr-app ls`의 `sub_agents`는 여전히 옛 주소를 가리킨다. 새 main에서 `hc wait --children` 같은 부모 기반 기능을 쓰면 이 7개는 잡히지 않는다 `[추정]`.
-- 대리 부모가 잡히는 조건은 옛 main과 새 main이 **같은 탭**에 있는 것이다. 새 main을 다른 탭이나 space에서 띄우면 적용되지 않는다.
+- 별도 `herdr.stand` 라벨이 없을 때 대리 부모가 잡히는 조건은 옛 main과 새 main이 **같은 탭**에 있는 것이다. 다른 탭이나 pane 없는 대리 부모는 아래 `herdr.stand` 라벨을 쓴다.
 - 결과: 2026-11-09 사용자가 IF-DLM 사이드바에서 새 main 아래 7개가 트리로 표시되는 것을 확인했다. 따라서 `program.shell`/`program.agent` 기반 `ended()` 판정이 실제로 동작한다.
+
+### 명시적 대리 부모 라벨 (`herdr.stand`)
+- 다른 탭·pane 없는 대리 부모에는 `hc label <parent> herdr.stand=name:<name>`을 붙인다. 같은 머신의 live·비종료(shell/비-agent 제외) 최상위(`!parent`) 터미널이 **정확히 1개**일 때만 연결된다.
+- 접두사 없는 `herdr.stand=<addr>`은 정확 주소(live·비종료)만 매칭한다. 명시 라벨이 실패하면 같은 탭 fallback 없이 대리 부모를 잡지 않는다(fail-closed).
+- 경고: 다중 매칭(`>1`)·빈 `name:`(`invalid`)·space 미배치(`no_space`)는 즉시, 0매칭(`missing`)은 30초 유예 뒤 중복 억제 경고를 1회 띄운다.
+- pane 없는 대리 부모는 탭 없는 가상 최상위 행으로 표시되고 클릭 시 `terminal.peek`로 연다.
+- 상세 분석·설계·롤아웃 기록(Boltz-MRR 사이드바 사용자 시각 확인은 미완료): `docs/herdr-stand-in-tree.md`.
 
 ## 확인 (보고 전 필수)
 - `hc ls --json`: `parent`가 main 주소인지 확인한다.
