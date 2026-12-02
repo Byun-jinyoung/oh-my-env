@@ -301,7 +301,12 @@ os.replace(tmp, target)
 print(f"    [OK] installed herdr-app block in {target}")
 PY
   # A running server misses ~/.tmux.conf changes: hook it now (no server -> no-op).
-  "$HOME/.local/bin/herdr-tmux-osc" install >/dev/null 2>&1 || true
+  local osc_out=""
+  if ! osc_out="$("$HOME/.local/bin/herdr-tmux-osc" install 2>&1)"; then
+    osc_out="${osc_out//$'\n'/; }"
+    log_and_print "    [FAIL] herdr-tmux-osc install${osc_out:+: $osc_out}"
+    ERRORS=$((ERRORS+1))
+  fi
 }
 
 sync_gjc_settings() {

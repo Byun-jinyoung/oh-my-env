@@ -197,11 +197,15 @@ tracked configuration under `runtimes/{herdr,omo}` and the top-level `gjc/` bund
   OSC 7501 through tmux (index `77`) and session-local `mouse on` is enabled on
   OMS panel sessions as a bridge while OMS itself sets `mouse on` only when
   opening orchestrator windows (`docs/TERMINAL-PANEL.md:2697` drift; index `78`
-  on `client-attached`/`client-session-changed`, gated on non-empty
-  `@oms_panel_repo` and session env `OMS_PANEL_SESSION == #{session_name}`
-  only when no explicit local `mouse` value is set — global `mouse` and root
-  key bindings untouched; rollback: `herdr-tmux-osc uninstall-mouse`, revert
-  index `78` hooks + re-sync, and `tmux set-option -u -t <session_id> mouse`),
+  on `client-attached`/`client-session-changed`, refusing foreign `[78]` hooks,
+  gated on non-empty `@oms_panel_repo` and session env
+  `OMS_PANEL_SESSION == #{session_name}`, applied atomically with `set-option -o`
+  only when local `mouse` is unset and recorded with `@oms_panel_mouse_bridge=was-unset`
+  — global `mouse` and root key bindings untouched; rollback: remove the index
+  `78` lines from `runtimes/herdr-app/tmux.conf` + re-sync (or remove them from
+  `~/.tmux.conf`), then run `herdr-tmux-osc uninstall-mouse` to remove only owned
+  `[78]` hooks and unset `mouse` exclusively on bridge-marked `was-unset` sessions
+  still `on`, preserving C1/OMS/user/later explicit settings rather than a blanket `set-option -u`),
   and on a Mac with `herdr-app` also links `herdr-keep-missing` and copies the
   `my-agents` mod and `my-layout` layout.
 
