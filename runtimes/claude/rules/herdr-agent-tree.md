@@ -104,7 +104,7 @@ herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 nam
 - 접두사 없는 `herdr.stand=<addr>`은 정확 주소(live·비종료)만 매칭한다. 명시 라벨이 실패하면 같은 탭 fallback 없이 대리 부모를 잡지 않는다(fail-closed).
 - 경고: `name:` 다중 매칭(`>1`)·빈 `name:`(`invalid`)·space 미배치(`no_space`)는 즉시, `name:` 0매칭(`missing`)은 30초 유예 뒤 중복 억제 경고를 1회 띄운다(미존재 bare 주소는 경고 없음).
 - pane 없는 대리 부모는 탭 없는 가상 최상위 행으로 표시되고 클릭 시 `terminal.peek`로 연다.
-- 상세 분석·설계·롤아웃 기록(Boltz-MRR 사이드바 사용자 시각 확인은 미완료): `docs/herdr-stand-in-tree.md`.
+- 상세 분석·설계·롤아웃 기록: `docs/herdr-stand-in-tree.md`.
 
 ## 확인 (보고 전 필수)
 - `hc ls --json`: `parent`가 main 주소인지 확인한다.
