@@ -10,7 +10,7 @@
   3. `2026-11-29 16:48:06`: Mac `agy-app-herdr up` logged `up: lcdd-local/t13f has no serve; replacing` (`~/.local/state/agy-app-herdr/log:7-9`), killed and removed remote `lcdd-local/t13f`, and started local `t7b`.
   4. `2026-11-29 16:50:17`: `lcdd-local` `agy-app-herdr up` started `t13w` with no `"replacing"` line (because `t13f` had already been removed by Mac) and no tab (`herdr-app unavailable, no tab`).
   5. `my-agents` dropped the `herdr.stand` mapping because `t13f` no longer existed (and `t13w` had no pane), un-nesting all seven MRR sub-terminals.
-  6. **Temporary fix (superseded in rollout)**: `hc label lcdd-local/t135 herdr.stand=t13w` plus keeping `lcdd-local/t13w` as tab `agy-app` in the Boltz-MRR space — later superseded by `herdr.stand=name:agy-app` after PR #15 merged (`0f850ba`); user visual confirmation of the sidebar remains pending (see Section 5).
+  6. **Temporary fix (superseded in rollout)**: `hc label lcdd-local/t135 herdr.stand=t13w` plus keeping `lcdd-local/t13w` as tab `agy-app` in the Boltz-MRR space — later superseded by `herdr.stand=name:agy-app` after PR #15 merged (`0f850ba`); user visually confirmed the sidebar on `2026-12-02` (see Section 5).
 
 ## 2. Verified Root Causes (Facts vs Inferences)
 
@@ -40,7 +40,6 @@ Two distinct paths in `runtimes/herdr-app/bin/agy-app-herdr` operate on remote `
 - **Residual unknowns**:
   1. A silent signal death of `t13f` during an idle gap with zero hooks prior to `2026-11-29 16:48:06` cannot be ruled out from logs (the removed terminal record is gone).
   2. The exact caller that invoked `up` on `lcdd-local` at `2026-11-28 15:57:18` is unknown.
-  3. User visual confirmation of the Boltz-MRR sidebar after the PR #15 / `herdr.stand=name:agy-app` rollout (`L1-2'`) remains pending.
 - **Excluded scope**: offline `agy-app` reproduction, memory/inotify issues, unrelated spaces, OMS source, shipped Herdr mods/layouts, restarting live sessions.
 
 ## 4. Agreed End Conditions & L2 Decision Record (3/3 Consensus)
@@ -78,5 +77,9 @@ Two distinct paths in `runtimes/herdr-app/bin/agy-app-herdr` operate on remote `
 - **Local graph refresh on `master` `0f850ba` (L5, run by `main-claude`, scoped strictly to `~/.oh-my-env`)**:
   - `graft build` (46/46 files), `graphify update` (code graph), and `oms graph project build` (`files=167`, `nodes=833`, `edges=3154`; `resolveStandLabel` indexed at `stand.js:35`); `git status` clean.
   - All four index paths (`.code-review-graph/`, `graphify-out/`, `/graft/`, `.codegraph`) are git-ignored local caches (`.gitignore:6,7,46`, `.git/info/exclude:7`) refreshed post-merge per `main-e4-decision`.
-- **Pending user verification (`L1-2'`)**:
-  - Visual confirmation of the Boltz-MRR sidebar by the user remains **pending**; do not mark `L1-2'` confirmed until the user confirms the rendered sidebar directly.
+- **Docs PR merge (`2026-12-02`, run by `main-claude`)**:
+  - User approved merge; PR #16 squash-merged to `master` as `116fab5` (`docs: record stand-in rollout and herdr.stand rule (#16)`), and Mac `~/.oh-my-env` fast-forwarded to `116fab5`.
+- **User verification (`2026-12-02`, `L1-2'` CLOSED)**:
+  - User visually confirmed the Boltz-MRR sidebar (screenshot): `agy-app` appears as a top-level row with the 7 `mrr-*` children nested under it and no top-level duplicates; clicking `agy-app` opened its screen.
+  - `herdr-app ls` (checked by `main-claude`) shows `lcdd-local/t13w` currently has a pane (tab `agy-app` in space `Boltz-MRR`, kept during the earlier temporary fix), so the live click took the `pane.focus` path rather than `terminal.peek`.
+  - The pane-less `terminal.peek` path was **not** exercised live; it is covered only by unit tests (`tests/test-my-agents-stand.mjs`).
