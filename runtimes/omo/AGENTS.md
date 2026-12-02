@@ -17,7 +17,7 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - **사용자가 herdr-app 새 탭으로 띄운 peer**는 hc에서 `parent`가 null이고 바꿀 수 없다. main은 그 peer마다 `hc label <주소> herdr.parent=$HC_TERMINAL_ID`를 붙인다. Mac의 `my-agents`가 이 라벨을 부모로 써서 트리를 그린다. 이 라벨은 사이드바 표시용일 뿐이며, `hc wait --children`과 부모 종료 시 함께 종료되는 동작에는 반영되지 않는다.
 
 ## 탭 만들기
-- 탭은 Mac의 herdr-app 명령으로만 생긴다. 원격 머신(lcdd-local, lcdd-server, lcdd-cluster, lcdd-ai-master)에는 `herdr-app`이 없고, `hc`에는 탭 명령이 없다. `hc keep`도 탭을 만드는 명령이 아니다.
+- 탭은 Mac의 herdr-app 명령으로만 생긴다. 원격 머신(lcdd-local, lcdd-server, lcdd-master, lcdd-ai-master)에는 `herdr-app`이 없고, `hc`에는 탭 명령이 없다. `hc keep`도 탭을 만드는 명령이 아니다.
 - **원격 main**은 띄우기까지만 하고 사용자에게 이렇게 알린다: "Mac에서 `herdr-keep-missing --apply`를 실행하면 탭이 생깁니다." 앱 구조를 조사하거나 다른 우회책을 시도하지 않는다.
 - **Mac main**(`command -v herdr-app`이 있는 경우)은 `herdr-keep-missing`(dry-run)으로 할 일을 확인한 뒤 `herdr-keep-missing --apply`를 직접 실행한다.
 - **oms-panel**(이름이 `oms-panel`로 시작)은 자기 탭이 아니라 main과 같은 탭에서 main의 왼쪽 분할로 둔다. 같은 명령이 이것도 처리하므로 따로 할 일은 없다.
