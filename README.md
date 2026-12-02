@@ -194,8 +194,16 @@ tracked configuration under `runtimes/{herdr,omo}` and the top-level `gjc/` bund
   `agy-app-herdr` and `herdr-tmux-osc` into `~/.local/bin`, merges the
   `herdr-agy-app` group into `~/.gemini/config/hooks.json` (other groups kept),
   adds a marked block to `~/.tmux.conf` so agents in OMS panel mains report
-  OSC 7501 through tmux, and on a Mac with `herdr-app` also links
-  `herdr-keep-missing` and copies the `my-agents` mod and `my-layout` layout.
+  OSC 7501 through tmux (index `77`) and session-local `mouse on` is enabled on
+  OMS panel sessions as a bridge while OMS itself sets `mouse on` only when
+  opening orchestrator windows (`docs/TERMINAL-PANEL.md:2697` drift; index `78`
+  on `client-attached`/`client-session-changed`, gated on non-empty
+  `@oms_panel_repo` and session env `OMS_PANEL_SESSION == #{session_name}`
+  only when no explicit local `mouse` value is set — global `mouse` and root
+  key bindings untouched; rollback: `herdr-tmux-osc uninstall-mouse`, revert
+  index `78` hooks + re-sync, and `tmux set-option -u -t <session_id> mouse`),
+  and on a Mac with `herdr-app` also links `herdr-keep-missing` and copies the
+  `my-agents` mod and `my-layout` layout.
 
 Network installation is skipped by `setup.sh sync --skip-network`, but all
 local configuration still applies. Re-run normal `setup.sh sync` after

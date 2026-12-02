@@ -7,9 +7,11 @@ permission) to herdr. A tmux pipe on the main pane answers the query like herdr 
 each report to the session's client ttys (the herdr terminal), as OMS herdr_state.rs does for
 its own working/idle reports, keeping @oms_agent_state for OMS's re-attach replay.
 
-  herdr-tmux-osc install       add tmux hooks (running server) that scan new panes
-  herdr-tmux-osc scan          pipe every unpiped OMS panel main pane
-  herdr-tmux-osc bridge PANE [SOCKET]  the pipe program (pane output on stdin, pane input on stdout)
+  herdr-tmux-osc [-S SOCKET] install          add tmux hooks ([77] OSC scan, [78] OMS mouse) and scan running server
+  herdr-tmux-osc [-S SOCKET] scan             pipe every unpiped OMS panel main pane
+  herdr-tmux-osc [-S SOCKET] mouse [SESSION_ID [SOCKET]]  enable session-local mouse on owned OMS panel session(s)
+  herdr-tmux-osc [-S SOCKET] uninstall-mouse  remove only index [78] mouse hooks from running server
+  herdr-tmux-osc bridge PANE [SOCKET]         the pipe program (pane output on stdin, pane input on stdout)
 
 Worker panes (OMS_HARNESS_CHILD=1) are skipped: their reports would overwrite the main's.
 Only an agent started after the pipe is attached is covered; it asks once at startup.
@@ -21,15 +23,27 @@ PREFIX = b'\x1b]7501;'
 CAPS = b'?:states=idle,working,done,blocked,error:kinds=permission,question,auth'
 TOKEN = re.compile(rb'[A-Za-z0-9._-]{1,64}\Z')
 HOOKS = ('session-created', 'after-new-window', 'after-split-window')  # tmux 3.6a has no respawn hook
+MOUSE_HOOK_INDEX = 78
+MOUSE_HOOKS = ('client-attached', 'client-session-changed')
+SESSION_ID = re.compile(r'\$[0-9]+\Z')
 SELF = os.path.abspath(__file__)
 
 
 SOCKET = []  # `-S path` of the server whose pane is bridged; hook-run pipes may lack $TMUX
 
 
-def tmux(*args):
+def tmux_run(*args):
     r = subprocess.run(['tmux', *SOCKET, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    return r.stdout if r.returncode == 0 else ''
+    return r.returncode, r.stdout
+
+
+def tmux(*args):
+    rc, out = tmux_run(*args)
+    return out if rc == 0 else ''
+
+
+def tmux_arg(text):
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
 def write_tty(tty, data):
@@ -104,10 +118,55 @@ def scan():
     return 0
 
 
+def ensure_oms_session_mouse(session_id):
+    """Enable session-local mouse only on owned OMS sessions without an explicit local mouse value."""
+    if not session_id or not SESSION_ID.match(session_id):
+        return False
+    rc, out = tmux_run('display-message', '-p', '-t', session_id, '#{session_id}\t#{session_name}')
+    if rc != 0:
+        return False
+    parts = out.rstrip('\r\n').split('\t', 1)
+    if len(parts) != 2 or parts[0] != session_id or not parts[1]:
+        return False
+    session_name = parts[1]
+    rc, repo = tmux_run('show-options', '-qv', '-t', session_id, '@oms_panel_repo')
+    if rc != 0 or not repo.strip():
+        return False
+    rc, env_line = tmux_run('show-environment', '-t', session_id, 'OMS_PANEL_SESSION')
+    if rc != 0 or env_line.rstrip('\r\n') != f'OMS_PANEL_SESSION={session_name}':
+        return False
+    rc, local_mouse = tmux_run('show-options', '-v', '-t', session_id, 'mouse')
+    if rc != 0 or local_mouse.strip():
+        return False
+    rc, _ = tmux_run('set-option', '-t', session_id, 'mouse', 'on')
+    return rc == 0
+
+
+def scan_mouse():
+    rc, out = tmux_run('list-sessions', '-F', '#{session_id}')
+    if rc != 0:
+        return 0
+    for line in out.splitlines():
+        sid = line.strip()
+        if sid:
+            ensure_oms_session_mouse(sid)
+    return 0
+
+
+def uninstall_mouse():
+    for hook in MOUSE_HOOKS:
+        tmux_run('set-hook', '-gu', f'{hook}[{MOUSE_HOOK_INDEX}]')
+    return 0
+
+
 def install():
     for hook in HOOKS:
         tmux('set-hook', '-g', f'{hook}[77]', f'run-shell -b {shlex.quote(shlex.quote(SELF) + " scan")}')
-    return scan()
+    cmd = tmux_arg(f'{shlex.quote(SELF)} mouse #{{q:session_id}} #{{q:socket_path}}')
+    for hook in MOUSE_HOOKS:
+        tmux('set-hook', '-g', f'{hook}[{MOUSE_HOOK_INDEX}]', f'run-shell -b {cmd}')
+    scan()
+    return scan_mouse()
 
 
 def selftest():
@@ -121,13 +180,29 @@ def selftest():
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else ''
-    if cmd == 'bridge' and len(sys.argv) > 2:
-        if len(sys.argv) > 3:
-            SOCKET[:] = ['-S', sys.argv[3]]
-        return bridge(sys.argv[2])
-    if cmd in ('install', 'scan', 'selftest'):
-        return {'install': install, 'scan': scan, 'selftest': selftest}[cmd]()
+    args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == '-S':
+        SOCKET[:] = ['-S', args[1]]
+        args = args[2:]
+    cmd = args[0] if args else ''
+    if cmd == 'bridge' and len(args) > 1:
+        if len(args) > 2:
+            SOCKET[:] = ['-S', args[2]]
+        return bridge(args[1])
+    if cmd == 'mouse':
+        if len(args) > 2:
+            SOCKET[:] = ['-S', args[2]]
+        if len(args) > 1:
+            ensure_oms_session_mouse(args[1])
+            return 0
+        return scan_mouse()
+    if cmd in ('install', 'scan', 'selftest', 'uninstall-mouse'):
+        return {
+            'install': install,
+            'scan': scan,
+            'selftest': selftest,
+            'uninstall-mouse': uninstall_mouse,
+        }[cmd]()
     print(__doc__)
     return 2
 

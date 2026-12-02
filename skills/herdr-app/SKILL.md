@@ -65,6 +65,13 @@ Agents report state with OSC 7501 after asking the terminal `OSC 7501;?`.
 - Inside tmux (OMS panel main): tmux drops the query, so `herdr-tmux-osc` (tmux hooks
   in `~/.tmux.conf`) pipes each panel main pane, answers the query and relays the
   reports. It covers agents started after the pipe; restart an older agent.
+- OMS panel mouse (bridge in `~/.tmux.conf`, hook index `78`): OMS docs state
+  session `mouse on`, but OMS currently sets it only when opening orchestrator
+  windows (`docs/TERMINAL-PANEL.md:2697` drift). `client-attached`/`client-session-changed`
+  run `herdr-tmux-osc mouse`, setting session-local `mouse on` only when
+  `@oms_panel_repo` is non-empty, session env `OMS_PANEL_SESSION == #{session_name}`,
+  and local `mouse` is unset (global `mouse` and root bindings untouched).
+  Rollback: `herdr-tmux-osc uninstall-mouse` and `tmux set-option -u -t <session_id> mouse`.
 - agy-app (Antigravity desktop): `agy-app-herdr` keeps a stand-in terminal named
   `agy-app` fed by agy hooks (`~/.gemini/config/hooks.json`, group `herdr-agy-app`).
   App tool-approval waits show as working (agy has no permission hook).

@@ -2192,6 +2192,10 @@ managed = (root / "runtimes/herdr-app/tmux.conf").read_text().strip()
 assert tmux.startswith("set -g mouse on\n")
 assert tmux.count("set-hook") == managed.count("set-hook")
 assert f"# >>> oh-my-agent-env:herdr-app >>>\n{managed}\n# <<< oh-my-agent-env:herdr-app <<<\n" in tmux
+assert "session-created[77]" in tmux
+assert "client-attached[78]" in tmux
+assert "client-session-changed[78]" in tmux
+assert "session-created[78]" not in tmux
 PY
 test -L "$h34/.local/bin/gjc-herdr" || fail "[34] gjc-herdr wrapper was not linked"
 test -L "$h34/.local/bin/omo-herdr" || fail "[34] omo-herdr wrapper was not linked"
