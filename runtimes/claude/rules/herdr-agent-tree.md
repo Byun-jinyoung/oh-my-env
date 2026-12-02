@@ -75,7 +75,7 @@ herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 nam
   - 원격 라벨 값은 접두사 없이 쓴다(`t54`). mod가 peer 주소의 `machine/` 접두사를 붙여 비교한다(2026-11-15 수정).
   - 이 라벨은 표시용이다. `hc wait --children`, 부모 종료 시 자식 종료, `herdr-app ls`의 `sub_agents`에는 반영되지 않는다.
 
-## 원격 머신에서 읽을 때 (lcdd-local / lcdd-server / lcdd-cluster / lcdd-ai-master)
+## 원격 머신에서 읽을 때 (lcdd-local / lcdd-server / lcdd-master / lcdd-ai-master)
 - 원격 네 머신에는 `herdr-app`이 없고 `hc`만 있다(2026-11-10 실측, `lcdd-server`는 2026-11-11 실측: `command -v herdr-app` 비어 있음, `~/.config/herdr-app` 없음). 이 문서의 `herdr-app do …`, `mods/`, `layouts/` 경로는 **Mac**에 있다.
 - mod·layout은 사이드바를 그리는 Mac 앱 쪽 설정이라 원격에 복사할 필요가 없다. 원격에서 띄운 세션도 Mac 사이드바에서 같은 규칙으로 그려진다.
 - 원격 main이 할 일: `hc run --bg --name <이름> -- <명령>`까지(트리 = 조건 1). `--keep`·`--label herdr.*`는 붙이지 않는다(붙이면 main 탭에 pane으로 몰림). 탭(조건 2)은 Mac에서 `herdr-keep-missing --apply`로 만든다. 원격 main은 띄운 뒤 사용자에게 이 한 줄을 알리고, 앱 구조 조사나 우회 시도를 하지 않는다.
@@ -125,12 +125,12 @@ herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 nam
 |---|---|---|
 | `lcdd-local` | 직접 | `lcdd-local` |
 | `lcdd-server` | 직접 | `lcdd-server` (2026-11-11 추가, hc 0.1.19 `--install`) |
-| `lcdd-cluster`, `master` | `ProxyJump lcdd-local` | `lcdd-master` (target=`lcdd-cluster`, 옛 이름 `lcdd-cluster1`) |
+| `lcdd-master` (임시 호환 별칭 `lcdd-cluster`) | `ProxyJump lcdd-local` | `lcdd-master` (현재 target=`lcdd-cluster`, 옛 이름 `lcdd-cluster1`) |
 | `lcdd-ai-master` | `ProxyJump lcdd-local` | `lcdd-ai-master` |
 - `lcdd-local`과 `lcdd-server`는 IP가 같고 포트만 다른 **별개 서버**다(hostname, machine-id 다름).
 - ProxyJump 경로에서는 점프 호스트가 이름을 해석하므로 `HostName`은 IP로 쓴다. 이 Mac의 `/etc/hosts`에만 있는 `ai-master` 같은 이름은 쓰지 않는다.
-- `lcdd-cluster`와 `lcdd-ai-master`는 호스트명이 둘 다 `master`지만 서로 다른 서버다(machine-id, IP 다름).
-- 보류: `lcdd-cluster`/`master`를 `lcdd-master`로 통일하는 방식이 미정이다. 후보는 (1) `Host lcdd-master lcdd-cluster` 호환 별칭, (2) 완전 통일 후 herdr에서 `hc machine rm` → 재추가다.
+- `lcdd-master`(구 `lcdd-cluster`)와 `lcdd-ai-master`는 호스트명이 둘 다 `master`지만 서로 다른 서버다(machine-id, IP 다름).
+- 이름 통일 결정(2026-12-02): 표준 이름은 `lcdd-master`로 통일하고 bare `master` 별칭은 제거했다(호출부 `alias master`·`scp_master`는 `lcdd-master`로 이관). 클러스터 오프라인 동안 `lcdd-cluster`는 herdr transport 호환 별칭(`Host lcdd-master lcdd-cluster`)으로만 유지하며, 온라인 복구 뒤 게이트 절차(hc·herdr 상태 스냅샷/백업 → 비대화형 `ssh lcdd-master` 확인 → `hc machine rm` 후 `add lcdd-master` → 동일 machine id·`connected`·`herdr-app status` 오류 없음 검증)를 통과하면 `lcdd-cluster` 별칭을 제거한다.
 - 2026-11-09 `herdr-app status`에서 `lcdd-ai-master`가 `UNKNOWN port 65535`로, `lcdd-local`이 timeout으로 연결 실패했다. 원인은 확인하지 못했다 `[미확인]`.
 
 ## 제약
