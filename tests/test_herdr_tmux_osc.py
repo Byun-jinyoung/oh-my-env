@@ -417,6 +417,146 @@ class HerdrTmuxOscTests(unittest.TestCase):
             finally:
                 srv.run('kill-server', use_conf=False)
 
+    def test_install_and_uninstall_concurrent_foreign_hook_preserved(self):
+        self._require_tmux()
+        real_tmux = shutil.which('tmux')
+        self.assertIsNotNone(real_tmux)
+        with tempfile.TemporaryDirectory(prefix='herdr-tmux-hook-race-') as td:
+            root = Path(td)
+            home = root / 'home'
+            bindir = home / '.local' / 'bin'
+            bindir.mkdir(parents=True)
+            (bindir / 'herdr-tmux-osc').symlink_to(SCRIPT)
+            env = self._clean_env(home)
+            srv = TmuxServer(f'herdr-m1-hrace-{os.getpid()}', '/dev/null', env)
+            try:
+                srv.must('new-session', '-d', '-s', 's1', 'sleep 60')
+                sock_path = srv.must('display-message', '-p', '#{socket_path}').strip()
+
+                # Fixture A: install skips mutation entirely when existing [78] equals desired hook_val.
+                ri0 = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env)
+                self.assertEqual(ri0.returncode, 0, ri0.stderr)
+
+                wrap_a = root / 'wrap-a'
+                wrap_a.mkdir()
+                flag_a = root / 'norefresh-injected.flag'
+                cmds_log = root / 'tmux-cmds-a.log'
+                (wrap_a / 'tmux').write_text(
+                    f'#!{sys.executable}\n'
+                    'import os, subprocess, sys\n'
+                    f'real_tmux = {real_tmux!r}\n'
+                    f'sock_path = {sock_path!r}\n'
+                    f'flag = {str(flag_a)!r}\n'
+                    f'log = {str(cmds_log)!r}\n'
+                    'args = sys.argv[1:]\n'
+                    "with open(log, 'a') as f:\n"
+                    "    f.write(repr(args) + '\\n')\n"
+                    'res = subprocess.run([real_tmux, *args])\n'
+                    "if 'show-options' in args and 'client-attached[78]' in args and not os.path.exists(flag):\n"
+                    "    open(flag, 'w').close()\n"
+                    "    subprocess.run([real_tmux, '-S', sock_path, 'set-hook', '-g', 'client-attached[78]', 'display-message concurrent-foreign-norefresh'], check=True)\n"
+                    'sys.exit(res.returncode)\n'
+                )
+                (wrap_a / 'tmux').chmod(0o755)
+                env_a = dict(env)
+                env_a['PATH'] = f'{wrap_a}:{env.get("PATH", "")}'
+                ri_a = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env_a)
+                self.assertEqual(ri_a.returncode, 0, ri_a.stderr)
+                self.assertTrue(flag_a.exists())
+                self.assertEqual(srv.hook_val('client-attached[78]'), 'display-message concurrent-foreign-norefresh')
+                for line in cmds_log.read_text().splitlines():
+                    if any(op in line for op in ("'set-hook'", "'set-option'", "'if-shell'")):
+                        self.assertNotIn('client-attached[78]', line)
+
+                # Fixture B: install CAS update refuses concurrent foreign replacement and succeeds when unraced.
+                escaped_script = str(SCRIPT).replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
+                canon_cmd = f'"{escaped_script}" mouse --managed-hook=oh-my-env-oms-mouse-78 #{{q:session_id}} #{{q:socket_path}}'
+                canon_hook = 'run-shell -b "' + canon_cmd.replace('\\', '\\\\').replace('"', '\\"') + '"'
+                srv.must('set-hook', '-g', 'client-attached[78]', canon_hook)
+
+                wrap_b = root / 'wrap-b'
+                wrap_b.mkdir()
+                flag_b = root / 'cas-raced.flag'
+                (wrap_b / 'tmux').write_text(
+                    f'#!{sys.executable}\n'
+                    'import os, subprocess, sys\n'
+                    f'real_tmux = {real_tmux!r}\n'
+                    f'sock_path = {sock_path!r}\n'
+                    f'flag = {str(flag_b)!r}\n'
+                    'args = sys.argv[1:]\n'
+                    "if 'if-shell' in args and any('client-attached[78]' in a for a in args) and not os.path.exists(flag):\n"
+                    "    open(flag, 'w').close()\n"
+                    "    subprocess.run([real_tmux, '-S', sock_path, 'set-hook', '-g', 'client-attached[78]', 'display-message concurrent-foreign-install'], check=True)\n"
+                    'os.execv(real_tmux, [real_tmux, *args])\n'
+                )
+                (wrap_b / 'tmux').chmod(0o755)
+                env_b = dict(env)
+                env_b['PATH'] = f'{wrap_b}:{env.get("PATH", "")}'
+                ri_b = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env_b)
+                self.assertNotEqual(ri_b.returncode, 0)
+                self.assertTrue(flag_b.exists())
+                self.assertIn('concurrently modified hook client-attached[78]', ri_b.stderr)
+                self.assertEqual(srv.hook_val('client-attached[78]'), 'display-message concurrent-foreign-install')
+
+                # Un-raced CAS upgrade cleanly updates canonical SCRIPT hook -> ~/.local/bin hook.
+                srv.must('set-hook', '-g', 'client-attached[78]', canon_hook)
+                ri_ok = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env)
+                self.assertEqual(ri_ok.returncode, 0, ri_ok.stderr)
+                self.assertIn(str(bindir / 'herdr-tmux-osc'), srv.hook_val('client-attached[78]'))
+
+                # Fixture C: uninstall-mouse CAD delete preserves concurrent foreign replacement while removing owned slot.
+                wrap_c = root / 'wrap-c'
+                wrap_c.mkdir()
+                flag_c = root / 'cad-raced.flag'
+                (wrap_c / 'tmux').write_text(
+                    f'#!{sys.executable}\n'
+                    'import os, subprocess, sys\n'
+                    f'real_tmux = {real_tmux!r}\n'
+                    f'sock_path = {sock_path!r}\n'
+                    f'flag = {str(flag_c)!r}\n'
+                    'args = sys.argv[1:]\n'
+                    "if 'if-shell' in args and any('client-attached[78]' in a for a in args) and not os.path.exists(flag):\n"
+                    "    open(flag, 'w').close()\n"
+                    "    subprocess.run([real_tmux, '-S', sock_path, 'set-hook', '-g', 'client-attached[78]', 'display-message concurrent-foreign-uninstall'], check=True)\n"
+                    'os.execv(real_tmux, [real_tmux, *args])\n'
+                )
+                (wrap_c / 'tmux').chmod(0o755)
+                env_c = dict(env)
+                env_c['PATH'] = f'{wrap_c}:{env.get("PATH", "")}'
+                ru_c = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'uninstall-mouse'], capture_output=True, text=True, env=env_c)
+                self.assertEqual(ru_c.returncode, 0, ru_c.stderr)
+                self.assertTrue(flag_c.exists())
+                self.assertIn('preserving concurrently replaced foreign hook client-attached[78]', ru_c.stderr)
+                self.assertEqual(srv.hook_val('client-attached[78]'), 'display-message concurrent-foreign-uninstall')
+                self.assertEqual(srv.hook_val('client-session-changed[78]'), '')
+
+                # Fixture D: real command failure on guarded uninstall if-shell surfaces non-zero.
+                stub_dir = root / 'stub-cad-err'
+                stub_dir.mkdir()
+                (stub_dir / 'tmux').write_text(
+                    f'#!{sys.executable}\n'
+                    'import sys\n'
+                    'args = sys.argv[1:]\n'
+                    'if args[:2] == ["-S", "fake"]: args = args[2:]\n'
+                    'cmd = args[0] if args else ""\n'
+                    'if cmd == "list-sessions": sys.exit(0)\n'
+                    'if cmd == "show-options" and "-gv" in args:\n'
+                    f'    print({canon_hook!r})\n'
+                    '    sys.exit(0)\n'
+                    'if cmd == "if-shell":\n'
+                    '    print("mock guarded cad failure", file=sys.stderr)\n'
+                    '    sys.exit(1)\n'
+                    'sys.exit(0)\n'
+                )
+                (stub_dir / 'tmux').chmod(0o755)
+                env_d = self._clean_env(home)
+                env_d['PATH'] = str(stub_dir)
+                ru_err = subprocess.run([sys.executable, str(SCRIPT), '-S', 'fake', 'uninstall-mouse'], capture_output=True, text=True, env=env_d)
+                self.assertNotEqual(ru_err.returncode, 0)
+                self.assertIn('mock guarded cad failure', ru_err.stderr)
+            finally:
+                srv.run('kill-server', use_conf=False)
+
     def test_explicit_off_interleaving_race_preserved(self):
         self._require_tmux()
         real_tmux = shutil.which('tmux')

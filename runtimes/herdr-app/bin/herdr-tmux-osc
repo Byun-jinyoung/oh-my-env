@@ -28,6 +28,7 @@ MOUSE_HOOKS = ('client-attached', 'client-session-changed')
 MOUSE_HOOK_TAG = '--managed-hook=oh-my-env-oms-mouse-78'
 MOUSE_BRIDGE_OPT = '@oms_panel_mouse_bridge'
 MOUSE_BRIDGE_WAS_UNSET = 'was-unset'
+HOOK_CHANGED_SENTINEL = '__HERDR_HOOK_CHANGED__'
 SESSION_ID = re.compile(r'\$[0-9]+\Z')
 SELF = os.path.abspath(__file__)
 
@@ -76,6 +77,10 @@ def is_already_set_error(err):
 
 def tmux_arg(text):
     return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def escape_tmux_fmt(text):
+    return text.replace('#', '##').replace(',', '#,').replace('}', '#}')
 
 
 def _sh_dquote(text):
@@ -330,6 +335,8 @@ def uninstall_mouse():
         slot = f'{hook}[{MOUSE_HOOK_INDEX}]'
         rc, out, err = tmux_run('show-options', '-gv', slot)
         if rc != 0:
+            if is_no_server_error(rc, err):
+                return 0
             fail_msg(err.strip() or f'tmux show-options {slot} failed (exit {rc})')
             failed = True
             continue
@@ -339,9 +346,24 @@ def uninstall_mouse():
         if not is_owned_mouse_hook(current):
             fail_msg(f'preserving foreign hook {slot}: {current}')
             continue
-        rc, _, err = tmux_run('set-hook', '-gu', slot)
+        cond = f'#{{==:#{{{slot}}},{escape_tmux_fmt(current)}}}'
+        rc, out, err = tmux_run(
+            'if-shell', '-F', cond,
+            f"set-hook -gu '{slot}'",
+            f"display-message -p '{HOOK_CHANGED_SENTINEL}:#{{{slot}}}'",
+        )
         if rc != 0:
-            fail_msg(err.strip() or f'tmux set-hook -gu {slot} failed (exit {rc})')
+            if not is_no_server_error(rc, err):
+                fail_msg(err.strip() or f'tmux guarded uninstall {slot} failed (exit {rc})')
+                failed = True
+        elif out.startswith(HOOK_CHANGED_SENTINEL + ':'):
+            observed = out[len(HOOK_CHANGED_SENTINEL) + 1:].rstrip('\r\n')
+            if not observed:
+                continue
+            if not is_owned_mouse_hook(observed):
+                fail_msg(f'preserving concurrently replaced foreign hook {slot}: {observed}')
+                continue
+            fail_msg(f'hook {slot} changed concurrently to another owned entry; re-run uninstall-mouse')
             failed = True
     if restore_bridge_mouse_sessions() != 0:
         failed = True
@@ -384,14 +406,32 @@ def install():
         hook_val = mouse_hook_value()
         for hook in MOUSE_HOOKS:
             slot = f'{hook}[{MOUSE_HOOK_INDEX}]'
-            if mouse_slots.get(hook):
-                rc, _, err = tmux_run('set-hook', '-g', slot, hook_val)
+            captured = mouse_slots.get(hook, '')
+            if captured == hook_val:
+                continue
+            if captured:
+                cond = f'#{{==:#{{{slot}}},{escape_tmux_fmt(captured)}}}'
+                rc, out, err = tmux_run(
+                    'if-shell', '-F', cond,
+                    f"set-hook -g '{slot}' {tmux_arg(hook_val)}",
+                    f"display-message -p '{HOOK_CHANGED_SENTINEL}:#{{{slot}}}'",
+                )
+                if rc != 0:
+                    fail_msg(err.strip() or f'tmux guarded hook update {slot} failed (exit {rc})')
+                    failed = True
+                    mouse_blocked = True
+                elif out.startswith(HOOK_CHANGED_SENTINEL + ':'):
+                    observed = out[len(HOOK_CHANGED_SENTINEL) + 1:].rstrip('\r\n')
+                    if observed != hook_val:
+                        fail_msg(f'refusing to overwrite concurrently modified hook {slot}: {observed or "<empty>"}')
+                        failed = True
+                        mouse_blocked = True
             else:
                 rc, _, err = tmux_run('set-option', '-go', slot, hook_val)
-            if rc != 0:
-                fail_msg(err.strip() or f'tmux hook install {slot} failed (exit {rc})')
-                failed = True
-                mouse_blocked = True
+                if rc != 0:
+                    fail_msg(err.strip() or f'tmux hook install {slot} failed (exit {rc})')
+                    failed = True
+                    mouse_blocked = True
 
     if scan() != 0:
         failed = True
