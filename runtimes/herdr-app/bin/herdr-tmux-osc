@@ -78,8 +78,24 @@ def tmux_arg(text):
     return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
+def _sh_dquote(text):
+    escaped = text.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
+    return f'"{escaped}"'
+
+
+def _installed_helper_path():
+    return os.path.abspath(os.path.join(os.path.expanduser('~'), '.local', 'bin', 'herdr-tmux-osc'))
+
+
+def managed_helper_path():
+    installed = _installed_helper_path()
+    if os.path.lexists(installed) and os.path.realpath(installed) == os.path.realpath(SELF):
+        return installed
+    return SELF
+
+
 def mouse_hook_value():
-    cmd = f'{shlex.quote(SELF)} mouse {MOUSE_HOOK_TAG} #{{q:session_id}} #{{q:socket_path}}'
+    cmd = f'{_sh_dquote(managed_helper_path())} mouse {MOUSE_HOOK_TAG} #{{q:session_id}} #{{q:socket_path}}'
     return f'run-shell -b {tmux_arg(cmd)}'
 
 
@@ -115,11 +131,15 @@ def is_owned_mouse_hook(raw):
         tokens = shlex.split(cmd)
     except ValueError:
         return False
-    return (
-        len(tokens) == 5
-        and os.path.basename(tokens[0]) == 'herdr-tmux-osc'
-        and tokens[1:] == ['mouse', MOUSE_HOOK_TAG, '#{q:session_id}', '#{q:socket_path}']
-    )
+    if len(tokens) != 5 or tokens[1:] != ['mouse', MOUSE_HOOK_TAG, '#{q:session_id}', '#{q:socket_path}']:
+        return False
+    prog = tokens[0]
+    if not os.path.isabs(prog):
+        return False
+    if os.path.realpath(prog) == os.path.realpath(SELF):
+        return True
+    installed = _installed_helper_path()
+    return os.path.abspath(prog) == installed and not os.path.lexists(installed)
 
 
 def write_tty(tty, data):
@@ -211,7 +231,7 @@ def ensure_oms_session_mouse(session_id):
         return 'error'
     rc, out, err = tmux_run('display-message', '-p', '-t', session_id, '#{session_id}\t#{session_name}')
     if rc != 0:
-        if is_session_gone_error(err):
+        if is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
         fail_msg(err.strip() or f'tmux display-message failed for {session_id} (exit {rc})')
         return 'error'
@@ -221,7 +241,7 @@ def ensure_oms_session_mouse(session_id):
     session_name = parts[1]
     rc, repo, err = tmux_run('show-options', '-qv', '-t', session_id, '@oms_panel_repo')
     if rc != 0:
-        if is_session_gone_error(err):
+        if is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
         fail_msg(err.strip() or f'tmux show-options @oms_panel_repo failed for {session_id} (exit {rc})')
         return 'error'
@@ -229,7 +249,7 @@ def ensure_oms_session_mouse(session_id):
         return 'unchanged'
     rc, env_line, err = tmux_run('show-environment', '-t', session_id, 'OMS_PANEL_SESSION')
     if rc != 0:
-        if is_unknown_env_error(err) or is_session_gone_error(err):
+        if is_unknown_env_error(err) or is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
         fail_msg(err.strip() or f'tmux show-environment failed for {session_id} (exit {rc})')
         return 'error'
@@ -237,13 +257,13 @@ def ensure_oms_session_mouse(session_id):
         return 'unchanged'
     rc, _, err = tmux_run('set-option', '-o', '-t', session_id, 'mouse', 'on')
     if rc != 0:
-        if is_already_set_error(err) or is_session_gone_error(err):
+        if is_already_set_error(err) or is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
         fail_msg(err.strip() or f'tmux set-option -o mouse on failed for {session_id} (exit {rc})')
         return 'error'
     rc, _, err = tmux_run('set-option', '-t', session_id, MOUSE_BRIDGE_OPT, MOUSE_BRIDGE_WAS_UNSET)
     if rc != 0:
-        if is_session_gone_error(err):
+        if is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
         fail_msg(err.strip() or f'tmux set-option {MOUSE_BRIDGE_OPT} failed for {session_id} (exit {rc})')
         return 'error'
@@ -279,28 +299,21 @@ def restore_bridge_mouse_sessions():
             continue
         rc, marker, err = tmux_run('show-options', '-qv', '-t', sid, MOUSE_BRIDGE_OPT)
         if rc != 0:
-            if not is_session_gone_error(err):
+            if not is_session_gone_error(err) and not is_no_server_error(rc, err):
                 fail_msg(err.strip() or f'tmux show-options {MOUSE_BRIDGE_OPT} failed for {sid} (exit {rc})')
                 failed = True
             continue
         if marker.strip() != MOUSE_BRIDGE_WAS_UNSET:
             continue
-        rc, local_mouse, err = tmux_run('show-options', '-v', '-t', sid, 'mouse')
-        if rc != 0:
-            if not is_session_gone_error(err):
-                fail_msg(err.strip() or f'tmux show-options mouse failed for {sid} (exit {rc})')
-                failed = True
-            continue
-        if local_mouse.strip() == 'on':
-            rc, _, err = tmux_run('set-option', '-u', '-t', sid, 'mouse')
-            if rc != 0:
-                if not is_session_gone_error(err):
-                    fail_msg(err.strip() or f'tmux set-option -u mouse failed for {sid} (exit {rc})')
-                    failed = True
-                continue
-        rc, _, err = tmux_run('set-option', '-u', '-t', sid, MOUSE_BRIDGE_OPT)
-        if rc != 0 and not is_session_gone_error(err):
-            fail_msg(err.strip() or f'tmux set-option -u {MOUSE_BRIDGE_OPT} failed for {sid} (exit {rc})')
+        cond = f'#{{&&:#{{==:#{{{MOUSE_BRIDGE_OPT}}},{MOUSE_BRIDGE_WAS_UNSET}}},#{{==:#{{mouse}},1}}}}'
+        rc, _, err = tmux_run(
+            'if-shell', '-F', '-t', sid,
+            cond,
+            f'set-option -u -t {sid} mouse ; set-option -qu -t {sid} {MOUSE_BRIDGE_OPT}',
+            f'set-option -qu -t {sid} {MOUSE_BRIDGE_OPT}',
+        )
+        if rc != 0 and not is_session_gone_error(err) and not is_no_server_error(rc, err):
+            fail_msg(err.strip() or f'tmux guarded mouse restore failed for {sid} (exit {rc})')
             failed = True
     return 1 if failed else 0
 

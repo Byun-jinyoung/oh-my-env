@@ -2196,7 +2196,9 @@ assert "session-created[77]" in tmux
 assert "client-attached[78]" in tmux
 assert "client-session-changed[78]" in tmux
 assert "--managed-hook=oh-my-env-oms-mouse-78" in tmux
+assert "#{==:#{client-attached[78]}," in tmux
 assert "set-option -go" in tmux
+assert "#{m:" not in tmux
 assert "session-created[78]" not in tmux
 PY
 test -L "$h34/.local/bin/gjc-herdr" || fail "[34] gjc-herdr wrapper was not linked"

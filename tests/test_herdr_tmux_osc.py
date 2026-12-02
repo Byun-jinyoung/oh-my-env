@@ -279,45 +279,67 @@ class HerdrTmuxOscTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='herdr-tmux-foreign-') as td:
             root = Path(td)
             home = root / 'home'
-            home.mkdir()
+            bindir = home / '.local' / 'bin'
+            bindir.mkdir(parents=True)
+            (bindir / 'herdr-tmux-osc').symlink_to(SCRIPT)
+            foreign_dir = root / 'foreign'
+            foreign_dir.mkdir()
+            foreign_helper = foreign_dir / 'herdr-tmux-osc'
+            foreign_helper.write_text('#!/bin/sh\nexit 0\n')
+            foreign_helper.chmod(0o755)
+            spoof_backup = 'run-shell -b "/foreign/herdr-tmux-osc-backup mouse --managed-hook=oh-my-env-oms-mouse-78 ignored"'
+            spoof_basename = f'run-shell -b "\\"{foreign_helper}\\" mouse --managed-hook=oh-my-env-oms-mouse-78 #{{q:session_id}} #{{q:socket_path}}"'
             env = self._clean_env(home)
 
-            # 1. Config loading with pre-existing foreign client-attached[78]
+            # 1. Config loading & source-file refuse both spoofed foreign [78] shapes and reload cleanly after install
             conf = root / 'combined.conf'
             conf.write_text(
-                "set-hook -g 'client-attached[78]' 'display-message foreign-conf'\n"
+                f"set-hook -g 'client-attached[78]' '{spoof_backup}'\n"
                 + TMUX_CONF.read_text()
             )
             srv_conf = TmuxServer(f'herdr-m1-fconf-{os.getpid()}', conf, env)
             try:
                 srv_conf.must('new-session', '-d', '-s', 's1', 'sleep 60')
-                self.assertEqual(srv_conf.hook_val('client-attached[78]'), 'display-message foreign-conf')
+                self.assertEqual(srv_conf.hook_val('client-attached[78]'), spoof_backup)
                 self.assertIn('--managed-hook=oh-my-env-oms-mouse-78', srv_conf.hook_val('client-session-changed[78]'))
 
-                r_src = srv_conf.run('source-file', str(TMUX_CONF), use_conf=False)
-                self.assertNotEqual(r_src.returncode, 0)
-                self.assertIn('already set: client-attached[78]', r_src.stdout + r_src.stderr)
-                self.assertEqual(srv_conf.hook_val('client-attached[78]'), 'display-message foreign-conf')
+                r_src1 = srv_conf.run('source-file', str(TMUX_CONF), use_conf=False)
+                self.assertNotEqual(r_src1.returncode, 0)
+                self.assertIn('already set: client-attached[78]', r_src1.stdout + r_src1.stderr)
+                self.assertEqual(srv_conf.hook_val('client-attached[78]'), spoof_backup)
+
+                srv_conf.must('set-hook', '-g', 'client-attached[78]', spoof_basename)
+                r_src2 = srv_conf.run('source-file', str(TMUX_CONF), use_conf=False)
+                self.assertNotEqual(r_src2.returncode, 0)
+                self.assertIn('already set: client-attached[78]', r_src2.stdout + r_src2.stderr)
+                self.assertEqual(srv_conf.hook_val('client-attached[78]'), spoof_basename)
+
+                srv_conf.must('set-hook', '-gu', 'client-attached[78]')
+                sock_conf = srv_conf.must('display-message', '-p', '#{socket_path}').strip()
+                r_inst_conf = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_conf, 'install'], capture_output=True, text=True, env=env)
+                self.assertEqual(r_inst_conf.returncode, 0, r_inst_conf.stderr)
+                r_src_ok = srv_conf.run('source-file', str(TMUX_CONF), use_conf=False)
+                self.assertEqual(r_src_ok.returncode, 0, r_src_ok.stdout + r_src_ok.stderr)
             finally:
                 srv_conf.run('kill-server', use_conf=False)
 
-            # 2. Live install refuses foreign [78] (including spoofed-tag command) and leaves both intact
+            # 2. Live install refuses foreign [78] (including backup-exec and foreign same-basename spoofs)
             srv_live = TmuxServer(f'herdr-m1-flive-{os.getpid()}', '/dev/null', env)
             try:
                 s_live = self._mk_session(srv_live, 'oms-live', repo='/repo/live', env_session='oms-live')
-                srv_live.must('set-hook', '-g', 'client-attached[78]', 'display-message foreign-live')
-                srv_live.must('set-hook', '-g', 'client-session-changed[78]', 'run-shell -b "echo spoof --managed-hook=oh-my-env-oms-mouse-78"')
+                srv_live.must('set-hook', '-g', 'client-attached[78]', spoof_backup)
+                srv_live.must('set-hook', '-g', 'client-session-changed[78]', spoof_basename)
                 sock_path = srv_live.must('display-message', '-p', '#{socket_path}').strip()
 
                 ri = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env)
                 self.assertNotEqual(ri.returncode, 0)
                 self.assertIn('refusing to overwrite foreign hook', ri.stderr)
-                self.assertEqual(srv_live.hook_val('client-attached[78]'), 'display-message foreign-live')
-                self.assertEqual(srv_live.hook_val('client-session-changed[78]'), 'run-shell -b "echo spoof --managed-hook=oh-my-env-oms-mouse-78"')
+                self.assertEqual(srv_live.hook_val('client-attached[78]'), spoof_backup)
+                self.assertEqual(srv_live.hook_val('client-session-changed[78]'), spoof_basename)
                 self.assertEqual(srv_live.local_mouse(s_live), '')
                 self.assertIn('session-created[77]', srv_live.must('show-hooks', '-g'))
 
-                # 3. Uninstall removes only positively owned [78] and preserves foreign [78] slots
+                # 3. Uninstall removes only positively owned [78] and preserves both spoofed foreign [78] slots
                 srv_live.must('set-hook', '-gu', 'client-attached[78]')
                 srv_live.must('set-hook', '-gu', 'client-session-changed[78]')
                 ri_ok = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env)
@@ -325,23 +347,75 @@ class HerdrTmuxOscTests(unittest.TestCase):
                 self.assertEqual(srv_live.local_mouse(s_live), 'on')
                 self.assertEqual(srv_live.bridge_marker(s_live), 'was-unset')
 
-                srv_live.must('set-hook', '-g', 'client-attached[78]', 'display-message foreign-user')
+                srv_live.must('set-hook', '-g', 'client-attached[78]', spoof_basename)
                 ru = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'uninstall-mouse'], capture_output=True, text=True, env=env)
                 self.assertEqual(ru.returncode, 0, ru.stderr)
                 self.assertIn('preserving foreign hook client-attached[78]', ru.stderr)
-                self.assertEqual(srv_live.hook_val('client-attached[78]'), 'display-message foreign-user')
+                self.assertEqual(srv_live.hook_val('client-attached[78]'), spoof_basename)
                 self.assertEqual(srv_live.hook_val('client-session-changed[78]'), '')
                 self.assertEqual(srv_live.local_mouse(s_live), '')
                 self.assertEqual(srv_live.bridge_marker(s_live), '')
 
-                srv_live.must('set-hook', '-g', 'client-session-changed[78]', 'run-shell -b "echo spoof --managed-hook=oh-my-env-oms-mouse-78"')
+                srv_live.must('set-hook', '-g', 'client-session-changed[78]', spoof_backup)
                 ru_spoof = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'uninstall-mouse'], capture_output=True, text=True, env=env)
                 self.assertEqual(ru_spoof.returncode, 0, ru_spoof.stderr)
                 self.assertIn('preserving foreign hook client-session-changed[78]', ru_spoof.stderr)
-                self.assertEqual(srv_live.hook_val('client-attached[78]'), 'display-message foreign-user')
-                self.assertEqual(srv_live.hook_val('client-session-changed[78]'), 'run-shell -b "echo spoof --managed-hook=oh-my-env-oms-mouse-78"')
+                self.assertEqual(srv_live.hook_val('client-attached[78]'), spoof_basename)
+                self.assertEqual(srv_live.hook_val('client-session-changed[78]'), spoof_backup)
             finally:
                 srv_live.run('kill-server', use_conf=False)
+
+    def test_rollback_interleaving_explicit_off_preserved(self):
+        self._require_tmux()
+        real_tmux = shutil.which('tmux')
+        self.assertIsNotNone(real_tmux)
+        with tempfile.TemporaryDirectory(prefix='herdr-tmux-rb-race-') as td:
+            root = Path(td)
+            env = self._clean_env(root)
+            srv = TmuxServer(f'herdr-m1-rb-race-{os.getpid()}', '/dev/null', env)
+            try:
+                s_rb = self._mk_session(srv, 'oms-rb-race', repo='/repo/rb', env_session='oms-rb-race')
+                s_c1 = self._mk_session(srv, 'oms-c1-keep', repo='/repo/c1', env_session='oms-c1-keep', mouse='on')
+                sock_path = srv.must('display-message', '-p', '#{socket_path}').strip()
+
+                ri = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env)
+                self.assertEqual(ri.returncode, 0, ri.stderr)
+                self.assertEqual(srv.local_mouse(s_rb), 'on')
+                self.assertEqual(srv.bridge_marker(s_rb), 'was-unset')
+                self.assertEqual(srv.local_mouse(s_c1), 'on')
+                self.assertEqual(srv.bridge_marker(s_c1), '')
+                # Global lookalike bridge option must not cause C1 session rollback.
+                srv.must('set-option', '-g', '@oms_panel_mouse_bridge', 'was-unset')
+
+                wrap_dir = root / 'wrap-bin'
+                wrap_dir.mkdir()
+                marker = root / 'rb-raced.flag'
+                wrapper = wrap_dir / 'tmux'
+                wrapper.write_text(
+                    f'#!{sys.executable}\n'
+                    'import os, subprocess, sys\n'
+                    f'real_tmux = {real_tmux!r}\n'
+                    f'sock_path = {sock_path!r}\n'
+                    f'sid = {s_rb!r}\n'
+                    f'marker = {str(marker)!r}\n'
+                    'args = sys.argv[1:]\n'
+                    "if 'if-shell' in args and sid in args and not os.path.exists(marker):\n"
+                    "    open(marker, 'w').close()\n"
+                    "    subprocess.run([real_tmux, '-S', sock_path, 'set-option', '-t', sid, 'mouse', 'off'], check=True)\n"
+                    'os.execv(real_tmux, [real_tmux, *args])\n'
+                )
+                wrapper.chmod(0o755)
+
+                race_env = dict(env)
+                race_env['PATH'] = f'{wrap_dir}:{env.get("PATH", "")}'
+                ru = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'uninstall-mouse'], capture_output=True, text=True, env=race_env)
+                self.assertEqual(ru.returncode, 0, ru.stderr)
+                self.assertTrue(marker.exists())
+                self.assertEqual(srv.local_mouse(s_rb), 'off')
+                self.assertEqual(srv.bridge_marker(s_rb), '')
+                self.assertEqual(srv.local_mouse(s_c1), 'on')
+            finally:
+                srv.run('kill-server', use_conf=False)
 
     def test_explicit_off_interleaving_race_preserved(self):
         self._require_tmux()
@@ -479,12 +553,16 @@ class HerdrTmuxOscTests(unittest.TestCase):
             self.assertEqual(r_sync_ok.returncode, 0, r_sync_ok.stderr)
             self.assertIn('ERRORS=0', r_sync_ok.stdout)
 
-            # 4. Real tmux: missing socket is no-op; inaccessible socket fails visibly
+            # 4. Real tmux: missing socket is no-op across install/uninstall/targeted mouse; inaccessible socket fails visibly
             if shutil.which('tmux') is not None:
                 env = self._clean_env(root)
                 missing_sock = str(root / 'no-such-sock')
                 self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), '-S', missing_sock, 'install'], capture_output=True, text=True, env=env).returncode, 0)
                 self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), '-S', missing_sock, 'uninstall-mouse'], capture_output=True, text=True, env=env).returncode, 0)
+                r_miss_targeted = subprocess.run([sys.executable, str(SCRIPT), '-S', missing_sock, 'mouse', '$0'], capture_output=True, text=True, env=env)
+                self.assertEqual(r_miss_targeted.returncode, 0, r_miss_targeted.stderr)
+                r_miss_hook = subprocess.run([sys.executable, str(SCRIPT), 'mouse', '--managed-hook=oh-my-env-oms-mouse-78', '$0', missing_sock], capture_output=True, text=True, env=env)
+                self.assertEqual(r_miss_hook.returncode, 0, r_miss_hook.stderr)
 
                 if os.geteuid() != 0:
                     perm_sock = str(root / 'perm-sock')
