@@ -130,7 +130,7 @@ herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 nam
 - `lcdd-local`과 `lcdd-server`는 IP가 같고 포트만 다른 **별개 서버**다(hostname, machine-id 다름).
 - ProxyJump 경로에서는 점프 호스트가 이름을 해석하므로 `HostName`은 IP로 쓴다. 이 Mac의 `/etc/hosts`에만 있는 `ai-master` 같은 이름은 쓰지 않는다.
 - `lcdd-master`(구 `lcdd-cluster`)와 `lcdd-ai-master`는 호스트명이 둘 다 `master`지만 서로 다른 서버다(machine-id, IP 다름).
-- 이름 통일 결정(2026-12-02): 표준 이름은 `lcdd-master`로 통일하고 bare `master` 별칭은 제거했다(호출부 `alias master`·`scp_master`는 `lcdd-master`로 이관). 클러스터 오프라인 동안 `lcdd-cluster`는 herdr transport 호환 별칭(`Host lcdd-master lcdd-cluster`)으로만 유지하며, 온라인 복구 뒤 게이트 절차(hc·herdr 상태 스냅샷/백업 → 비대화형 `ssh lcdd-master` 확인 → `hc machine rm` 후 `add lcdd-master` → 동일 machine id·`connected`·`herdr-app status` 오류 없음 검증)를 통과하면 `lcdd-cluster` 별칭을 제거한다.
+- 이름 통일 결정(2026-12-02): 표준 이름은 `lcdd-master`로 통일하고 bare `master` 별칭은 제거했다(호출부 `alias master`·`scp_master`는 `lcdd-master`로 이관). 클러스터 오프라인 동안 `lcdd-cluster`는 herdr transport 호환 별칭(`Host lcdd-master lcdd-cluster`)으로만 유지한다. 온라인 도달성만으로는 `rm`/`add` 권한이 생기지 않으며, 온라인 복구 뒤 Main의 명시적 승인(admission) 하에 게이트 절차(hc·herdr·OMS 상태 스냅샷·백업 → 비대화형 `ssh lcdd-master` 확인 → `hc machine rm` 후 `add lcdd-master` → 동일 machine id·`connected`·`herdr-app status` 오류 없음 및 `hc ls`의 터미널 id·`parent`·라벨, `herdr-app ls`의 pane·탭·space·레이아웃 배치, OMS 바인딩의 전후 스냅샷 일치 검증)를 모두 통과했을 때만 `lcdd-cluster` 별칭을 제거한다. 검증에 실패하면 `lcdd-cluster` 호환 별칭을 유지하고 저장된 상태로 이전 transport(`target=lcdd-cluster`)로 복구한다.
 - 2026-11-09 `herdr-app status`에서 `lcdd-ai-master`가 `UNKNOWN port 65535`로, `lcdd-local`이 timeout으로 연결 실패했다. 원인은 확인하지 못했다 `[미확인]`.
 
 ## 제약
