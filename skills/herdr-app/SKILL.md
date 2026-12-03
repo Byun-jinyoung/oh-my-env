@@ -65,6 +65,22 @@ Agents report state with OSC 7501 after asking the terminal `OSC 7501;?`.
 - Inside tmux (OMS panel main): tmux drops the query, so `herdr-tmux-osc` (tmux hooks
   in `~/.tmux.conf`) pipes each panel main pane, answers the query and relays the
   reports. It covers agents started after the pipe; restart an older agent.
+- OMS panel mouse (bridge in `~/.tmux.conf`, hook index `78`): OMS docs state
+  session `mouse on`, but OMS currently sets it only when opening orchestrator
+  windows (`docs/TERMINAL-PANEL.md:2697` drift). `client-attached`/`client-session-changed`
+  run `herdr-tmux-osc mouse` (exact managed helper path + args match; foreign
+  hooks already at index `78` are refused), atomically setting session-local
+  `mouse on` via `set-option -o` only when `@oms_panel_repo` is non-empty,
+  session env `OMS_PANEL_SESSION == #{session_name}`, and local `mouse` is unset,
+  recording `@oms_panel_mouse_bridge=was-unset` on changed sessions only (global
+  `mouse` and root bindings untouched).
+  Rollback (persistent): `setup.sh sync` rewrites `~/.tmux.conf` and runs
+  `herdr-tmux-osc install` unconditionally, so run (1) `herdr-tmux-osc uninstall-mouse`
+  first (while the bridge helper link still exists) to remove only owned `[78]`
+  hooks and atomically unset `mouse` only on sessions still `on` with
+  `@oms_panel_mouse_bridge=was-unset` (preserving C1/OMS/pre-existing/later
+  explicit choices; never run a blanket `set-option -u`), then (2) revert the
+  C3 commits in the `oh-my-env` source and run `setup.sh sync` (`[77]` stays).
 - agy-app (Antigravity desktop): `agy-app-herdr` keeps a stand-in terminal named
   `agy-app` fed by agy hooks (`~/.gemini/config/hooks.json`, group `herdr-agy-app`).
   App tool-approval waits show as working (agy has no permission hook).

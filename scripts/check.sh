@@ -260,6 +260,9 @@ if [ "$TESTS" = 1 ]; then
   if [ -f tests/test_agy_app_herdr.py ]; then
     stage "agy-app-herdr tests" python3 -m unittest tests/test_agy_app_herdr.py
   fi
+  if [ -f tests/test_herdr_tmux_osc.py ]; then
+    stage "herdr-tmux-osc tests" python3 -m unittest tests/test_herdr_tmux_osc.py
+  fi
   if [ -f tests/test-my-agents-stand.mjs ]; then
     stage "my-agents stand tests" node tests/test-my-agents-stand.mjs
   fi
