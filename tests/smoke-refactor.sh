@@ -2556,4 +2556,176 @@ grep -q "CODEX_RELEASE='\"\$CODEX_VERSION\"'" "$ROOT/lib/sync/external-tools.sh"
 grep -q 'omo-ai@\$OMO_VERSION' "$ROOT/lib/sync/agent-clis.sh" || fail "[38] omo install ignores the pin"
 grep -q 'hc update --version \$HC_VERSION' "$ROOT/lib/sync/agent-clis.sh" || fail "[38] hc update ignores the pin"
 
+echo "[39] RTK and graphify sync never write through OMS global-rules symlinks"
+t39="$TMP/t39"
+oms39="$t39/oms"
+mkdir -p "$oms39/rules" "$t39/bin"
+printf '# Global Coding Rules\n\nDefault: concise.\n' > "$oms39/rules/global-AGENTS.md"
+git -C "$oms39" init -q
+git -C "$oms39" config user.email test@example.com
+git -C "$oms39" config user.name test
+git -C "$oms39" add rules/global-AGENTS.md
+git -C "$oms39" commit -qm "baseline"
+cp "$oms39/rules/global-AGENTS.md" "$t39/baseline-global-AGENTS.md"
+
+cat > "$t39/bin/rtk" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$RTK_CALLS_LOG"
+has_codex=0; has_hook_only=0; has_gemini=0
+for a in "$@"; do
+  case "$a" in
+    --codex) has_codex=1 ;;
+    --hook-only) has_hook_only=1 ;;
+    --gemini) has_gemini=1 ;;
+  esac
+done
+if [ "$has_codex" = 1 ] && [ "$has_hook_only" = 1 ]; then
+  echo "rtk: --codex cannot be combined with --hook-only" >&2
+  exit 1
+fi
+if [ "$has_codex" = 1 ]; then
+  printf '\n@%s/.codex/RTK.md\n' "$HOME" >> "$HOME/.codex/AGENTS.md"
+  exit 0
+fi
+if [ "$has_gemini" = 1 ]; then
+  mkdir -p "$HOME/.gemini"
+  printf '# Command output\n' > "$HOME/.gemini/GEMINI.md"
+  exit 0
+fi
+if [ "$has_hook_only" = 0 ]; then
+  printf '\n@RTK.md\n' >> "$HOME/.claude/CLAUDE.md"
+fi
+python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+if not any(isinstance(e, dict) and e.get("matcher") == "Bash" and any(isinstance(h, dict) and h.get("command") == "rtk hook claude" for h in e.get("hooks", [])) for e in pre):
+    pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]})
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+SH
+chmod +x "$t39/bin/rtk"
+
+cat > "$t39/bin/graphify" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+mkdir -p "$cfg/skills/graphify"
+printf '# graphify skill\n' > "$cfg/skills/graphify/SKILL.md"
+printf '\n# graphify\n- **graphify** (`%s/skills/graphify/SKILL.md`)\n' "$cfg" >> "$cfg/CLAUDE.md"
+SH
+chmod +x "$t39/bin/graphify"
+
+setup_home39() {
+  local h="$1"
+  mkdir -p "$h/.claude" "$h/.codex" "$h/.gemini" "$h/.agents" "$h/.local/bin"
+  ln -s "$oms39/rules/global-AGENTS.md" "$h/.claude/CLAUDE.md"
+  ln -s "$oms39/rules/global-AGENTS.md" "$h/.codex/AGENTS.md"
+  ln -s "$oms39/rules/global-AGENTS.md" "$h/.gemini/AGENTS.md"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"foreign-claude-hook"}]}]}}\n' \
+    > "$h/.claude/settings.json"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"local_shell","hooks":[{"type":"command","command":"foreign-codex-hook"}]}]}}\n' \
+    > "$h/.codex/hooks.json"
+}
+
+verify_home39() {
+  local label="$1" h="$2" expect_rtk="$3" expect_gfy="$4"
+  cmp -s "$t39/baseline-global-AGENTS.md" "$oms39/rules/global-AGENTS.md" \
+    || fail "[39:$label] sync wrote through symlink into OMS rules/global-AGENTS.md"
+  [ -z "$(git -C "$oms39" status --porcelain)" ] \
+    || fail "[39:$label] OMS checkout dirtied after sync"
+  for link in "$h/.claude/CLAUDE.md" "$h/.codex/AGENTS.md" "$h/.gemini/AGENTS.md"; do
+    [ -L "$link" ] && [ "$(readlink "$link")" = "$oms39/rules/global-AGENTS.md" ] \
+      || fail "[39:$label] symlink altered: $link"
+  done
+  [ ! -e "$h/.codex/AGENTS.override.md" ] \
+    || fail "[39:$label] AGENTS.override.md must not be created"
+  for rf in rtk.md graphify.md; do
+    [ "$(readlink "$h/.claude/rules/$rf")" = "$ROOT/runtimes/claude/rules/$rf" ] \
+      || fail "[39:$label] Claude rule $rf not linked"
+  done
+  grep -q 'rtk bypass' "$h/.claude/rules/rtk.md" || fail "[39:$label] rtk.md missing bypass guidance"
+  grep -q '/graphify' "$h/.claude/rules/graphify.md" || fail "[39:$label] graphify.md missing trigger"
+  python3 - "$h" "$expect_rtk" "$expect_gfy" <<'PY' || fail "[39:$label] hook wiring assertion failed"
+import json, sys
+from pathlib import Path
+h, expect_rtk, expect_gfy = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
+c = json.loads((h / ".claude/settings.json").read_text(encoding="utf-8"))
+c_pre = [h_["command"] for e in c.get("hooks", {}).get("PreToolUse", []) for h_ in e.get("hooks", []) if isinstance(h_, dict)]
+c_post = [h_["command"] for e in c.get("hooks", {}).get("PostToolUse", []) for h_ in e.get("hooks", []) if isinstance(h_, dict)]
+assert "foreign-claude-hook" in c_pre, f"lost foreign claude hook: {c_pre}"
+if expect_rtk:
+    assert c_pre.count("rtk hook claude") == 1, f"expected 1 rtk hook claude, got {c_pre}"
+assert sum("graphify-out/.graphify-nudged" in x for x in c_post) == 1, f"expected 1 claude graphify hook, got {c_post}"
+x = json.loads((h / ".codex/hooks.json").read_text(encoding="utf-8"))
+x_pre = [h_["command"] for e in x.get("hooks", {}).get("PreToolUse", []) for h_ in e.get("hooks", []) if isinstance(h_, dict)]
+x_post = [h_["command"] for e in x.get("hooks", {}).get("PostToolUse", []) for h_ in e.get("hooks", []) if isinstance(h_, dict)]
+assert "foreign-codex-hook" in x_pre, f"lost foreign codex hook: {x_pre}"
+if expect_rtk:
+    assert x_pre.count("rtk hook codex") == 1, f"expected 1 rtk hook codex, got {x_pre}"
+assert sum("graphify-out/.graphify-nudged" in y for y in x_post) == 1, f"expected 1 codex graphify hook, got {x_post}"
+if expect_gfy:
+    assert (h / ".claude/skills/graphify/SKILL.md").is_file(), "graphify SKILL.md missing"
+    assert (h / ".agents/skills/graphify").is_symlink(), "graphify agents mirror missing"
+PY
+}
+
+# 39a: faithful stubs (runs unconditionally, including CI without rtk/graphify)
+h39="$t39/home-stub"
+setup_home39 "$h39"
+ln -s "$t39/bin/rtk" "$h39/.local/bin/rtk"
+RTK_CALLS_LOG="$t39/rtk.calls" HOME="$h39" PATH="$t39/bin:$PATH" \
+bash -c '
+  set -euo pipefail
+  SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+  GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+  LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+  source "$SCRIPT_DIR/lib/common.sh"
+  source "$SCRIPT_DIR/lib/sync/agent-clis.sh"
+  source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+  for _ in 1 2; do
+    sync_user_agent_rules
+    sync_rtk_hooks
+    sync_graphify_skill
+    sync_graphify_hooks
+  done
+' _ "$ROOT" "$t39/stub.log" >/dev/null || fail "[39:stub] two consecutive sync runs failed"
+verify_home39 "stub" "$h39" 1 1
+grep -q -- '--hook-only --auto-patch' "$t39/rtk.calls" || fail "[39:stub] Claude rtk init did not pass --hook-only --auto-patch"
+if grep -q -- '--codex' "$t39/rtk.calls"; then
+  fail "[39:stub] rtk init --codex must not be called"
+fi
+
+# 39b: real installed rtk + graphify binaries when available on this host
+real_rtk="$(command -v rtk 2>/dev/null || true)"
+real_gfy="$(command -v graphify 2>/dev/null || true)"
+if [ -n "$real_rtk" ] || [ -n "$real_gfy" ]; then
+  h39r="$t39/home-real"
+  setup_home39 "$h39r"
+  [ -n "$real_rtk" ] && ln -s "$real_rtk" "$h39r/.local/bin/rtk"
+  real_path="$h39r/.local/bin"
+  [ -n "$real_gfy" ] && real_path="$real_path:$(dirname "$real_gfy")"
+  HOME="$h39r" PATH="$real_path:$PATH" \
+  bash -c '
+    set -euo pipefail
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+    GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/agent-clis.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    for _ in 1 2; do
+      sync_user_agent_rules
+      sync_rtk_hooks
+      sync_graphify_skill
+      sync_graphify_hooks
+    done
+  ' _ "$ROOT" "$t39/real.log" >/dev/null || fail "[39:real] two consecutive real-CLI sync runs failed"
+  verify_home39 "real" "$h39r" "$([ -n "$real_rtk" ] && echo 1 || echo 0)" "$([ -n "$real_gfy" ] && echo 1 || echo 0)"
+fi
+
 echo "smoke-refactor OK"

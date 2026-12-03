@@ -451,45 +451,7 @@ PYEOF
       log_and_print "    [WARN] RTK install failed. See https://github.com/rtk-ai/rtk"
     fi
   fi
-  # RTK hook integrity.
-  # rtk >= 0.38 registers the hook by writing
-  #   PreToolUse[Bash] -> { "command": "rtk hook claude" }
-  # directly into settings.json via `rtk init -g`. There is no longer a
-  # separate `rtk-rewrite.sh` shell script. (Older setup.sh wired a custom
-  # script path; that whole branch is obsolete in rtk 0.38+.)
-  if command -v rtk &>/dev/null; then
-    run_with_timeout "RTK init -g" "rtk init -g --auto-patch < /dev/null" | tail -3 || true
-    if command -v python3 &>/dev/null; then
-      python3 - "$CONFIG_DIR/settings.json" << 'PYEOF' | sed 's/^/    /'
-import json, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.exists():
-    print("[WARN] settings.json missing — RTK hook check skipped")
-    sys.exit(0)
-try:
-    data = json.loads(p.read_text())
-except Exception as e:
-    print(f"[WARN] settings.json unparseable ({e})")
-    sys.exit(0)
-pre = data.get("hooks", {}).get("PreToolUse", [])
-wired = any(
-    isinstance(e, dict) and e.get("matcher") == "Bash" and any(
-        isinstance(h, dict) and h.get("command", "").startswith("rtk hook claude")
-        for h in e.get("hooks", [])
-    ) for e in pre
-)
-print("[OK] RTK hook wired (rtk hook claude)" if wired
-      else "[WARN] RTK hook not in settings.json — run `rtk init -g` manually")
-PYEOF
-    fi
-  fi
-  # RTK for Codex + Gemini (Claude RTK hook wired above)
-  if [ -x "$RTK_BIN" ]; then
-    run_with_timeout "RTK init Codex" "$RTK_BIN init -g --codex < /dev/null" | tail -1 || true
-    run_with_timeout "RTK init Gemini" "$RTK_BIN init -g --gemini --auto-patch < /dev/null" | tail -1 || true
-    # GEMINI.md is left as RTK writes it: global rules are OMS's, not re-assembled here.
-  fi
+  sync_rtk_hooks
   # Graphify — package name is graphifyy; CLI command is graphify.
   # The graphify CLI is the source of truth for ~/.claude/skills/graphify/SKILL.md
   # (each machine's graphifyy version differs — repo-level SKILL.md would drift).
@@ -518,23 +480,7 @@ PYEOF
   else
     log_and_print "    [WARN] Graphify missing. Install uv first, then run: uv tool install graphifyy==$GRAPHIFY_VERSION"
   fi
-  # Sync the Claude skill from the freshly installed graphify, so the SKILL.md
-  # always matches the graphifyy package version on this machine (fixes the
-  # "skill 0.5.2 vs package 0.8.11" mismatch warning that fires on every call).
-  if command -v graphify &>/dev/null; then
-    run_with_timeout "graphify install (claude)" "graphify install --platform claude < /dev/null" \
-      | sed 's/^/    /' || true
-    # Mirror into ~/.agents/skills so codex/gemini see the same SKILL via their
-    # shared agents-skills scan. Replace any prior oh-my-env symlink.
-    if [ -d "$HOME/.claude/skills/graphify" ]; then
-      mkdir -p "$AGENTS_DIR/skills"
-      if [ -L "$AGENTS_DIR/skills/graphify" ] || [ -e "$AGENTS_DIR/skills/graphify" ]; then
-        rm -rf "$AGENTS_DIR/skills/graphify"
-      fi
-      ln -s "$HOME/.claude/skills/graphify" "$AGENTS_DIR/skills/graphify"
-      log_and_print "    [OK] graphify mirrored to $AGENTS_DIR/skills/graphify"
-    fi
-  fi
+  sync_graphify_skill
   # code-review-graph (CRG) — required by triangle-review + codebase-scan
   # CRG requires Python >=3.10. Use `uv tool install` for isolated env that works
   # regardless of system Python version. Fall back to pip3 only when uv missing.
@@ -569,5 +515,164 @@ PYEOF
     fi
   else
     log_and_print "    [WARN] codegraph missing. Install Node.js + npm, then: npm i -g @colbymchenry/codegraph"
+  fi
+}
+
+# Wire RTK hooks for Claude, Codex, and Gemini without writing through OMS-managed
+# global rules symlinks (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md).
+sync_rtk_hooks() {
+  local config_dir="${CONFIG_DIR:-$HOME/.claude}"
+  local codex_dir="${CODEX_DIR:-$HOME/.codex}"
+  local gemini_dir="${GEMINI_DIR:-$HOME/.gemini}"
+  local rtk_bin="${RTK_BIN:-$HOME/.local/bin/rtk}"
+  local rtk_cmd=""
+  if [ -x "$rtk_bin" ]; then
+    rtk_cmd="$rtk_bin"
+  elif command -v rtk &>/dev/null; then
+    rtk_cmd="$(command -v rtk)"
+  fi
+
+  # Claude RTK hook integrity.
+  # rtk >= 0.38 registers PreToolUse[Bash] -> { "command": "rtk hook claude" }
+  # in settings.json. Per `rtk init --help`, `--hook-only` ("Hook only, no RTK.md")
+  # patches settings.json without appending `@RTK.md` to ~/.claude/CLAUDE.md (an
+  # OMS symlink). Claude receives RTK guidance via runtimes/claude/rules/rtk.md.
+  if [ -n "$rtk_cmd" ]; then
+    PATH="$(dirname "$rtk_cmd"):$PATH" \
+      run_with_timeout "RTK init -g (hook-only)" "rtk init -g --hook-only --auto-patch < /dev/null" | tail -3 || true
+    if command -v python3 &>/dev/null; then
+      python3 - "$config_dir/settings.json" << 'PYEOF' | sed 's/^/    /'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.exists():
+    print("[WARN] settings.json missing — RTK hook check skipped")
+    sys.exit(0)
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception as e:
+    print(f"[WARN] settings.json unparseable ({e})")
+    sys.exit(0)
+pre = data.get("hooks", {}).get("PreToolUse", [])
+wired = any(
+    isinstance(e, dict) and e.get("matcher") == "Bash" and any(
+        isinstance(h, dict) and h.get("command", "").startswith("rtk hook claude")
+        for h in e.get("hooks", [])
+    ) for e in pre
+)
+print("[OK] RTK hook wired (rtk hook claude)" if wired
+      else "[WARN] RTK hook not in settings.json — run `rtk init -g --hook-only --auto-patch` manually")
+PYEOF
+    fi
+  fi
+
+  # Codex RTK hook + Gemini RTK init.
+  # Per `rtk init --help`, `--codex` targets "PreToolUse hook + AGENTS.md + RTK.md"
+  # and rejects `--hook-only` (`rtk: --codex cannot be combined with --hook-only`).
+  # Calling `rtk init -g --codex` appends `@<HOME>/.codex/RTK.md` through the OMS
+  # symlink ~/.codex/AGENTS.md, dirtying ~/.oh-my-setting. Wire the PreToolUse
+  # hook directly into hooks.json instead; never touch AGENTS.md or create
+  # AGENTS.override.md (which shadows OMS rules).
+  if [ -n "$rtk_cmd" ]; then
+    if command -v python3 &>/dev/null; then
+      python3 - "$codex_dir/hooks.json" << 'PYEOF' | sed 's/^/    /'
+import json, os, sys, tempfile
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if p.is_symlink():
+    print(f"[WARN] {p} is a symlink — Codex RTK hook skipped")
+    sys.exit(0)
+p.parent.mkdir(parents=True, exist_ok=True)
+if p.exists():
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"[WARN] {p} unparseable ({e}) — Codex RTK hook skipped")
+        sys.exit(0)
+    if not isinstance(data, dict):
+        print(f"[WARN] {p} root is not a JSON object — Codex RTK hook skipped")
+        sys.exit(0)
+else:
+    data = {}
+hooks = data.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    print(f"[WARN] {p} hooks is not an object — Codex RTK hook skipped")
+    sys.exit(0)
+pre = hooks.setdefault("PreToolUse", [])
+if not isinstance(pre, list):
+    print(f"[WARN] {p} hooks.PreToolUse is not a list — Codex RTK hook skipped")
+    sys.exit(0)
+wired = any(
+    isinstance(e, dict)
+    and e.get("matcher") == "Bash"
+    and any(
+        isinstance(h, dict) and h.get("command", "").startswith("rtk hook codex")
+        for h in e.get("hooks", [])
+    )
+    for e in pre
+)
+if wired:
+    print("[OK] Codex RTK hook wired (rtk hook codex)")
+    sys.exit(0)
+pre.append({
+    "matcher": "Bash",
+    "hooks": [{"type": "command", "command": "rtk hook codex"}],
+})
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".hooks.json.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    if p.exists():
+        os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+print("[OK] Codex RTK hook wired (rtk hook codex)")
+PYEOF
+    fi
+    if [ -L "$gemini_dir/GEMINI.md" ]; then
+      log_and_print "    [WARN] $gemini_dir/GEMINI.md is a symlink — skipping RTK init Gemini"
+    else
+      PATH="$(dirname "$rtk_cmd"):$PATH" \
+        run_with_timeout "RTK init Gemini" "rtk init -g --gemini --auto-patch < /dev/null" | tail -1 || true
+      # GEMINI.md is left as RTK writes it: OMS symlinks ~/.gemini/AGENTS.md, not GEMINI.md.
+    fi
+  fi
+}
+
+# Sync the Claude graphify skill from the installed CLI without writing through
+# ~/.claude/CLAUDE.md (an OMS symlink).
+sync_graphify_skill() {
+  # `graphify install --help` exposes only `[--project] [--strict] [--platform P|P]`
+  # with no flag to skip CLAUDE.md registration (`--platform claude` always writes
+  # `# graphify` into CLAUDE.md). Stage into a scratch dir whose `.claude/skills`
+  # symlinks to `$CONFIG_DIR/skills` and redirect both HOME and CLAUDE_CONFIG_DIR
+  # there so skill files land in place while the unwanted CLAUDE.md write stays in
+  # the scratch dir and is discarded; Claude gets the rule from
+  # `runtimes/claude/rules/graphify.md`.
+  command -v graphify &>/dev/null || return 0
+  local config_dir="${CONFIG_DIR:-$HOME/.claude}"
+  local agents_dir="${AGENTS_DIR:-$HOME/.agents}"
+  local stage
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-env-graphify.XXXXXX")" || return 0
+  mkdir -p "$config_dir/skills" "$stage/.claude"
+  ln -s "$config_dir/skills" "$stage/.claude/skills"
+  HOME="$stage" CLAUDE_CONFIG_DIR="$stage/.claude" \
+    run_with_timeout "graphify install (claude)" "graphify install --platform claude < /dev/null" \
+    | sed 's/^/    /' || true
+  rm -f "$stage/.claude/skills"
+  rm -rf "$stage"
+  # Mirror into ~/.agents/skills so codex/gemini see the same SKILL via their
+  # shared agents-skills scan. Replace any prior oh-my-env symlink.
+  if [ -d "$config_dir/skills/graphify" ]; then
+    mkdir -p "$agents_dir/skills"
+    if [ -L "$agents_dir/skills/graphify" ] || [ -e "$agents_dir/skills/graphify" ]; then
+      rm -rf "$agents_dir/skills/graphify"
+    fi
+    ln -s "$config_dir/skills/graphify" "$agents_dir/skills/graphify"
+    log_and_print "    [OK] graphify mirrored to $agents_dir/skills/graphify"
   fi
 }
