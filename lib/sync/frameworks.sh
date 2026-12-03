@@ -719,32 +719,88 @@ sync_graphify_skill() {
   # `graphify install --help` exposes only `[--project] [--strict] [--platform P|P]`
   # with no flag to skip CLAUDE.md registration (`--platform claude` always writes
   # `# graphify` into CLAUDE.md). Stage into a private scratch dir (never symlinked
-  # into live skills before success), validate SKILL.md, then publish atomically
-  # into `$config_dir/skills/graphify` and `$agents_dir/skills/graphify`. On failure
-  # the previous skill and mirror remain untouched; a subshell trap cleans temp state
-  # on error or signal (Bash 3.2-safe).
+  # into live skills before success), validate SKILL.md, then publish skill+mirror
+  # as one transaction: keep both previous backups until both destinations succeed,
+  # and restore both on any error or signal (Bash 3.2-safe).
   if ! command -v graphify >/dev/null 2>&1; then
     log_and_print "    [SKIP] graphify skill — graphify CLI not found"
     return 0
   fi
   local config_dir="${CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
   local agents_dir="${AGENTS_DIR:-$HOME/.agents}"
-  if ! (
+  local sub_rc=0
+  (
+    committed=0
     stage=""
     pub_new=""
-    pub_old=""
     live_skill="$config_dir/skills/graphify"
+    skill_old=""
+    skill_had_prev=0
+    skill_touching=0
+    mirror_dst="$agents_dir/skills/graphify"
     mirror_tmp=""
+    mirror_old=""
+    mirror_had_prev=0
+    mirror_touching=0
+
     cleanup_graphify_stage() {
       local rc=$?
-      if [ -n "${pub_old:-}" ] && [ ! -e "$live_skill" ] && [ ! -L "$live_skill" ]; then
-        if [ -e "$pub_old" ] || [ -L "$pub_old" ]; then
-          mv "$pub_old" "$live_skill" 2>/dev/null || true
+      trap - EXIT HUP INT TERM
+      local rb_err=0
+      if [ "$committed" -eq 0 ]; then
+        # Roll back mirror first (reverse order of publication).
+        if [ -n "${mirror_old:-}" ] && { [ -e "$mirror_old" ] || [ -L "$mirror_old" ]; }; then
+          if [ -e "$mirror_dst" ] || [ -L "$mirror_dst" ]; then
+            if ! rm -rf "$mirror_dst"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove partial mirror $mirror_dst (backup kept at $mirror_old)"
+              rb_err=1
+            fi
+          fi
+          if [ ! -e "$mirror_dst" ] && [ ! -L "$mirror_dst" ]; then
+            if ! mv "$mirror_old" "$mirror_dst"; then
+              log_and_print "    [FAIL] graphify rollback — failed to restore mirror from $mirror_old to $mirror_dst (backup kept at $mirror_old)"
+              rb_err=1
+            fi
+          fi
+        elif [ "$mirror_touching" -eq 1 ] && [ "$mirror_had_prev" -eq 0 ]; then
+          if [ -e "$mirror_dst" ] || [ -L "$mirror_dst" ]; then
+            if ! rm -rf "$mirror_dst"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove newly created mirror $mirror_dst"
+              rb_err=1
+            fi
+          fi
+        fi
+
+        # Roll back skill.
+        if [ -n "${skill_old:-}" ] && { [ -e "$skill_old" ] || [ -L "$skill_old" ]; }; then
+          if [ -e "$live_skill" ] || [ -L "$live_skill" ]; then
+            if ! rm -rf "$live_skill"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove partial skill $live_skill (backup kept at $skill_old)"
+              rb_err=1
+            fi
+          fi
+          if [ ! -e "$live_skill" ] && [ ! -L "$live_skill" ]; then
+            if ! mv "$skill_old" "$live_skill"; then
+              log_and_print "    [FAIL] graphify rollback — failed to restore skill from $skill_old to $live_skill (backup kept at $skill_old)"
+              rb_err=1
+            fi
+          fi
+        elif [ "$skill_touching" -eq 1 ] && [ "$skill_had_prev" -eq 0 ]; then
+          if [ -e "$live_skill" ] || [ -L "$live_skill" ]; then
+            if ! rm -rf "$live_skill"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove newly created skill $live_skill"
+              rb_err=1
+            fi
+          fi
         fi
       fi
-      if [ -n "${stage:-}" ]; then rm -rf "$stage"; fi
-      if [ -n "${pub_new:-}" ]; then rm -rf "$pub_new"; fi
-      if [ -n "${mirror_tmp:-}" ]; then rm -f "$mirror_tmp"; fi
+
+      if [ -n "${stage:-}" ] && [ -e "$stage" ]; then rm -rf "$stage"; fi
+      if [ -n "${pub_new:-}" ] && [ -e "$pub_new" ]; then rm -rf "$pub_new"; fi
+      if [ -n "${mirror_tmp:-}" ] && { [ -e "$mirror_tmp" ] || [ -L "$mirror_tmp" ]; }; then rm -f "$mirror_tmp"; fi
+      if [ "$rb_err" -ne 0 ] && [ "$rc" -eq 0 ]; then
+        exit 1
+      fi
       return "$rc"
     }
     trap cleanup_graphify_stage EXIT
@@ -796,77 +852,92 @@ sync_graphify_skill() {
       exit 1
     fi
 
-    if [ -L "$live_skill" ] || [ -e "$live_skill" ]; then
-      pub_old="$config_dir/skills/.graphify.old.$$"
-      rm -rf "$pub_old"
-      mv "$live_skill" "$pub_old" || {
-        pub_old=""
-        log_and_print "    [FAIL] graphify skill — failed to rotate previous skill"
-        exit 1
-      }
-    fi
-    if ! mv "$pub_new" "$live_skill"; then
-      if [ -n "$pub_old" ] && { [ -L "$pub_old" ] || [ -e "$pub_old" ]; }; then
-        mv "$pub_old" "$live_skill" 2>/dev/null || true
-      fi
-      pub_old=""
-      log_and_print "    [FAIL] graphify skill — failed to publish new skill"
-      exit 1
-    fi
-    pub_new=""
-    if [ -n "$pub_old" ]; then
-      rm -rf "$pub_old"
-      pub_old=""
-    fi
-
-    # Atomically publish the ~/.agents/skills/graphify mirror symlink.
+    # Stage the mirror symlink before mutating either live destination.
     mkdir -p "$agents_dir/skills" || {
       log_and_print "    [FAIL] graphify skill — failed to create $agents_dir/skills"
       exit 1
     }
-    mirror_dst="$agents_dir/skills/graphify"
     mirror_tmp="$agents_dir/skills/.graphify.link.$$"
     rm -f "$mirror_tmp"
     ln -s "$live_skill" "$mirror_tmp" || {
+      mirror_tmp=""
       log_and_print "    [FAIL] graphify skill — failed to create staging mirror link"
       exit 1
     }
-    if [ -d "$mirror_dst" ] && [ ! -L "$mirror_dst" ]; then
-      mirror_old="$agents_dir/skills/.graphify.mirror-old.$$"
-      rm -rf "$mirror_old"
-      mv "$mirror_dst" "$mirror_old" || {
-        log_and_print "    [FAIL] graphify skill — failed to rotate non-symlink mirror dir"
+
+    # Rotate previous skill (kept until both skill and mirror succeed).
+    if [ -L "$live_skill" ] || [ -e "$live_skill" ]; then
+      skill_had_prev=1
+      skill_old="$config_dir/skills/.graphify.old.$$"
+      rm -rf "$skill_old" || {
+        skill_old=""
+        log_and_print "    [FAIL] graphify skill — failed to clear stale backup path"
         exit 1
       }
-      if ! mv "$mirror_tmp" "$mirror_dst"; then
-        mv "$mirror_old" "$mirror_dst" 2>/dev/null || true
-        log_and_print "    [FAIL] graphify skill — failed to publish mirror symlink"
+      mv "$live_skill" "$skill_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to rotate previous skill"
         exit 1
-      fi
-      mirror_tmp=""
-      rm -rf "$mirror_old"
-    elif command -v python3 >/dev/null 2>&1; then
+      }
+    fi
+    skill_touching=1
+    mv "$pub_new" "$live_skill" || {
+      log_and_print "    [FAIL] graphify skill — failed to publish new skill"
+      exit 1
+    }
+    pub_new=""
+
+    # Rotate previous mirror (real dir, symlink, or file) and publish new mirror.
+    if [ -L "$mirror_dst" ] || [ -e "$mirror_dst" ]; then
+      mirror_had_prev=1
+      mirror_old="$agents_dir/skills/.graphify.mirror-old.$$"
+      rm -rf "$mirror_old" || {
+        mirror_old=""
+        log_and_print "    [FAIL] graphify skill — failed to clear stale mirror backup path"
+        exit 1
+      }
+      mv "$mirror_dst" "$mirror_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to rotate previous mirror"
+        exit 1
+      }
+    fi
+    mirror_touching=1
+    if command -v python3 >/dev/null 2>&1; then
       if ! python3 - "$mirror_tmp" "$mirror_dst" << 'PYEOF'
 import os, sys
 os.replace(sys.argv[1], sys.argv[2])
 PYEOF
       then
-        log_and_print "    [FAIL] graphify skill — failed to atomically replace mirror symlink"
+        log_and_print "    [FAIL] graphify skill — failed to atomically publish mirror symlink"
         exit 1
       fi
       mirror_tmp=""
     else
-      rm -f "$mirror_dst"
       mv "$mirror_tmp" "$mirror_dst" || {
         log_and_print "    [FAIL] graphify skill — failed to publish mirror symlink"
         exit 1
       }
       mirror_tmp=""
     fi
+
+    # Commit transaction: only now delete backups.
+    committed=1
+    if [ -n "$skill_old" ] && { [ -e "$skill_old" ] || [ -L "$skill_old" ]; }; then
+      rm -rf "$skill_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to remove old skill backup $skill_old"
+        exit 1
+      }
+    fi
+    if [ -n "$mirror_old" ] && { [ -e "$mirror_old" ] || [ -L "$mirror_old" ]; }; then
+      rm -rf "$mirror_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to remove old mirror backup $mirror_old"
+        exit 1
+      }
+    fi
     log_and_print "    [OK] graphify mirrored to $mirror_dst"
-  ); then
+  ) || sub_rc=$?
+  if [ "$sub_rc" -ne 0 ]; then
     ERRORS=$(( ${ERRORS:-0} + 1 ))
-    return 1
+    return "$sub_rc"
   fi
   return 0
 }

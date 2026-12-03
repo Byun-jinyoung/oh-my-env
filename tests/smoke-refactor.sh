@@ -2698,7 +2698,7 @@ XDG_CONFIG_HOME="$h39/.config" \
 XDG_CACHE_HOME="$h39/.cache" \
 XDG_DATA_HOME="$h39/.local/share" \
 PATH="$t39/bin:$PATH" \
-bash -c '
+"$BASH" -c '
   set -euo pipefail
   SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
   GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
@@ -2737,7 +2737,7 @@ if [ -n "$real_rtk" ] || [ -n "$real_gfy" ]; then
   XDG_CACHE_HOME="$h39r/.cache" \
   XDG_DATA_HOME="$h39r/.local/share" \
   PATH="$real_path:$PATH" \
-  bash -c '
+  "$BASH" -c '
     set -euo pipefail
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
     GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
@@ -2782,7 +2782,7 @@ for iso_mode in stub real; do
   CLAUDE_CONFIG_DIR="$s39_claude" \
   CODEX_HOME="$s39_codex" \
   PATH="$iso_path" \
-  bash -c '
+  "$BASH" -c '
     set -euo pipefail
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
     GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
@@ -2809,7 +2809,7 @@ ln -s "$t39/bin/rtk" "$h39p/.local/bin/rtk"
 printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook codex-foreign"},{"type":"prompt","command":"rtk hook codex"}]}]}}' \
   > "$h39p/.codex/hooks.json"
 HOME="$h39p" CLAUDE_CONFIG_DIR="$h39p/.claude" CODEX_HOME="$h39p/.codex" PATH="$t39/bin:$PATH" \
-bash -c '
+"$BASH" -c '
   set -euo pipefail
   SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
   GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
@@ -2852,7 +2852,7 @@ SH
 chmod +x "$t39/bin-gfy-fail/graphify"
 out39e="$(
   HOME="$h39g" CLAUDE_CONFIG_DIR="$h39g/.claude" TMPDIR="$t39/gfy-fail-tmp" PATH="$t39/bin-gfy-fail:$PATH" \
-  bash -c '
+  "$BASH" -c '
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
     LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
     source "$SCRIPT_DIR/lib/common.sh"
@@ -2877,7 +2877,7 @@ h39a="$t39/home-absent"
 setup_home39 "$h39a"
 out39a="$(
   HOME="$h39a" CLAUDE_CONFIG_DIR="$h39a/.claude" CODEX_HOME="$h39a/.codex" PATH="/usr/bin:/bin" \
-  bash -c '
+  "$BASH" -c '
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
     GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
     LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
@@ -2901,7 +2901,7 @@ chmod +x "$t39/bin-rtk-fail/rtk"
 ln -s "$t39/bin-rtk-fail/rtk" "$h39rf/.local/bin/rtk"
 out39rf="$(
   HOME="$h39rf" CLAUDE_CONFIG_DIR="$h39rf/.claude" CODEX_HOME="$h39rf/.codex" PATH="$t39/bin-rtk-fail:$PATH" \
-  bash -c '
+  "$BASH" -c '
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
     GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
     LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
@@ -2921,7 +2921,7 @@ ln -s "$t39/bin/rtk" "$h39ih/.local/bin/rtk"
 printf '{not-valid-json\n' > "$h39ih/.codex/hooks.json"
 out39ih="$(
   HOME="$h39ih" CLAUDE_CONFIG_DIR="$h39ih/.claude" CODEX_HOME="$h39ih/.codex" PATH="$t39/bin:$PATH" \
-  bash -c '
+  "$BASH" -c '
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
     GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
     LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
@@ -2939,7 +2939,7 @@ printf '%s\n' "$out39ih" | grep -q 'RC=1 ERRORS=1' || fail "[39:invalid-hooks] e
 # 39f-tmp-alloc: unwritable/nonexistent TMPDIR -> sync_graphify_skill non-zero, ERRORS=1, [FAIL], previous skill untouched
 out39ta="$(
   HOME="$h39g" CLAUDE_CONFIG_DIR="$h39g/.claude" TMPDIR="$t39/no-such-tmp-dir" PATH="$t39/bin:$PATH" \
-  bash -c '
+  "$BASH" -c '
     SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
     LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
     source "$SCRIPT_DIR/lib/common.sh"
@@ -2952,5 +2952,148 @@ printf '%s\n' "$out39ta" | grep -q '\[FAIL\]' || fail "[39:tmp-alloc] missing [F
 printf '%s\n' "$out39ta" | grep -q 'RC=1 ERRORS=1' || fail "[39:tmp-alloc] expected RC=1 ERRORS=1: $out39ta"
 [ "$(cat "$h39g/.claude/skills/graphify/SKILL.md")" = "# KEEP SKILL" ] \
   || fail "[39:tmp-alloc] previous skill was modified on temp allocation failure"
+
+# 39g: injected failure at mirror publish (os.replace) rolls back BOTH skill and mirror (existing + absent prior paths)
+mkdir -p "$t39/bin-mirror-fail" "$t39/gfy-mfail-tmp"
+real_py3="$(command -v python3)"
+cat > "$t39/bin-mirror-fail/python3" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-" ] && [ "\${3:-}" != "" ] && case "\${3:-}" in */skills/graphify) true ;; *) false ;; esac; then
+  echo "injected mirror os.replace failure" >&2
+  exit 1
+fi
+exec "$real_py3" "\$@"
+SH
+chmod +x "$t39/bin-mirror-fail/python3"
+
+# 39g-existing: prior KEEP skill + prior mirror symlink both restored, no orphan backups
+h39me="$t39/home-mirror-fail-existing"
+setup_home39 "$h39me"
+mkdir -p "$h39me/.claude/skills/graphify" "$h39me/.agents/skills"
+printf '# KEEP SKILL\n' > "$h39me/.claude/skills/graphify/SKILL.md"
+cp "$h39me/.claude/skills/graphify/SKILL.md" "$t39/keep-skill.orig"
+ln -s "$t39/keep-mirror-target" "$h39me/.agents/skills/graphify"
+out39ge="$(
+  HOME="$h39me" CLAUDE_CONFIG_DIR="$h39me/.claude" TMPDIR="$t39/gfy-mfail-tmp" \
+  PATH="$t39/bin-mirror-fail:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/mirror-fail-existing.log" 2>&1
+)"
+printf '%s\n' "$out39ge" | grep -q '\[FAIL\]' || fail "[39:mirror-fail-existing] missing [FAIL]: $out39ge"
+printf '%s\n' "$out39ge" | grep -q 'RC=1 ERRORS=1' || fail "[39:mirror-fail-existing] expected RC=1 ERRORS=1: $out39ge"
+cmp -s "$t39/keep-skill.orig" "$h39me/.claude/skills/graphify/SKILL.md" \
+  || fail "[39:mirror-fail-existing] previous SKILL.md was not restored byte-identically"
+[ -L "$h39me/.agents/skills/graphify" ] && [ "$(readlink "$h39me/.agents/skills/graphify")" = "$t39/keep-mirror-target" ] \
+  || fail "[39:mirror-fail-existing] previous mirror symlink was not restored"
+[ -z "$(find "$h39me/.claude/skills" "$h39me/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:mirror-fail-existing] orphan backup/staging files left behind"
+[ -z "$(ls -A "$t39/gfy-mfail-tmp")" ] \
+  || fail "[39:mirror-fail-existing] staging TMPDIR not cleaned up"
+
+# 39g-absent: previously absent skill and mirror stay absent after mirror publish failure
+h39ma="$t39/home-mirror-fail-absent"
+setup_home39 "$h39ma"
+out39ga="$(
+  HOME="$h39ma" CLAUDE_CONFIG_DIR="$h39ma/.claude" TMPDIR="$t39/gfy-mfail-tmp" \
+  PATH="$t39/bin-mirror-fail:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/mirror-fail-absent.log" 2>&1
+)"
+printf '%s\n' "$out39ga" | grep -q '\[FAIL\]' || fail "[39:mirror-fail-absent] missing [FAIL]: $out39ga"
+printf '%s\n' "$out39ga" | grep -q 'RC=1 ERRORS=1' || fail "[39:mirror-fail-absent] expected RC=1 ERRORS=1: $out39ga"
+[ ! -e "$h39ma/.claude/skills/graphify" ] && [ ! -L "$h39ma/.claude/skills/graphify" ] \
+  || fail "[39:mirror-fail-absent] newly published skill was not removed on rollback"
+[ ! -e "$h39ma/.agents/skills/graphify" ] && [ ! -L "$h39ma/.agents/skills/graphify" ] \
+  || fail "[39:mirror-fail-absent] mirror path should stay absent on rollback"
+[ -z "$(find "$h39ma/.claude/skills" "$h39ma/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:mirror-fail-absent] orphan backup/staging files left behind"
+
+# 39h: SIGTERM delivered right after mirror rotation restores BOTH skill and mirror (real dir AND symlink)
+mkdir -p "$t39/bin-mv-signal" "$t39/gfy-sig-tmp"
+cat > "$t39/bin-mv-signal/mv" <<'SH'
+#!/usr/bin/env bash
+/bin/mv "$@"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  case "${2:-}" in
+    */.graphify.mirror-old.*)
+      kill -TERM "$PPID"
+      ;;
+  esac
+fi
+exit "$rc"
+SH
+chmod +x "$t39/bin-mv-signal/mv"
+
+# 39h-dir: real-directory mirror interrupted by SIGTERM right after rotation
+h39sd="$t39/home-sig-dir"
+setup_home39 "$h39sd"
+mkdir -p "$h39sd/.claude/skills/graphify" "$h39sd/.agents/skills/graphify"
+printf '# KEEP SKILL\n' > "$h39sd/.claude/skills/graphify/SKILL.md"
+printf 'keep-real-dir-mirror\n' > "$h39sd/.agents/skills/graphify/KEEP_MARKER"
+out39sd="$(
+  HOME="$h39sd" CLAUDE_CONFIG_DIR="$h39sd/.claude" TMPDIR="$t39/gfy-sig-tmp" \
+  PATH="$t39/bin-mv-signal:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/sig-dir.log" 2>&1
+)"
+printf '%s\n' "$out39sd" | grep -Eq 'RC=[1-9][0-9]* ERRORS=1' \
+  || fail "[39:sig-dir] expected non-zero RC and ERRORS=1, got: $out39sd"
+cmp -s "$t39/keep-skill.orig" "$h39sd/.claude/skills/graphify/SKILL.md" \
+  || fail "[39:sig-dir] previous SKILL.md was not restored on SIGTERM"
+[ -d "$h39sd/.agents/skills/graphify" ] && [ ! -L "$h39sd/.agents/skills/graphify" ] \
+  && [ "$(cat "$h39sd/.agents/skills/graphify/KEEP_MARKER")" = "keep-real-dir-mirror" ] \
+  || fail "[39:sig-dir] previous real-directory mirror was not restored on SIGTERM"
+[ -z "$(find "$h39sd/.claude/skills" "$h39sd/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:sig-dir] orphan .graphify.* left behind after SIGTERM"
+[ -z "$(ls -A "$t39/gfy-sig-tmp")" ] \
+  || fail "[39:sig-dir] staging TMPDIR not cleaned up after SIGTERM"
+
+# 39h-symlink: symlink mirror interrupted by SIGTERM right after rotation
+h39sl="$t39/home-sig-symlink"
+setup_home39 "$h39sl"
+mkdir -p "$h39sl/.claude/skills/graphify" "$h39sl/.agents/skills"
+printf '# KEEP SKILL\n' > "$h39sl/.claude/skills/graphify/SKILL.md"
+ln -s "$t39/keep-mirror-target" "$h39sl/.agents/skills/graphify"
+out39sl="$(
+  HOME="$h39sl" CLAUDE_CONFIG_DIR="$h39sl/.claude" TMPDIR="$t39/gfy-sig-tmp" \
+  PATH="$t39/bin-mv-signal:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/sig-symlink.log" 2>&1
+)"
+printf '%s\n' "$out39sl" | grep -Eq 'RC=[1-9][0-9]* ERRORS=1' \
+  || fail "[39:sig-symlink] expected non-zero RC and ERRORS=1, got: $out39sl"
+cmp -s "$t39/keep-skill.orig" "$h39sl/.claude/skills/graphify/SKILL.md" \
+  || fail "[39:sig-symlink] previous SKILL.md was not restored on SIGTERM"
+[ -L "$h39sl/.agents/skills/graphify" ] && [ "$(readlink "$h39sl/.agents/skills/graphify")" = "$t39/keep-mirror-target" ] \
+  || fail "[39:sig-symlink] previous symlink mirror was not restored on SIGTERM"
+[ -z "$(find "$h39sl/.claude/skills" "$h39sl/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:sig-symlink] orphan .graphify.* left behind after SIGTERM"
+[ -z "$(ls -A "$t39/gfy-sig-tmp")" ] \
+  || fail "[39:sig-symlink] staging TMPDIR not cleaned up after SIGTERM"
 
 echo "smoke-refactor OK"
