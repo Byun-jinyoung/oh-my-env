@@ -451,45 +451,7 @@ PYEOF
       log_and_print "    [WARN] RTK install failed. See https://github.com/rtk-ai/rtk"
     fi
   fi
-  # RTK hook integrity.
-  # rtk >= 0.38 registers the hook by writing
-  #   PreToolUse[Bash] -> { "command": "rtk hook claude" }
-  # directly into settings.json via `rtk init -g`. There is no longer a
-  # separate `rtk-rewrite.sh` shell script. (Older setup.sh wired a custom
-  # script path; that whole branch is obsolete in rtk 0.38+.)
-  if command -v rtk &>/dev/null; then
-    run_with_timeout "RTK init -g" "rtk init -g --auto-patch < /dev/null" | tail -3 || true
-    if command -v python3 &>/dev/null; then
-      python3 - "$CONFIG_DIR/settings.json" << 'PYEOF' | sed 's/^/    /'
-import json, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.exists():
-    print("[WARN] settings.json missing — RTK hook check skipped")
-    sys.exit(0)
-try:
-    data = json.loads(p.read_text())
-except Exception as e:
-    print(f"[WARN] settings.json unparseable ({e})")
-    sys.exit(0)
-pre = data.get("hooks", {}).get("PreToolUse", [])
-wired = any(
-    isinstance(e, dict) and e.get("matcher") == "Bash" and any(
-        isinstance(h, dict) and h.get("command", "").startswith("rtk hook claude")
-        for h in e.get("hooks", [])
-    ) for e in pre
-)
-print("[OK] RTK hook wired (rtk hook claude)" if wired
-      else "[WARN] RTK hook not in settings.json — run `rtk init -g` manually")
-PYEOF
-    fi
-  fi
-  # RTK for Codex + Gemini (Claude RTK hook wired above)
-  if [ -x "$RTK_BIN" ]; then
-    run_with_timeout "RTK init Codex" "$RTK_BIN init -g --codex < /dev/null" | tail -1 || true
-    run_with_timeout "RTK init Gemini" "$RTK_BIN init -g --gemini --auto-patch < /dev/null" | tail -1 || true
-    # GEMINI.md is left as RTK writes it: global rules are OMS's, not re-assembled here.
-  fi
+  sync_rtk_hooks || log_and_print "    [FAIL] RTK hook sync reported errors"
   # Graphify — package name is graphifyy; CLI command is graphify.
   # The graphify CLI is the source of truth for ~/.claude/skills/graphify/SKILL.md
   # (each machine's graphifyy version differs — repo-level SKILL.md would drift).
@@ -518,23 +480,7 @@ PYEOF
   else
     log_and_print "    [WARN] Graphify missing. Install uv first, then run: uv tool install graphifyy==$GRAPHIFY_VERSION"
   fi
-  # Sync the Claude skill from the freshly installed graphify, so the SKILL.md
-  # always matches the graphifyy package version on this machine (fixes the
-  # "skill 0.5.2 vs package 0.8.11" mismatch warning that fires on every call).
-  if command -v graphify &>/dev/null; then
-    run_with_timeout "graphify install (claude)" "graphify install --platform claude < /dev/null" \
-      | sed 's/^/    /' || true
-    # Mirror into ~/.agents/skills so codex/gemini see the same SKILL via their
-    # shared agents-skills scan. Replace any prior oh-my-env symlink.
-    if [ -d "$HOME/.claude/skills/graphify" ]; then
-      mkdir -p "$AGENTS_DIR/skills"
-      if [ -L "$AGENTS_DIR/skills/graphify" ] || [ -e "$AGENTS_DIR/skills/graphify" ]; then
-        rm -rf "$AGENTS_DIR/skills/graphify"
-      fi
-      ln -s "$HOME/.claude/skills/graphify" "$AGENTS_DIR/skills/graphify"
-      log_and_print "    [OK] graphify mirrored to $AGENTS_DIR/skills/graphify"
-    fi
-  fi
+  sync_graphify_skill || log_and_print "    [FAIL] graphify skill sync reported errors"
   # code-review-graph (CRG) — required by triangle-review + codebase-scan
   # CRG requires Python >=3.10. Use `uv tool install` for isolated env that works
   # regardless of system Python version. Fall back to pip3 only when uv missing.
@@ -570,4 +516,428 @@ PYEOF
   else
     log_and_print "    [WARN] codegraph missing. Install Node.js + npm, then: npm i -g @colbymchenry/codegraph"
   fi
+}
+
+# Wire RTK hooks for Claude, Codex, and Gemini without writing through OMS-managed
+# global rules symlinks (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md).
+sync_rtk_hooks() {
+  local config_dir="${CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+  local codex_dir="${CODEX_DIR:-${CODEX_HOME:-$HOME/.codex}}"
+  local gemini_dir="${GEMINI_DIR:-$HOME/.gemini}"
+  local rtk_bin="${RTK_BIN:-$HOME/.local/bin/rtk}"
+  local rtk_cmd=""
+  if [ -x "$rtk_bin" ]; then
+    rtk_cmd="$rtk_bin"
+  elif command -v rtk >/dev/null 2>&1; then
+    rtk_cmd="$(command -v rtk)"
+  fi
+
+  if [ -z "$rtk_cmd" ]; then
+    log_and_print "    [SKIP] RTK hooks — rtk CLI not found"
+    return 0
+  fi
+
+  local had_error=0 out="" rc=0
+
+  # Claude RTK hook integrity.
+  # rtk >= 0.38 registers PreToolUse[Bash] -> { "type": "command", "command": "rtk hook claude" }
+  # in settings.json. Per `rtk init --help`, `--hook-only` ("Hook only, no RTK.md")
+  # patches settings.json without appending `@RTK.md` to ~/.claude/CLAUDE.md (an
+  # OMS symlink). Export CLAUDE_CONFIG_DIR="$config_dir" explicitly so rtk targets
+  # the exact directory verified below. Claude gets RTK prose via runtimes/claude/rules/rtk.md.
+  out=""
+  rc=0
+  out="$(CLAUDE_CONFIG_DIR="$config_dir" PATH="$(dirname "$rtk_cmd"):$PATH" \
+    run_with_timeout "RTK init -g (hook-only)" "rtk init -g --hook-only --auto-patch < /dev/null")" || rc=$?
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | tail -3 | sed 's/^/    /'
+  fi
+  if [ "$rc" -ne 0 ]; then
+    log_and_print "    [FAIL] RTK init -g (hook-only) failed (exit $rc)"
+    had_error=1
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    log_and_print "    [FAIL] python3 missing — cannot verify/wire RTK hooks"
+    had_error=1
+  else
+    out=""
+    rc=0
+    out="$(python3 - "$config_dir/settings.json" << 'PYEOF'
+import json, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if not p.exists():
+    print(f"[FAIL] {p} missing — RTK Claude hook not wired")
+    sys.exit(1)
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception as e:
+    print(f"[FAIL] {p} unparseable ({e})")
+    sys.exit(1)
+if not isinstance(data, dict):
+    print(f"[FAIL] {p} root is not a JSON object")
+    sys.exit(1)
+hooks = data.get("hooks", {})
+pre = hooks.get("PreToolUse", []) if isinstance(hooks, dict) else []
+if not isinstance(pre, list):
+    print(f"[FAIL] {p} hooks.PreToolUse is not a list")
+    sys.exit(1)
+wired = any(
+    isinstance(e, dict)
+    and e.get("matcher") == "Bash"
+    and isinstance(e.get("hooks"), list)
+    and any(
+        isinstance(h, dict)
+        and h.get("type") == "command"
+        and h.get("command") == "rtk hook claude"
+        for h in e["hooks"]
+    )
+    for e in pre
+)
+if wired:
+    print("[OK] RTK hook wired (rtk hook claude)")
+    sys.exit(0)
+print("[FAIL] RTK hook not in settings.json — run `rtk init -g --hook-only --auto-patch` manually")
+sys.exit(1)
+PYEOF
+    )" || rc=$?
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | sed 's/^/    /'
+    fi
+    if [ "$rc" -ne 0 ]; then
+      had_error=1
+    fi
+
+    # Codex RTK hook.
+    # Per `rtk init --help`, `--codex` targets "PreToolUse hook + AGENTS.md + RTK.md"
+    # and rejects `--hook-only` (`rtk: --codex cannot be combined with --hook-only`).
+    # Calling `rtk init -g --codex` appends `@<HOME>/.codex/RTK.md` through the OMS
+    # symlink ~/.codex/AGENTS.md, dirtying ~/.oh-my-setting. Wire the PreToolUse
+    # hook directly into hooks.json instead; never touch AGENTS.md or create
+    # AGENTS.override.md (which shadows OMS rules).
+    out=""
+    rc=0
+    out="$(python3 - "$codex_dir/hooks.json" << 'PYEOF'
+import json, os, sys, tempfile
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if p.is_symlink():
+    print(f"[FAIL] {p} is a symlink — refusing to write Codex RTK hook through symlink")
+    sys.exit(1)
+p.parent.mkdir(parents=True, exist_ok=True)
+if p.exists():
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"[FAIL] {p} unparseable ({e}) — Codex RTK hook not wired")
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print(f"[FAIL] {p} root is not a JSON object — Codex RTK hook not wired")
+        sys.exit(1)
+else:
+    data = {}
+hooks = data.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    print(f"[FAIL] {p} hooks is not an object — Codex RTK hook not wired")
+    sys.exit(1)
+pre = hooks.setdefault("PreToolUse", [])
+if not isinstance(pre, list):
+    print(f"[FAIL] {p} hooks.PreToolUse is not a list — Codex RTK hook not wired")
+    sys.exit(1)
+wired = any(
+    isinstance(e, dict)
+    and e.get("matcher") == "Bash"
+    and isinstance(e.get("hooks"), list)
+    and any(
+        isinstance(h, dict)
+        and h.get("type") == "command"
+        and h.get("command") == "rtk hook codex"
+        for h in e["hooks"]
+    )
+    for e in pre
+)
+if wired:
+    print("[OK] Codex RTK hook wired (rtk hook codex)")
+    sys.exit(0)
+pre.append({
+    "matcher": "Bash",
+    "hooks": [{"type": "command", "command": "rtk hook codex"}],
+})
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".hooks.json.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    if p.exists():
+        os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+print("[OK] Codex RTK hook wired (rtk hook codex)")
+PYEOF
+    )" || rc=$?
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | sed 's/^/    /'
+    fi
+    if [ "$rc" -ne 0 ]; then
+      had_error=1
+    fi
+  fi
+
+  # Gemini RTK init.
+  # OMS symlinks ~/.gemini/AGENTS.md, not GEMINI.md; guard GEMINI.md in case it is symlinked.
+  if [ -L "$gemini_dir/GEMINI.md" ]; then
+    log_and_print "    [WARN] $gemini_dir/GEMINI.md is a symlink — skipping RTK init Gemini"
+  else
+    out=""
+    rc=0
+    out="$(PATH="$(dirname "$rtk_cmd"):$PATH" \
+      run_with_timeout "RTK init Gemini" "rtk init -g --gemini --auto-patch < /dev/null")" || rc=$?
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | tail -1 | sed 's/^/    /'
+    fi
+    if [ "$rc" -ne 0 ]; then
+      log_and_print "    [FAIL] RTK init Gemini failed (exit $rc)"
+      had_error=1
+    fi
+  fi
+
+  if [ "$had_error" -ne 0 ]; then
+    ERRORS=$(( ${ERRORS:-0} + 1 ))
+    return 1
+  fi
+  return 0
+}
+
+# Sync the Claude graphify skill from the installed CLI without writing through
+# ~/.claude/CLAUDE.md (an OMS symlink).
+sync_graphify_skill() {
+  # `graphify install --help` exposes only `[--project] [--strict] [--platform P|P]`
+  # with no flag to skip CLAUDE.md registration (`--platform claude` always writes
+  # `# graphify` into CLAUDE.md). Stage into a private scratch dir (never symlinked
+  # into live skills before success), validate SKILL.md, then publish skill+mirror
+  # as one transaction: keep both previous backups until both destinations succeed,
+  # and restore both on any error or signal (Bash 3.2-safe).
+  if ! command -v graphify >/dev/null 2>&1; then
+    log_and_print "    [SKIP] graphify skill — graphify CLI not found"
+    return 0
+  fi
+  local config_dir="${CONFIG_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+  local agents_dir="${AGENTS_DIR:-$HOME/.agents}"
+  local sub_rc=0
+  (
+    committed=0
+    stage=""
+    pub_new=""
+    live_skill="$config_dir/skills/graphify"
+    skill_old=""
+    skill_had_prev=0
+    skill_touching=0
+    mirror_dst="$agents_dir/skills/graphify"
+    mirror_tmp=""
+    mirror_old=""
+    mirror_had_prev=0
+    mirror_touching=0
+
+    cleanup_graphify_stage() {
+      local rc=$?
+      trap - EXIT HUP INT TERM
+      local rb_err=0
+      if [ "$committed" -eq 0 ]; then
+        # Roll back mirror first (reverse order of publication).
+        if [ -n "${mirror_old:-}" ] && { [ -e "$mirror_old" ] || [ -L "$mirror_old" ]; }; then
+          if [ -e "$mirror_dst" ] || [ -L "$mirror_dst" ]; then
+            if ! rm -rf "$mirror_dst"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove partial mirror $mirror_dst (backup kept at $mirror_old)"
+              rb_err=1
+            fi
+          fi
+          if [ ! -e "$mirror_dst" ] && [ ! -L "$mirror_dst" ]; then
+            if ! mv "$mirror_old" "$mirror_dst"; then
+              log_and_print "    [FAIL] graphify rollback — failed to restore mirror from $mirror_old to $mirror_dst (backup kept at $mirror_old)"
+              rb_err=1
+            fi
+          fi
+        elif [ "$mirror_touching" -eq 1 ] && [ "$mirror_had_prev" -eq 0 ]; then
+          if [ -e "$mirror_dst" ] || [ -L "$mirror_dst" ]; then
+            if ! rm -rf "$mirror_dst"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove newly created mirror $mirror_dst"
+              rb_err=1
+            fi
+          fi
+        fi
+
+        # Roll back skill.
+        if [ -n "${skill_old:-}" ] && { [ -e "$skill_old" ] || [ -L "$skill_old" ]; }; then
+          if [ -e "$live_skill" ] || [ -L "$live_skill" ]; then
+            if ! rm -rf "$live_skill"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove partial skill $live_skill (backup kept at $skill_old)"
+              rb_err=1
+            fi
+          fi
+          if [ ! -e "$live_skill" ] && [ ! -L "$live_skill" ]; then
+            if ! mv "$skill_old" "$live_skill"; then
+              log_and_print "    [FAIL] graphify rollback — failed to restore skill from $skill_old to $live_skill (backup kept at $skill_old)"
+              rb_err=1
+            fi
+          fi
+        elif [ "$skill_touching" -eq 1 ] && [ "$skill_had_prev" -eq 0 ]; then
+          if [ -e "$live_skill" ] || [ -L "$live_skill" ]; then
+            if ! rm -rf "$live_skill"; then
+              log_and_print "    [FAIL] graphify rollback — failed to remove newly created skill $live_skill"
+              rb_err=1
+            fi
+          fi
+        fi
+      fi
+
+      if [ -n "${stage:-}" ] && [ -e "$stage" ]; then rm -rf "$stage"; fi
+      if [ -n "${pub_new:-}" ] && [ -e "$pub_new" ]; then rm -rf "$pub_new"; fi
+      if [ -n "${mirror_tmp:-}" ] && { [ -e "$mirror_tmp" ] || [ -L "$mirror_tmp" ]; }; then rm -f "$mirror_tmp"; fi
+      if [ "$rb_err" -ne 0 ] && [ "$rc" -eq 0 ]; then
+        exit 1
+      fi
+      return "$rc"
+    }
+    trap cleanup_graphify_stage EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/oh-my-env-graphify.XXXXXX" 2>/dev/null)" || {
+      log_and_print "    [FAIL] graphify skill — failed to allocate staging dir"
+      exit 1
+    }
+    mkdir -p "$stage/.claude/skills" || {
+      log_and_print "    [FAIL] graphify skill — failed to prepare staging dir"
+      exit 1
+    }
+
+    gfy_out=""
+    gfy_rc=0
+    gfy_out="$(HOME="$stage" CLAUDE_CONFIG_DIR="$stage/.claude" \
+      run_with_timeout "graphify install (claude)" "graphify install --platform claude < /dev/null")" || gfy_rc=$?
+    if [ -n "$gfy_out" ]; then
+      printf '%s\n' "$gfy_out" | sed 's/^/    /'
+    fi
+    if [ "$gfy_rc" -ne 0 ]; then
+      log_and_print "    [FAIL] graphify install (claude) failed (exit $gfy_rc) — previous skill and mirror unchanged"
+      exit 1
+    fi
+
+    staged_skill="$stage/.claude/skills/graphify"
+    if [ ! -d "$staged_skill" ] || [ ! -f "$staged_skill/SKILL.md" ] || [ ! -s "$staged_skill/SKILL.md" ] || [ -L "$staged_skill/SKILL.md" ]; then
+      log_and_print "    [FAIL] graphify install produced invalid SKILL.md — previous skill and mirror unchanged"
+      exit 1
+    fi
+
+    mkdir -p "$config_dir/skills" || {
+      log_and_print "    [FAIL] graphify skill — failed to create $config_dir/skills"
+      exit 1
+    }
+    pub_new="$(mktemp -d "$config_dir/skills/.graphify.new.XXXXXX" 2>/dev/null)" || {
+      log_and_print "    [FAIL] graphify skill — failed to allocate publish staging dir"
+      exit 1
+    }
+    cp -Rp "$staged_skill/." "$pub_new/" || {
+      log_and_print "    [FAIL] graphify skill — failed to copy staged skill"
+      exit 1
+    }
+    if [ ! -f "$pub_new/SKILL.md" ] || [ ! -s "$pub_new/SKILL.md" ]; then
+      log_and_print "    [FAIL] graphify skill — staged copy missing SKILL.md"
+      exit 1
+    fi
+
+    # Stage the mirror symlink before mutating either live destination.
+    mkdir -p "$agents_dir/skills" || {
+      log_and_print "    [FAIL] graphify skill — failed to create $agents_dir/skills"
+      exit 1
+    }
+    mirror_tmp="$agents_dir/skills/.graphify.link.$$"
+    rm -f "$mirror_tmp"
+    ln -s "$live_skill" "$mirror_tmp" || {
+      mirror_tmp=""
+      log_and_print "    [FAIL] graphify skill — failed to create staging mirror link"
+      exit 1
+    }
+
+    # Rotate previous skill (kept until both skill and mirror succeed).
+    if [ -L "$live_skill" ] || [ -e "$live_skill" ]; then
+      skill_had_prev=1
+      skill_old="$config_dir/skills/.graphify.old.$$"
+      rm -rf "$skill_old" || {
+        skill_old=""
+        log_and_print "    [FAIL] graphify skill — failed to clear stale backup path"
+        exit 1
+      }
+      mv "$live_skill" "$skill_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to rotate previous skill"
+        exit 1
+      }
+    fi
+    skill_touching=1
+    mv "$pub_new" "$live_skill" || {
+      log_and_print "    [FAIL] graphify skill — failed to publish new skill"
+      exit 1
+    }
+    pub_new=""
+
+    # Rotate previous mirror (real dir, symlink, or file) and publish new mirror.
+    if [ -L "$mirror_dst" ] || [ -e "$mirror_dst" ]; then
+      mirror_had_prev=1
+      mirror_old="$agents_dir/skills/.graphify.mirror-old.$$"
+      rm -rf "$mirror_old" || {
+        mirror_old=""
+        log_and_print "    [FAIL] graphify skill — failed to clear stale mirror backup path"
+        exit 1
+      }
+      mv "$mirror_dst" "$mirror_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to rotate previous mirror"
+        exit 1
+      }
+    fi
+    mirror_touching=1
+    if command -v python3 >/dev/null 2>&1; then
+      if ! python3 - "$mirror_tmp" "$mirror_dst" << 'PYEOF'
+import os, sys
+os.replace(sys.argv[1], sys.argv[2])
+PYEOF
+      then
+        log_and_print "    [FAIL] graphify skill — failed to atomically publish mirror symlink"
+        exit 1
+      fi
+      mirror_tmp=""
+    else
+      mv "$mirror_tmp" "$mirror_dst" || {
+        log_and_print "    [FAIL] graphify skill — failed to publish mirror symlink"
+        exit 1
+      }
+      mirror_tmp=""
+    fi
+
+    # Commit transaction: only now delete backups.
+    committed=1
+    if [ -n "$skill_old" ] && { [ -e "$skill_old" ] || [ -L "$skill_old" ]; }; then
+      rm -rf "$skill_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to remove old skill backup $skill_old"
+        exit 1
+      }
+    fi
+    if [ -n "$mirror_old" ] && { [ -e "$mirror_old" ] || [ -L "$mirror_old" ]; }; then
+      rm -rf "$mirror_old" || {
+        log_and_print "    [FAIL] graphify skill — failed to remove old mirror backup $mirror_old"
+        exit 1
+      }
+    fi
+    log_and_print "    [OK] graphify mirrored to $mirror_dst"
+  ) || sub_rc=$?
+  if [ "$sub_rc" -ne 0 ]; then
+    ERRORS=$(( ${ERRORS:-0} + 1 ))
+    return "$sub_rc"
+  fi
+  return 0
 }

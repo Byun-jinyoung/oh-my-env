@@ -2556,4 +2556,544 @@ grep -q "CODEX_RELEASE='\"\$CODEX_VERSION\"'" "$ROOT/lib/sync/external-tools.sh"
 grep -q 'omo-ai@\$OMO_VERSION' "$ROOT/lib/sync/agent-clis.sh" || fail "[38] omo install ignores the pin"
 grep -q 'hc update --version \$HC_VERSION' "$ROOT/lib/sync/agent-clis.sh" || fail "[38] hc update ignores the pin"
 
+echo "[39] RTK and graphify sync never write through OMS global-rules symlinks"
+t39="$TMP/t39"
+oms39="$t39/oms"
+mkdir -p "$oms39/rules" "$t39/bin"
+printf '# Global Coding Rules\n\nDefault: concise.\n' > "$oms39/rules/global-AGENTS.md"
+git -C "$oms39" init -q
+git -C "$oms39" config user.email test@example.com
+git -C "$oms39" config user.name test
+git -C "$oms39" add rules/global-AGENTS.md
+git -C "$oms39" commit -qm "baseline"
+cp "$oms39/rules/global-AGENTS.md" "$t39/baseline-global-AGENTS.md"
+
+cat > "$t39/bin/rtk" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${RTK_CALLS_LOG:-}" ]; then
+  printf '%s\n' "$*" >> "$RTK_CALLS_LOG"
+fi
+has_codex=0; has_hook_only=0; has_gemini=0
+for a in "$@"; do
+  case "$a" in
+    --codex) has_codex=1 ;;
+    --hook-only) has_hook_only=1 ;;
+    --gemini) has_gemini=1 ;;
+  esac
+done
+if [ "$has_codex" = 1 ] && [ "$has_hook_only" = 1 ]; then
+  echo "rtk: --codex cannot be combined with --hook-only" >&2
+  exit 1
+fi
+if [ "$has_codex" = 1 ]; then
+  codex_cfg="${CODEX_HOME:-$HOME/.codex}"
+  printf '\n@%s/RTK.md\n' "$codex_cfg" >> "$codex_cfg/AGENTS.md"
+  exit 0
+fi
+if [ "$has_gemini" = 1 ]; then
+  mkdir -p "$HOME/.gemini"
+  printf '# Command output\n' > "$HOME/.gemini/GEMINI.md"
+  exit 0
+fi
+claude_cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+mkdir -p "$claude_cfg"
+if [ "$has_hook_only" = 0 ]; then
+  printf '\n@RTK.md\n' >> "$claude_cfg/CLAUDE.md"
+fi
+python3 - "$claude_cfg/settings.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+if not any(
+    isinstance(e, dict)
+    and e.get("matcher") == "Bash"
+    and isinstance(e.get("hooks"), list)
+    and any(isinstance(h, dict) and h.get("type") == "command" and h.get("command") == "rtk hook claude" for h in e["hooks"])
+    for e in pre
+):
+    pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]})
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+SH
+chmod +x "$t39/bin/rtk"
+
+cat > "$t39/bin/graphify" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+mkdir -p "$cfg/skills/graphify"
+printf '# graphify skill\n' > "$cfg/skills/graphify/SKILL.md"
+printf '\n# graphify\n- **graphify** (`%s/skills/graphify/SKILL.md`)\n' "$cfg" >> "$cfg/CLAUDE.md"
+SH
+chmod +x "$t39/bin/graphify"
+
+setup_home39() {
+  local h="$1"
+  mkdir -p "$h/.claude" "$h/.codex" "$h/.gemini" "$h/.agents" "$h/.local/bin" "$h/.config" "$h/.cache" "$h/.local/share"
+  ln -s "$oms39/rules/global-AGENTS.md" "$h/.claude/CLAUDE.md"
+  ln -s "$oms39/rules/global-AGENTS.md" "$h/.codex/AGENTS.md"
+  ln -s "$oms39/rules/global-AGENTS.md" "$h/.gemini/AGENTS.md"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"foreign-claude-hook"}]}]}}\n' \
+    > "$h/.claude/settings.json"
+  printf '{"hooks":{"PreToolUse":[{"matcher":"local_shell","hooks":[{"type":"command","command":"foreign-codex-hook"}]}]}}\n' \
+    > "$h/.codex/hooks.json"
+}
+
+verify_home39() {
+  local label="$1" h="$2" expect_rtk="$3" expect_gfy="$4"
+  cmp -s "$t39/baseline-global-AGENTS.md" "$oms39/rules/global-AGENTS.md" \
+    || fail "[39:$label] sync wrote through symlink into OMS rules/global-AGENTS.md"
+  [ -z "$(git -C "$oms39" status --porcelain)" ] \
+    || fail "[39:$label] OMS checkout dirtied after sync"
+  for link in "$h/.claude/CLAUDE.md" "$h/.codex/AGENTS.md" "$h/.gemini/AGENTS.md"; do
+    [ -L "$link" ] && [ "$(readlink "$link")" = "$oms39/rules/global-AGENTS.md" ] \
+      || fail "[39:$label] symlink altered: $link"
+  done
+  [ ! -e "$h/.codex/AGENTS.override.md" ] \
+    || fail "[39:$label] AGENTS.override.md must not be created"
+  for rf in rtk.md graphify.md; do
+    [ "$(readlink "$h/.claude/rules/$rf")" = "$ROOT/runtimes/claude/rules/$rf" ] \
+      || fail "[39:$label] Claude rule $rf not linked"
+  done
+  grep -q 'rtk bypass' "$h/.claude/rules/rtk.md" || fail "[39:$label] rtk.md missing bypass guidance"
+  grep -q '/graphify' "$h/.claude/rules/graphify.md" || fail "[39:$label] graphify.md missing trigger"
+  python3 - "$h" "$expect_rtk" "$expect_gfy" <<'PY' || fail "[39:$label] hook wiring assertion failed"
+import json, sys
+from pathlib import Path
+h, expect_rtk, expect_gfy = Path(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
+c = json.loads((h / ".claude/settings.json").read_text(encoding="utf-8"))
+c_pre = [(e.get("matcher"), h_.get("type"), h_.get("command")) for e in c.get("hooks", {}).get("PreToolUse", []) for h_ in e.get("hooks", []) if isinstance(e, dict) and isinstance(h_, dict)]
+c_post = [h_["command"] for e in c.get("hooks", {}).get("PostToolUse", []) for h_ in e.get("hooks", []) if isinstance(h_, dict)]
+assert any(cmd == "foreign-claude-hook" for _, _, cmd in c_pre), f"lost foreign claude hook: {c_pre}"
+if expect_rtk:
+    assert c_pre.count(("Bash", "command", "rtk hook claude")) == 1, f"expected 1 rtk hook claude, got {c_pre}"
+assert sum("graphify-out/.graphify-nudged" in x for x in c_post) == 1, f"expected 1 claude graphify hook, got {c_post}"
+x = json.loads((h / ".codex/hooks.json").read_text(encoding="utf-8"))
+x_pre = [(e.get("matcher"), h_.get("type"), h_.get("command")) for e in x.get("hooks", {}).get("PreToolUse", []) for h_ in e.get("hooks", []) if isinstance(e, dict) and isinstance(h_, dict)]
+x_post = [h_["command"] for e in x.get("hooks", {}).get("PostToolUse", []) for h_ in e.get("hooks", []) if isinstance(h_, dict)]
+assert any(cmd == "foreign-codex-hook" for _, _, cmd in x_pre), f"lost foreign codex hook: {x_pre}"
+if expect_rtk:
+    assert x_pre.count(("Bash", "command", "rtk hook codex")) == 1, f"expected 1 rtk hook codex, got {x_pre}"
+assert sum("graphify-out/.graphify-nudged" in y for y in x_post) == 1, f"expected 1 codex graphify hook, got {x_post}"
+if expect_gfy:
+    assert (h / ".claude/skills/graphify/SKILL.md").is_file(), "graphify SKILL.md missing"
+    assert (h / ".agents/skills/graphify").is_symlink(), "graphify agents mirror missing"
+PY
+}
+
+# 39a: faithful stubs with provider roots sanitized (runs unconditionally, including CI)
+h39="$t39/home-stub"
+setup_home39 "$h39"
+ln -s "$t39/bin/rtk" "$h39/.local/bin/rtk"
+RTK_CALLS_LOG="$t39/rtk.calls" \
+HOME="$h39" \
+CLAUDE_CONFIG_DIR="$h39/.claude" \
+CODEX_HOME="$h39/.codex" \
+OMO_CODING_AGENT_DIR="$h39/.omo/agent" \
+XDG_CONFIG_HOME="$h39/.config" \
+XDG_CACHE_HOME="$h39/.cache" \
+XDG_DATA_HOME="$h39/.local/share" \
+PATH="$t39/bin:$PATH" \
+"$BASH" -c '
+  set -euo pipefail
+  SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+  GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+  LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+  source "$SCRIPT_DIR/lib/common.sh"
+  source "$SCRIPT_DIR/lib/sync/agent-clis.sh"
+  source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+  for _ in 1 2; do
+    sync_user_agent_rules
+    sync_rtk_hooks
+    sync_graphify_skill
+    sync_graphify_hooks
+  done
+  [ "$ERRORS" -eq 0 ]
+' _ "$ROOT" "$t39/stub.log" >/dev/null || fail "[39:stub] two consecutive sync runs failed"
+verify_home39 "stub" "$h39" 1 1
+grep -q -- '--hook-only --auto-patch' "$t39/rtk.calls" || fail "[39:stub] Claude rtk init did not pass --hook-only --auto-patch"
+if grep -q -- '--codex' "$t39/rtk.calls"; then
+  fail "[39:stub] rtk init --codex must not be called"
+fi
+
+# 39b: real installed rtk + graphify binaries when available on this host (provider roots sanitized)
+real_rtk="$(command -v rtk 2>/dev/null || true)"
+real_gfy="$(command -v graphify 2>/dev/null || true)"
+if [ -n "$real_rtk" ] || [ -n "$real_gfy" ]; then
+  h39r="$t39/home-real"
+  setup_home39 "$h39r"
+  [ -n "$real_rtk" ] && ln -s "$real_rtk" "$h39r/.local/bin/rtk"
+  real_path="$h39r/.local/bin"
+  [ -n "$real_gfy" ] && real_path="$real_path:$(dirname "$real_gfy")"
+  HOME="$h39r" \
+  CLAUDE_CONFIG_DIR="$h39r/.claude" \
+  CODEX_HOME="$h39r/.codex" \
+  OMO_CODING_AGENT_DIR="$h39r/.omo/agent" \
+  XDG_CONFIG_HOME="$h39r/.config" \
+  XDG_CACHE_HOME="$h39r/.cache" \
+  XDG_DATA_HOME="$h39r/.local/share" \
+  PATH="$real_path:$PATH" \
+  "$BASH" -c '
+    set -euo pipefail
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+    GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/agent-clis.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    for _ in 1 2; do
+      sync_user_agent_rules
+      sync_rtk_hooks
+      sync_graphify_skill
+      sync_graphify_hooks
+    done
+    [ "$ERRORS" -eq 0 ]
+  ' _ "$ROOT" "$t39/real.log" >/dev/null || fail "[39:real] two consecutive real-CLI sync runs failed"
+  verify_home39 "real" "$h39r" "$([ -n "$real_rtk" ] && echo 1 || echo 0)" "$([ -n "$real_gfy" ] && echo 1 || echo 0)"
+fi
+
+# 39c: outside-HOME sentinel stays byte-identical even when CLAUDE_CONFIG_DIR / CODEX_HOME point outside HOME
+s39_claude="$t39/sentinel-claude"
+s39_codex="$t39/sentinel-codex"
+mkdir -p "$s39_claude" "$s39_codex"
+printf '{"sentinel":"outside-claude-untouched"}\n' > "$s39_claude/settings.json"
+printf '{"sentinel":"outside-codex-untouched"}\n' > "$s39_codex/hooks.json"
+cp "$s39_claude/settings.json" "$t39/sentinel-claude.orig"
+cp "$s39_codex/hooks.json" "$t39/sentinel-codex.orig"
+
+for iso_mode in stub real; do
+  if [ "$iso_mode" = real ] && [ -z "$real_rtk" ]; then
+    continue
+  fi
+  h39i="$t39/home-iso-$iso_mode"
+  setup_home39 "$h39i"
+  if [ "$iso_mode" = stub ]; then
+    ln -s "$t39/bin/rtk" "$h39i/.local/bin/rtk"
+    iso_path="$t39/bin:$PATH"
+  else
+    ln -s "$real_rtk" "$h39i/.local/bin/rtk"
+    iso_path="$h39i/.local/bin:$PATH"
+  fi
+  HOME="$h39i" \
+  CLAUDE_CONFIG_DIR="$s39_claude" \
+  CODEX_HOME="$s39_codex" \
+  PATH="$iso_path" \
+  "$BASH" -c '
+    set -euo pipefail
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+    GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    sync_rtk_hooks
+    [ "$ERRORS" -eq 0 ]
+  ' _ "$ROOT" "$t39/iso-$iso_mode.log" >/dev/null || fail "[39:iso-$iso_mode] sync_rtk_hooks failed under inherited outside-HOME env"
+  cmp -s "$t39/sentinel-claude.orig" "$s39_claude/settings.json" \
+    || fail "[39:iso-$iso_mode] outside-HOME CLAUDE_CONFIG_DIR sentinel was modified"
+  cmp -s "$t39/sentinel-codex.orig" "$s39_codex/hooks.json" \
+    || fail "[39:iso-$iso_mode] outside-HOME CODEX_HOME sentinel was modified"
+  grep -q '"rtk hook claude"' "$h39i/.claude/settings.json" \
+    || fail "[39:iso-$iso_mode] fake HOME settings.json was not wired"
+  grep -q '"rtk hook codex"' "$h39i/.codex/hooks.json" \
+    || fail "[39:iso-$iso_mode] fake HOME codex hooks.json was not wired"
+done
+
+# 39d: Codex prefix-collision fixture (foreign "rtk hook codex-foreign" + wrong type must not suppress genuine hook)
+h39p="$t39/home-prefix"
+setup_home39 "$h39p"
+ln -s "$t39/bin/rtk" "$h39p/.local/bin/rtk"
+printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook codex-foreign"},{"type":"prompt","command":"rtk hook codex"}]}]}}' \
+  > "$h39p/.codex/hooks.json"
+HOME="$h39p" CLAUDE_CONFIG_DIR="$h39p/.claude" CODEX_HOME="$h39p/.codex" PATH="$t39/bin:$PATH" \
+"$BASH" -c '
+  set -euo pipefail
+  SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+  GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+  LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+  source "$SCRIPT_DIR/lib/common.sh"
+  source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+  sync_rtk_hooks
+  sync_rtk_hooks
+  [ "$ERRORS" -eq 0 ]
+' _ "$ROOT" "$t39/prefix.log" >/dev/null || fail "[39:prefix] sync_rtk_hooks failed on prefix-collision fixture"
+python3 - "$h39p/.codex/hooks.json" <<'PY' || fail "[39:prefix] prefix-collision hook assertions failed"
+import json, sys
+from pathlib import Path
+d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+entries = [
+    (e.get("matcher"), h.get("type"), h.get("command"))
+    for e in d.get("hooks", {}).get("PreToolUse", [])
+    if isinstance(e, dict)
+    for h in e.get("hooks", [])
+    if isinstance(h, dict)
+]
+assert ("Bash", "command", "rtk hook codex-foreign") in entries, f"foreign hook lost: {entries}"
+assert ("Bash", "prompt", "rtk hook codex") in entries, f"wrong-type foreign hook lost: {entries}"
+assert entries.count(("Bash", "command", "rtk hook codex")) == 1, f"expected 1 genuine codex hook, got {entries}"
+PY
+
+# 39e: failing graphify writes partial content then exits 9 -> previous skill & mirror unchanged, temp cleaned, non-zero + [FAIL]
+h39g="$t39/home-gfy-fail"
+setup_home39 "$h39g"
+mkdir -p "$h39g/.claude/skills/graphify" "$h39g/.agents/skills" "$t39/keep-mirror-target" "$t39/bin-gfy-fail" "$t39/gfy-fail-tmp"
+printf '# KEEP SKILL\n' > "$h39g/.claude/skills/graphify/SKILL.md"
+ln -s "$t39/keep-mirror-target" "$h39g/.agents/skills/graphify"
+cat > "$t39/bin-gfy-fail/graphify" <<'SH'
+#!/usr/bin/env bash
+cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+mkdir -p "$cfg/skills/graphify"
+printf 'PARTIAL' > "$cfg/skills/graphify/SKILL.md"
+exit 9
+SH
+chmod +x "$t39/bin-gfy-fail/graphify"
+out39e="$(
+  HOME="$h39g" CLAUDE_CONFIG_DIR="$h39g/.claude" TMPDIR="$t39/gfy-fail-tmp" PATH="$t39/bin-gfy-fail:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0
+    sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/gfy-fail.log" 2>&1
+)"
+printf '%s\n' "$out39e" | grep -q '\[FAIL\]' || fail "[39:gfy-fail] missing [FAIL] output: $out39e"
+printf '%s\n' "$out39e" | grep -q 'RC=1 ERRORS=1' || fail "[39:gfy-fail] expected RC=1 ERRORS=1, got: $out39e"
+[ "$(cat "$h39g/.claude/skills/graphify/SKILL.md")" = "# KEEP SKILL" ] \
+  || fail "[39:gfy-fail] previous skill was overwritten on failure"
+[ "$(readlink "$h39g/.agents/skills/graphify")" = "$t39/keep-mirror-target" ] \
+  || fail "[39:gfy-fail] previous mirror was overwritten on failure"
+[ -z "$(ls -A "$t39/gfy-fail-tmp")" ] \
+  || fail "[39:gfy-fail] staging temp dir was not cleaned up: $(ls -A "$t39/gfy-fail-tmp")"
+
+# 39f: absent tools skip cleanly; failing rtk, invalid hooks.json, and temp-alloc failure record ERRORS and [FAIL]
+# 39f-absent: no rtk, no graphify -> skip cleanly with ERRORS=0
+h39a="$t39/home-absent"
+setup_home39 "$h39a"
+out39a="$(
+  HOME="$h39a" CLAUDE_CONFIG_DIR="$h39a/.claude" CODEX_HOME="$h39a/.codex" PATH="/usr/bin:/bin" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+    GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc1=0; sync_rtk_hooks || rc1=$?
+    rc2=0; sync_graphify_skill || rc2=$?
+    printf "RC1=%s RC2=%s ERRORS=%s\n" "$rc1" "$rc2" "$ERRORS"
+  ' _ "$ROOT" "$t39/absent.log" 2>&1
+)"
+printf '%s\n' "$out39a" | grep -q '\[SKIP\] RTK hooks' || fail "[39:absent] missing RTK [SKIP]: $out39a"
+printf '%s\n' "$out39a" | grep -q '\[SKIP\] graphify skill' || fail "[39:absent] missing graphify [SKIP]: $out39a"
+printf '%s\n' "$out39a" | grep -q 'RC1=0 RC2=0 ERRORS=0' || fail "[39:absent] absent tools should succeed with ERRORS=0: $out39a"
+
+# 39f-rtk-fail: failing rtk exits 7 -> non-zero, ERRORS=1, [FAIL]
+h39rf="$t39/home-rtk-fail"
+setup_home39 "$h39rf"
+mkdir -p "$t39/bin-rtk-fail"
+printf '#!/usr/bin/env bash\necho "boom" >&2\nexit 7\n' > "$t39/bin-rtk-fail/rtk"
+chmod +x "$t39/bin-rtk-fail/rtk"
+ln -s "$t39/bin-rtk-fail/rtk" "$h39rf/.local/bin/rtk"
+out39rf="$(
+  HOME="$h39rf" CLAUDE_CONFIG_DIR="$h39rf/.claude" CODEX_HOME="$h39rf/.codex" PATH="$t39/bin-rtk-fail:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+    GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_rtk_hooks || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/rtk-fail.log" 2>&1
+)"
+printf '%s\n' "$out39rf" | grep -q '\[FAIL\]' || fail "[39:rtk-fail] missing [FAIL]: $out39rf"
+printf '%s\n' "$out39rf" | grep -q 'RC=1 ERRORS=1' || fail "[39:rtk-fail] expected RC=1 ERRORS=1: $out39rf"
+
+# 39f-invalid-hooks: invalid existing codex hooks.json -> non-zero, ERRORS=1, [FAIL], file untouched
+h39ih="$t39/home-invalid-hooks"
+setup_home39 "$h39ih"
+ln -s "$t39/bin/rtk" "$h39ih/.local/bin/rtk"
+printf '{not-valid-json\n' > "$h39ih/.codex/hooks.json"
+out39ih="$(
+  HOME="$h39ih" CLAUDE_CONFIG_DIR="$h39ih/.claude" CODEX_HOME="$h39ih/.codex" PATH="$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; CODEX_DIR="$HOME/.codex"
+    GEMINI_DIR="$HOME/.gemini"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_rtk_hooks || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/invalid-hooks.log" 2>&1
+)"
+printf '%s\n' "$out39ih" | grep -q '\[FAIL\]' || fail "[39:invalid-hooks] missing [FAIL]: $out39ih"
+printf '%s\n' "$out39ih" | grep -q 'RC=1 ERRORS=1' || fail "[39:invalid-hooks] expected RC=1 ERRORS=1: $out39ih"
+[ "$(cat "$h39ih/.codex/hooks.json")" = '{not-valid-json' ] \
+  || fail "[39:invalid-hooks] unparseable hooks.json was modified"
+
+# 39f-tmp-alloc: unwritable/nonexistent TMPDIR -> sync_graphify_skill non-zero, ERRORS=1, [FAIL], previous skill untouched
+out39ta="$(
+  HOME="$h39g" CLAUDE_CONFIG_DIR="$h39g/.claude" TMPDIR="$t39/no-such-tmp-dir" PATH="$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/tmp-alloc.log" 2>&1
+)"
+printf '%s\n' "$out39ta" | grep -q '\[FAIL\]' || fail "[39:tmp-alloc] missing [FAIL]: $out39ta"
+printf '%s\n' "$out39ta" | grep -q 'RC=1 ERRORS=1' || fail "[39:tmp-alloc] expected RC=1 ERRORS=1: $out39ta"
+[ "$(cat "$h39g/.claude/skills/graphify/SKILL.md")" = "# KEEP SKILL" ] \
+  || fail "[39:tmp-alloc] previous skill was modified on temp allocation failure"
+
+# 39g: injected failure at mirror publish (os.replace) rolls back BOTH skill and mirror (existing + absent prior paths)
+mkdir -p "$t39/bin-mirror-fail" "$t39/gfy-mfail-tmp"
+real_py3="$(command -v python3)"
+cat > "$t39/bin-mirror-fail/python3" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-" ] && [ "\${3:-}" != "" ] && case "\${3:-}" in */skills/graphify) true ;; *) false ;; esac; then
+  echo "injected mirror os.replace failure" >&2
+  exit 1
+fi
+exec "$real_py3" "\$@"
+SH
+chmod +x "$t39/bin-mirror-fail/python3"
+
+# 39g-existing: prior KEEP skill + prior mirror symlink both restored, no orphan backups
+h39me="$t39/home-mirror-fail-existing"
+setup_home39 "$h39me"
+mkdir -p "$h39me/.claude/skills/graphify" "$h39me/.agents/skills"
+printf '# KEEP SKILL\n' > "$h39me/.claude/skills/graphify/SKILL.md"
+cp "$h39me/.claude/skills/graphify/SKILL.md" "$t39/keep-skill.orig"
+ln -s "$t39/keep-mirror-target" "$h39me/.agents/skills/graphify"
+out39ge="$(
+  HOME="$h39me" CLAUDE_CONFIG_DIR="$h39me/.claude" TMPDIR="$t39/gfy-mfail-tmp" \
+  PATH="$t39/bin-mirror-fail:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/mirror-fail-existing.log" 2>&1
+)"
+printf '%s\n' "$out39ge" | grep -q '\[FAIL\]' || fail "[39:mirror-fail-existing] missing [FAIL]: $out39ge"
+printf '%s\n' "$out39ge" | grep -q 'RC=1 ERRORS=1' || fail "[39:mirror-fail-existing] expected RC=1 ERRORS=1: $out39ge"
+cmp -s "$t39/keep-skill.orig" "$h39me/.claude/skills/graphify/SKILL.md" \
+  || fail "[39:mirror-fail-existing] previous SKILL.md was not restored byte-identically"
+[ -L "$h39me/.agents/skills/graphify" ] && [ "$(readlink "$h39me/.agents/skills/graphify")" = "$t39/keep-mirror-target" ] \
+  || fail "[39:mirror-fail-existing] previous mirror symlink was not restored"
+[ -z "$(find "$h39me/.claude/skills" "$h39me/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:mirror-fail-existing] orphan backup/staging files left behind"
+[ -z "$(ls -A "$t39/gfy-mfail-tmp")" ] \
+  || fail "[39:mirror-fail-existing] staging TMPDIR not cleaned up"
+
+# 39g-absent: previously absent skill and mirror stay absent after mirror publish failure
+h39ma="$t39/home-mirror-fail-absent"
+setup_home39 "$h39ma"
+out39ga="$(
+  HOME="$h39ma" CLAUDE_CONFIG_DIR="$h39ma/.claude" TMPDIR="$t39/gfy-mfail-tmp" \
+  PATH="$t39/bin-mirror-fail:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/mirror-fail-absent.log" 2>&1
+)"
+printf '%s\n' "$out39ga" | grep -q '\[FAIL\]' || fail "[39:mirror-fail-absent] missing [FAIL]: $out39ga"
+printf '%s\n' "$out39ga" | grep -q 'RC=1 ERRORS=1' || fail "[39:mirror-fail-absent] expected RC=1 ERRORS=1: $out39ga"
+[ ! -e "$h39ma/.claude/skills/graphify" ] && [ ! -L "$h39ma/.claude/skills/graphify" ] \
+  || fail "[39:mirror-fail-absent] newly published skill was not removed on rollback"
+[ ! -e "$h39ma/.agents/skills/graphify" ] && [ ! -L "$h39ma/.agents/skills/graphify" ] \
+  || fail "[39:mirror-fail-absent] mirror path should stay absent on rollback"
+[ -z "$(find "$h39ma/.claude/skills" "$h39ma/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:mirror-fail-absent] orphan backup/staging files left behind"
+
+# 39h: SIGTERM delivered right after mirror rotation restores BOTH skill and mirror (real dir AND symlink)
+mkdir -p "$t39/bin-mv-signal" "$t39/gfy-sig-tmp"
+cat > "$t39/bin-mv-signal/mv" <<'SH'
+#!/usr/bin/env bash
+/bin/mv "$@"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  case "${2:-}" in
+    */.graphify.mirror-old.*)
+      kill -TERM "$PPID"
+      ;;
+  esac
+fi
+exit "$rc"
+SH
+chmod +x "$t39/bin-mv-signal/mv"
+
+# 39h-dir: real-directory mirror interrupted by SIGTERM right after rotation
+h39sd="$t39/home-sig-dir"
+setup_home39 "$h39sd"
+mkdir -p "$h39sd/.claude/skills/graphify" "$h39sd/.agents/skills/graphify"
+printf '# KEEP SKILL\n' > "$h39sd/.claude/skills/graphify/SKILL.md"
+printf 'keep-real-dir-mirror\n' > "$h39sd/.agents/skills/graphify/KEEP_MARKER"
+out39sd="$(
+  HOME="$h39sd" CLAUDE_CONFIG_DIR="$h39sd/.claude" TMPDIR="$t39/gfy-sig-tmp" \
+  PATH="$t39/bin-mv-signal:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/sig-dir.log" 2>&1
+)"
+printf '%s\n' "$out39sd" | grep -Eq 'RC=[1-9][0-9]* ERRORS=1' \
+  || fail "[39:sig-dir] expected non-zero RC and ERRORS=1, got: $out39sd"
+cmp -s "$t39/keep-skill.orig" "$h39sd/.claude/skills/graphify/SKILL.md" \
+  || fail "[39:sig-dir] previous SKILL.md was not restored on SIGTERM"
+[ -d "$h39sd/.agents/skills/graphify" ] && [ ! -L "$h39sd/.agents/skills/graphify" ] \
+  && [ "$(cat "$h39sd/.agents/skills/graphify/KEEP_MARKER")" = "keep-real-dir-mirror" ] \
+  || fail "[39:sig-dir] previous real-directory mirror was not restored on SIGTERM"
+[ -z "$(find "$h39sd/.claude/skills" "$h39sd/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:sig-dir] orphan .graphify.* left behind after SIGTERM"
+[ -z "$(ls -A "$t39/gfy-sig-tmp")" ] \
+  || fail "[39:sig-dir] staging TMPDIR not cleaned up after SIGTERM"
+
+# 39h-symlink: symlink mirror interrupted by SIGTERM right after rotation
+h39sl="$t39/home-sig-symlink"
+setup_home39 "$h39sl"
+mkdir -p "$h39sl/.claude/skills/graphify" "$h39sl/.agents/skills"
+printf '# KEEP SKILL\n' > "$h39sl/.claude/skills/graphify/SKILL.md"
+ln -s "$t39/keep-mirror-target" "$h39sl/.agents/skills/graphify"
+out39sl="$(
+  HOME="$h39sl" CLAUDE_CONFIG_DIR="$h39sl/.claude" TMPDIR="$t39/gfy-sig-tmp" \
+  PATH="$t39/bin-mv-signal:$t39/bin:$PATH" \
+  "$BASH" -c '
+    SCRIPT_DIR="$1"; CONFIG_DIR="$HOME/.claude"; AGENTS_DIR="$HOME/.agents"
+    LOG_FILE="$2"; STEP_TIMEOUT=30; WARNINGS=0; ERRORS=0
+    source "$SCRIPT_DIR/lib/common.sh"
+    source "$SCRIPT_DIR/lib/sync/frameworks.sh"
+    rc=0; sync_graphify_skill || rc=$?
+    printf "RC=%s ERRORS=%s\n" "$rc" "$ERRORS"
+  ' _ "$ROOT" "$t39/sig-symlink.log" 2>&1
+)"
+printf '%s\n' "$out39sl" | grep -Eq 'RC=[1-9][0-9]* ERRORS=1' \
+  || fail "[39:sig-symlink] expected non-zero RC and ERRORS=1, got: $out39sl"
+cmp -s "$t39/keep-skill.orig" "$h39sl/.claude/skills/graphify/SKILL.md" \
+  || fail "[39:sig-symlink] previous SKILL.md was not restored on SIGTERM"
+[ -L "$h39sl/.agents/skills/graphify" ] && [ "$(readlink "$h39sl/.agents/skills/graphify")" = "$t39/keep-mirror-target" ] \
+  || fail "[39:sig-symlink] previous symlink mirror was not restored on SIGTERM"
+[ -z "$(find "$h39sl/.claude/skills" "$h39sl/.agents/skills" -maxdepth 1 -name '.graphify.*')" ] \
+  || fail "[39:sig-symlink] orphan .graphify.* left behind after SIGTERM"
+[ -z "$(ls -A "$t39/gfy-sig-tmp")" ] \
+  || fail "[39:sig-symlink] staging TMPDIR not cleaned up after SIGTERM"
+
 echo "smoke-refactor OK"
