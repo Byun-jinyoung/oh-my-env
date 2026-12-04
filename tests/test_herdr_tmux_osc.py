@@ -1,4 +1,6 @@
 import fcntl
+import importlib.machinery
+import importlib.util
 import os
 import pty
 import shutil
@@ -119,6 +121,234 @@ class HerdrTmuxOscTests(unittest.TestCase):
         r = subprocess.run([sys.executable, str(SCRIPT), 'selftest'], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), 'ok')
+
+    def _load_module(self):
+        loader = importlib.machinery.SourceFileLoader('herdr_tmux_osc_mod', str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_scan_classifier_matrix(self):
+        mod = self._load_module()
+        # Positive: managed --launch / oms harness pi (even without window tags at hook time),
+        # and bare agy/claude/codex/pi ONLY when pane_id == @oms_panel_native_pane (+ matching owner/harness).
+        positives = [
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions"',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            ('oms-proj', 'agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions',
+             {'pane_id': '%9', 'native_pane': '%9'}),
+            ('oms-proj', 'exec env OMS_PANEL_OWNER=antigravity /opt/homebrew/bin/agy --conversation 11111111-2222-3333-4444-555555555555',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'antigravity'}),
+            ('oms-ws', '"exec \'env\' \'-u\' \'OMS_STATE_REPO\' \'OMS_PANEL_SESSION=oms-ws\' \'/bin/oms\' \'--oms-dispatch\' \'/src\' \'0123456789abcdef0123456789abcdef01234567\' \'--\' \'panel\' \'--repo\' \'/r\' \'--host\' \'inline\' \'--launch\' \'agy\'"', {}),
+            ('oms-ws', '"exec \'env\' \'OMS_PANEL_SESSION=oms-ws\' \'oms\' \'panel\' \'--repo\' \'/r\' \'--host\' \'inline\' \'--launch\' \'claude\' \'--resume\' \'sess-1\'"', {}),
+            ('oms-ws', '"exec \'env\' \'OMS_PANEL_SESSION=oms-ws\' \'oms\' \'panel\' \'--repo\' \'/r\' \'--host\' \'inline\' \'--launch\' \'codex\' \'--resume\' \'sess-2\'"', {}),
+            ('oms-ws', '"exec \'env\' \'OMS_PANEL_SESSION=oms-ws\' \'oms\' \'panel\' \'--repo\' \'/r\' \'--host\' \'inline\' \'--launch\' \'pi\'"', {}),
+            ('oms-ws', '"exec \'env\' \'OMS_PANEL_SESSION=oms-ws\' \'oms\' \'panel\' \'--repo\' \'/r\' \'--launch=claude\' \'--task\' \'--watch\'"', {}),
+            ('oms-ws', '"exec \'env\' \'OMS_PANEL_SESSION=oms-ws\' \'oms\' \'panel\' \'--repo\' \'/r\' \'--launch\' \'claude\' \'--task\' \'fix OMS_HARNESS_CHILD=1 bug\'"', {}),
+            ('oms-ws', '"oms harness pi --model gpt --effort high -- --append-system-prompt hello"', {}),
+            ('oms-ws', '"claude --resume sess-1 --dangerously-skip-permissions"',
+             {'pane_id': '%2', 'native_pane': '%2', 'panel_owner': 'claude', 'panel_harness': 'claude'}),
+            ('oms-ws', '"codex resume sess-2 --dangerously-bypass-approvals-and-sandbox"',
+             {'pane_id': '%3', 'native_pane': '%3', 'panel_owner': 'codex', 'panel_harness': 'codex'}),
+            ('oms-ws', '"pi --append-system-prompt hello"',
+             {'pane_id': '%4', 'native_pane': '%4', 'panel_owner': 'codex', 'panel_harness': 'pi'}),
+        ]
+        for session, start, kwargs in positives:
+            with self.subTest(kind='positive', session=session, start=start, kwargs=kwargs):
+                self.assertTrue(mod.is_main_pane(session, start, **kwargs))
+
+        # Negative: unmarked bare agents, stale native_pane, docked unmarked agent split, owner/harness
+        # mismatch, workers, Board (with or without @oms_panel_main_watch), readers, dead, shells, non-oms-.
+        negatives = [
+            ('oms-demo', 'agy --model gemini-pro-orchestrator', {}),
+            ('oms-demo', 'agy --model gemini-pro-orchestrator', {'pane_id': '%4'}),
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions"',
+             {'pane_id': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            # Stale @oms_panel_native_pane pointing to another pane (%7 vs %9):
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions"',
+             {'pane_id': '%9', 'native_pane': '%7', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            # Docked unmarked agent split in Main window (native_pane names %1, not %4):
+            ('oms-proj', '"agy --model gemini-pro-orchestrator"',
+             {'pane_id': '%4', 'native_pane': '%1', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            # Mismatched window owner / harness even when native_pane matches:
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555"',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'claude', 'panel_harness': 'claude'}),
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555"',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'codex'}),
+            ('oms-proj', '"codex resume sess-2"',
+             {'pane_id': '%3', 'native_pane': '%3', 'panel_owner': 'codex', 'panel_harness': 'pi'}),
+            # Child / provider / Board / reader / dead exclusions win even when native_pane matches:
+            ('oms-proj', 'env -u TMUX -u TMUX_PANE OMS_HARNESS_CHILD=1 OMS_HARNESS_DELEGATE_DEPTH=1 agy --model gemini-pro-orchestrator --dangerously-skip-permissions',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            ('oms-proj', '"agy --model gemini-pro-orchestrator"',
+             {'pane_id': '%9', 'native_pane': '%9', 'provider_session': 'antigravity'}),
+            ('oms-proj', '"agy --model gemini-pro-orchestrator"',
+             {'pane_id': '%9', 'native_pane': '%9', 'provider_parent': 'att_123'}),
+            ('oms-proj', '"exec \'env\' \'/bin/oms\' \'--oms-dispatch\' \'/src\' \'0123456789abcdef0123456789abcdef01234567\' \'--\' \'panel\' \'--repo\' \'/r\' \'--watch\' \'--owner\' \'antigravity\'"',
+             {'pane_id': '%8', 'watch': '1'}),
+            # Board during after-split-window race before @oms_panel_main_watch=1 is set:
+            ('oms-proj', '"exec \'env\' \'/bin/oms\' \'panel\' \'--repo\' \'/r\' \'--watch\' \'--owner\' \'antigravity\'"',
+             {'pane_id': '%8'}),
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555"',
+             {'pane_id': '%9', 'native_pane': '%9', 'watch': '1'}),
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555"',
+             {'pane_id': '%9', 'native_pane': '%9', 'reader': '1'}),
+            ('oms-proj', '"agy --conversation 11111111-2222-3333-4444-555555555555"',
+             {'pane_id': '%9', 'native_pane': '%9', 'dead': '1'}),
+            # Non-agent shells rejected even if native_pane matches:
+            ('oms-proj', '"exec \'/bin/zsh\' -l"',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            ('oms-proj', '', {'pane_id': '%9', 'native_pane': '%9'}),
+            ('oms-workspace-abc', '', {}),
+            ('oms-proj', '"oms panel --repo /r"', {'pane_id': '%9', 'native_pane': '%9'}),
+            ('plain-work', '"agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions"',
+             {'pane_id': '%9', 'native_pane': '%9', 'panel_owner': 'antigravity', 'panel_harness': 'agy'}),
+            ('plain-work', '"oms panel --repo /r --host inline --launch agy"', {}),
+        ]
+        for session, start, kwargs in negatives:
+            with self.subTest(kind='negative', session=session, start=start, kwargs=kwargs):
+                self.assertFalse(mod.is_main_pane(session, start, **kwargs))
+
+        # Multi-line pane_start_command (e.g. embedded newline in --task) is grouped cleanly.
+        raw_rows = (
+            "%1\t0\t0\toms-ml\t\t\t\t\t\t\t\t\"oms panel --repo /r --launch claude --task 'line1\n"
+            "line2'\"\n"
+            "%2\t0\t0\toms-ml\t1\t\t\t\t\t\t\t\"oms panel --repo /r --watch\"\n"
+        )
+        rows = list(mod._iter_pane_rows(raw_rows))
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0].startswith('%1\t'))
+        self.assertIn("line1\nline2", rows[0])
+        self.assertTrue(mod.is_main_pane('oms-ml', rows[0].split('\t', 11)[11], pane_id='%1'))
+
+    def test_scan_pipes_main_panes_and_skips_workers_board_and_non_oms(self):
+        self._require_tmux()
+        with tempfile.TemporaryDirectory(prefix='herdr-tmux-scan-') as td:
+            root = Path(td)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            for name in ('agy', 'claude', 'codex', 'oms'):
+                stub = fake_bin / name
+                stub.write_text('#!/bin/sh\nexec sleep 60\n')
+                stub.chmod(0o755)
+            env = self._clean_env(root)
+            env['PATH'] = f'{fake_bin}:{env.get("PATH", "")}'
+            srv = TmuxServer(f'herdr-m1-scan-{os.getpid()}', '/dev/null', env)
+            try:
+                # 1. Direct agy custody/conversation main + Board + plain split + docked tagged worker
+                # + docked unmarked bare-agent split in the same Main window.
+                p_agy_main = srv.must(
+                    'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'oms-proj-test', '-n', 'agy',
+                    'agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions',
+                ).strip()
+                srv.must('set-option', '-w', '-t', p_agy_main, '@oms_panel_owner', 'antigravity')
+                srv.must('set-option', '-w', '-t', p_agy_main, '@oms_panel_harness', 'agy')
+                # Start with a stale @oms_panel_native_pane naming another pane (%999): must NOT pipe.
+                srv.must('set-option', '-w', '-t', p_agy_main, '@oms_panel_native_pane', '%999')
+
+                p_board_tagged = srv.must(
+                    'split-window', '-d', '-P', '-F', '#{pane_id}', '-t', p_agy_main,
+                    f"exec 'env' '{fake_bin / 'oms'}' 'panel' '--repo' '{root}' '--watch' '--owner' 'antigravity'",
+                ).strip()
+                srv.must('set-option', '-p', '-t', p_board_tagged, '@oms_panel_main_watch', '1')
+
+                p_plain_split = srv.must(
+                    'split-window', '-d', '-P', '-F', '#{pane_id}', '-t', p_agy_main,
+                    'sleep 60',
+                ).strip()
+
+                p_docked_worker = srv.must(
+                    'split-window', '-d', '-P', '-F', '#{pane_id}', '-t', p_agy_main,
+                    'agy --model gemini-pro-orchestrator --dangerously-skip-permissions',
+                ).strip()
+                srv.must('set-option', '-p', '-t', p_docked_worker, '@oms_provider_session', 'antigravity')
+
+                p_docked_unmarked = srv.must(
+                    'split-window', '-d', '-P', '-F', '#{pane_id}', '-t', p_agy_main,
+                    'agy --model gemini-pro-orchestrator --dangerously-skip-permissions',
+                ).strip()
+
+                # Separate window in oms-proj-test: unmarked bare agent (no @oms_panel_native_pane) must NOT pipe.
+                p_unmarked_bare = srv.must(
+                    'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=oms-proj-test:', '-n', 'bare',
+                    'agy --model gemini-pro-orchestrator',
+                ).strip()
+
+                # Separate window with mismatched owner/harness even though native_pane names it: must NOT pipe.
+                p_mismatch = srv.must(
+                    'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=oms-proj-test:', '-n', 'mismatch',
+                    'agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions',
+                ).strip()
+                srv.must('set-option', '-w', '-t', p_mismatch, '@oms_panel_native_pane', p_mismatch)
+                srv.must('set-option', '-w', '-t', p_mismatch, '@oms_panel_owner', 'claude')
+                srv.must('set-option', '-w', '-t', p_mismatch, '@oms_panel_harness', 'claude')
+
+                # 2. Managed --launch main (no window options yet) + untagged Board (split race) + OMS_HARNESS_CHILD=1 worker.
+                p_launch_main = srv.must(
+                    'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'oms-launch-test', '-n', 'agy',
+                    f"exec 'env' 'OMS_PANEL_SESSION=oms-launch-test' '{fake_bin / 'oms'}' '--oms-dispatch' '{root}' '0123456789abcdef0123456789abcdef01234567' '--' 'panel' '--repo' '{root}' '--host' 'inline' '--launch' 'agy'",
+                ).strip()
+                p_board_race = srv.must(
+                    'split-window', '-d', '-P', '-F', '#{pane_id}', '-t', p_launch_main,
+                    f"exec 'env' '{fake_bin / 'oms'}' 'panel' '--repo' '{root}' '--watch' '--owner' 'antigravity'",
+                ).strip()
+                p_worker = srv.must(
+                    'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=oms-launch-test:', '-n', 'AGY Orchestrator',
+                    'env', '-u', 'TMUX', 'OMS_HARNESS_CHILD=1', 'OMS_HARNESS_DELEGATE_DEPTH=1',
+                    'agy', '--model', 'gemini-pro-orchestrator', '--dangerously-skip-permissions',
+                ).strip()
+
+                # 3. Non-oms- session with both designated agy custody and --launch start commands must not be piped.
+                p_non_oms_agy = srv.must(
+                    'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'plain-work',
+                    'agy --conversation 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions',
+                ).strip()
+                srv.must('set-option', '-w', '-t', p_non_oms_agy, '@oms_panel_native_pane', p_non_oms_agy)
+                srv.must('set-option', '-w', '-t', p_non_oms_agy, '@oms_panel_owner', 'antigravity')
+                srv.must('set-option', '-w', '-t', p_non_oms_agy, '@oms_panel_harness', 'agy')
+                p_non_oms_launch = srv.must(
+                    'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=plain-work:',
+                    f"exec 'env' '{fake_bin / 'oms'}' 'panel' '--repo' '{root}' '--host' 'inline' '--launch' 'agy'",
+                ).strip()
+
+                sock_path = srv.must('display-message', '-p', '#{socket_path}').strip()
+
+                def pipe_state(pane_id):
+                    return srv.must('display-message', '-p', '-t', pane_id, '#{pane_pipe}').strip()
+
+                # Scan 1 (stale @oms_panel_native_pane=%999): only --launch main is piped; stale bare agy is NOT.
+                r1 = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'scan'], capture_output=True, text=True, env=env)
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertEqual(pipe_state(p_agy_main), '0')
+                self.assertEqual(pipe_state(p_launch_main), '1')
+                for excluded in (
+                    p_board_tagged, p_plain_split, p_docked_worker, p_docked_unmarked,
+                    p_unmarked_bare, p_mismatch, p_board_race, p_worker, p_non_oms_agy, p_non_oms_launch,
+                ):
+                    self.assertEqual(pipe_state(excluded), '0', f'expected {excluded} unpiped on stale scan')
+
+                # Reconcile @oms_panel_native_pane to p_agy_main: now p_agy_main is piped, all siblings stay unpiped.
+                srv.must('set-option', '-w', '-t', p_agy_main, '@oms_panel_native_pane', p_agy_main)
+                r2 = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'scan'], capture_output=True, text=True, env=env)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertEqual(pipe_state(p_agy_main), '1')
+                self.assertEqual(pipe_state(p_launch_main), '1')
+                for excluded in (
+                    p_board_tagged, p_plain_split, p_docked_worker, p_docked_unmarked,
+                    p_unmarked_bare, p_mismatch, p_board_race, p_worker, p_non_oms_agy, p_non_oms_launch,
+                ):
+                    self.assertEqual(pipe_state(excluded), '0', f'expected {excluded} unpiped after designation')
+
+                # Idempotent re-scan leaves pipe state intact.
+                r3 = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'scan'], capture_output=True, text=True, env=env)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertEqual(pipe_state(p_agy_main), '1')
+                self.assertEqual(pipe_state(p_launch_main), '1')
+                self.assertEqual(pipe_state(p_docked_unmarked), '0')
+                self.assertEqual(pipe_state(p_unmarked_bare), '0')
+            finally:
+                srv.run('kill-server', use_conf=False)
 
     def test_tmux_conf_attach_and_switch_client_owned_vs_unowned(self):
         self._require_tmux()
