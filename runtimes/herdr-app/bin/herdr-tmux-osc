@@ -13,9 +13,14 @@ its own working/idle reports, keeping @oms_agent_state for OMS's re-attach repla
   herdr-tmux-osc [-S SOCKET] uninstall-mouse  remove only owned [78] mouse hooks and restore bridge-changed mouse sessions
   herdr-tmux-osc bridge PANE [SOCKET]         the pipe program (pane output on stdin, pane input on stdout)
 
-Main panes in `oms-*` sessions are matched by either OMS's managed launcher (`oms panel ... --launch
-<codex|claude|agy|antigravity|pi>` or `oms harness pi`) or a direct main agent command (`agy`,
-`claude`, `codex`, `pi` — e.g. `agy --conversation <uuid> ...`).
+Main panes in `oms-*` sessions are matched by either:
+  1. OMS's managed launcher (`oms panel ... --launch <codex|claude|agy|antigravity|pi>` without
+     `--watch`, or `oms harness pi`), covering hook-time creation before window options are set; or
+  2. A direct bare-agent command (`agy`, `claude`, `codex`, `pi`, e.g. `agy --conversation <uuid>`)
+     ONLY when tmux-designated as the window's Main (`#{pane_id}` == `#{@oms_panel_native_pane}`,
+     with matching `#{@oms_panel_owner}` / `#{@oms_panel_harness}` when present). A manually
+     respawned or directly replaced Main must carry that `@oms_panel_native_pane` designation so
+     unmarked bare-agent panes cannot hijack the session's sidebar status.
 Worker/provider panes (`OMS_HARNESS_CHILD=1`, `@oms_provider_session`, `@oms_provider_parent`),
 Board panes (`@oms_panel_main_watch=1` or `--watch`), reader panes (`@oms_panel_reader`), dead
 panes, and non-`oms-*` sessions are skipped: worker reports would overwrite the main's.
@@ -36,11 +41,18 @@ MOUSE_BRIDGE_OPT = '@oms_panel_mouse_bridge'
 MOUSE_BRIDGE_WAS_UNSET = 'was-unset'
 HOOK_CHANGED_SENTINEL = '__HERDR_HOOK_CHANGED__'
 SESSION_ID = re.compile(r'\$[0-9]+\Z')
+PANE_ID = re.compile(r'%[0-9]+\Z')
 PANE_ID_LINE = re.compile(r'%[0-9]+\t')
 ENV_ASSIGN = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
 ENV_VALUE_FLAGS = frozenset({'-u', '-C', '-S', '--unset', '--chdir', '--split-string'})
 MAIN_HARNESSES = frozenset({'codex', 'claude', 'agy', 'antigravity', 'pi'})
-DIRECT_MAIN_PROGS = frozenset({'agy', 'claude', 'codex', 'pi'})
+# (allowed @oms_panel_owner values, allowed @oms_panel_harness values) per OMS MAIN_CAPABILITIES
+DIRECT_MAIN_META = {
+    'agy': (frozenset({'antigravity'}), frozenset({'agy', 'antigravity'})),
+    'claude': (frozenset({'claude'}), frozenset({'claude'})),
+    'codex': (frozenset({'codex'}), frozenset({'codex'})),
+    'pi': (frozenset({'codex'}), frozenset({'pi'})),
+}
 OMS_PANEL_VALUE_FLAGS = frozenset({
     '--repo', '--room', '--host', '--layout', '--view', '--owner',
     '--launch', '--resume', '--model', '--task', '--count', '--account',
@@ -340,7 +352,20 @@ def _is_oms_panel_main(cmd):
     return not watch and launch in MAIN_HARNESSES
 
 
-def is_main_pane(session, start, *, watch='', provider_session='', provider_parent='', reader='', dead='0'):
+def is_main_pane(
+    session,
+    start,
+    *,
+    pane_id='',
+    watch='',
+    provider_session='',
+    provider_parent='',
+    reader='',
+    dead='0',
+    native_pane='',
+    panel_owner='',
+    panel_harness='',
+):
     """Identify an OMS panel MAIN pane from tmux list-panes metadata."""
     if not session.startswith('oms-') or dead == '1':
         return False
@@ -354,7 +379,17 @@ def is_main_pane(session, start, *, watch='', provider_session='', provider_pare
         return False
     if _is_oms_panel_main(cmd):
         return True
-    return os.path.basename(cmd[0]) in DIRECT_MAIN_PROGS
+    meta = DIRECT_MAIN_META.get(os.path.basename(cmd[0]))
+    if meta is None:
+        return False
+    if not pane_id or not PANE_ID.match(pane_id) or pane_id != native_pane:
+        return False
+    expected_owners, expected_harnesses = meta
+    if panel_owner and panel_owner not in expected_owners:
+        return False
+    if panel_harness and panel_harness not in expected_harnesses:
+        return False
+    return True
 
 
 def _iter_pane_rows(out):
@@ -375,7 +410,8 @@ def scan():
     fmt = (
         '#{pane_id}\t#{pane_pipe}\t#{pane_dead}\t#{session_name}\t'
         '#{@oms_panel_main_watch}\t#{@oms_provider_session}\t#{@oms_provider_parent}\t'
-        '#{@oms_panel_reader}\t#{pane_start_command}'
+        '#{@oms_panel_reader}\t#{@oms_panel_native_pane}\t#{@oms_panel_owner}\t'
+        '#{@oms_panel_harness}\t#{pane_start_command}'
     )
     rc, out, err = tmux_run('list-panes', '-a', '-F', fmt)
     if rc != 0:
@@ -385,17 +421,22 @@ def scan():
         return 1
     failed = False
     for row in _iter_pane_rows(out):
-        pane, piped, dead, session, watch, provider_session, provider_parent, reader, start = (
-            row.split('\t', 8) + [''] * 9
-        )[:9]
+        (
+            pane, piped, dead, session, watch, provider_session,
+            provider_parent, reader, native_pane, panel_owner, panel_harness, start,
+        ) = (row.split('\t', 11) + [''] * 12)[:12]
         if piped == '1' or not is_main_pane(
             session,
             start,
+            pane_id=pane,
             watch=watch,
             provider_session=provider_session,
             provider_parent=provider_parent,
             reader=reader,
             dead=dead,
+            native_pane=native_pane,
+            panel_owner=panel_owner,
+            panel_harness=panel_harness,
         ):
             continue
         # tmux strftime-expands the command (`%1` -> `1`): pass ids as formats it fills in
