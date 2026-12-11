@@ -7,10 +7,15 @@ permission) to herdr. A tmux pipe on the main pane answers the query like herdr 
 each report to the session's client ttys (the herdr terminal), as OMS herdr_state.rs does for
 its own working/idle reports, keeping @oms_agent_state for OMS's re-attach replay.
 
-  herdr-tmux-osc [-S SOCKET] install          add tmux hooks ([77] OSC scan, [78] OMS mouse) and scan running server
-  herdr-tmux-osc [-S SOCKET] scan             pipe every unpiped OMS panel main pane
-  herdr-tmux-osc [-S SOCKET] mouse [--managed-hook=oh-my-env-oms-mouse-78] [SESSION_ID [SOCKET]]  enable session-local mouse on owned OMS panel session(s)
+  herdr-tmux-osc [-S SOCKET] install          add tmux hooks ([77] OSC scan, [78] OMS mouse), enable CSI-u extended keys, and scan running server
+  herdr-tmux-osc [-S SOCKET] scan             pipe every unpiped OMS panel main pane and set the OMS prefix
+  herdr-tmux-osc [-S SOCKET] mouse [--managed-hook=oh-my-env-oms-mouse-78] [SESSION_ID [SOCKET]]  enable session-local mouse and prefix C-] on owned OMS panel session(s)
   herdr-tmux-osc [-S SOCKET] uninstall-mouse  remove only owned [78] mouse hooks and restore bridge-changed mouse sessions
+  herdr-tmux-osc [-S SOCKET] uninstall-prefix stop setting C-] (server-global @oms_panel_prefix_bridge_off=1; undo with
+                                              `tmux set -gu @oms_panel_prefix_bridge_off`) and restore bridge-changed prefixes
+
+Owned OMS sessions (@oms_panel_repo plus matching OMS_PANEL_SESSION) get prefix C-] so Ctrl+b reaches the agent;
+other sessions and any session-local prefix the user set are left alone.
   herdr-tmux-osc bridge PANE [SOCKET]         the pipe program (pane output on stdin, pane input on stdout)
 
 Main panes in `oms-*` sessions are matched by either:
@@ -39,6 +44,12 @@ MOUSE_HOOKS = ('client-attached', 'client-session-changed')
 MOUSE_HOOK_TAG = '--managed-hook=oh-my-env-oms-mouse-78'
 MOUSE_BRIDGE_OPT = '@oms_panel_mouse_bridge'
 MOUSE_BRIDGE_WAS_UNSET = 'was-unset'
+PREFIX_BRIDGE_OPT = '@oms_panel_prefix_bridge'
+PREFIX_BRIDGE_OFF_OPT = '@oms_panel_prefix_bridge_off'
+OMS_PANEL_PREFIX = 'C-]'
+# (option, value set, value as #{option} formats it, session marker)
+MOUSE_BRIDGE = ('mouse', 'on', '1', MOUSE_BRIDGE_OPT)
+PREFIX_BRIDGE = ('prefix', OMS_PANEL_PREFIX, OMS_PANEL_PREFIX, PREFIX_BRIDGE_OPT)
 HOOK_CHANGED_SENTINEL = '__HERDR_HOOK_CHANGED__'
 SESSION_ID = re.compile(r'\$[0-9]+\Z')
 PANE_ID = re.compile(r'%[0-9]+\Z')
@@ -444,11 +455,50 @@ def scan():
         if rc != 0 and not is_session_gone_error(err):
             fail_msg(err.strip() or f'tmux pipe-pane failed for {pane} (exit {rc})')
             failed = True
+    if scan_prefix() != 0:
+        failed = True
     return 1 if failed else 0
 
 
+def apply_extended_keys():
+    """Server-wide CSI-u extended keys, same as tmux.conf (for a server started before that block)."""
+    failed = False
+    rc, _, err = tmux_run('set-option', '-s', 'extended-keys', 'on')
+    if rc != 0:
+        fail_msg(err.strip() or f'tmux set-option extended-keys on failed (exit {rc})')
+        failed = True
+    tmux_run('set-option', '-sq', 'extended-keys-format', 'csi-u')  # tmux < 3.5 has no such option
+    rc, out, err = tmux_run('show-options', '-sv', 'terminal-features')
+    if rc != 0:
+        fail_msg(err.strip() or f'tmux show-options terminal-features failed (exit {rc})')
+        failed = True
+    elif 'extkeys' not in out:
+        rc, _, err = tmux_run('set-option', '-as', 'terminal-features', 'xterm*:extkeys')
+        if rc != 0:
+            fail_msg(err.strip() or f'tmux set-option terminal-features failed (exit {rc})')
+            failed = True
+    return 1 if failed else 0
+
+
+def prefix_bridge_enabled():
+    rc, out, _ = tmux_run('show-options', '-gqv', PREFIX_BRIDGE_OFF_OPT)
+    return not (rc == 0 and out.strip() == '1')
+
+
+def session_bridges():
+    return (MOUSE_BRIDGE, PREFIX_BRIDGE) if prefix_bridge_enabled() else (MOUSE_BRIDGE,)
+
+
 def ensure_oms_session_mouse(session_id):
-    """Enable session-local mouse only on owned OMS sessions without an explicit local mouse value."""
+    return ensure_oms_session(session_id, (MOUSE_BRIDGE,))
+
+
+def ensure_oms_session_prefix(session_id):
+    return ensure_oms_session(session_id, (PREFIX_BRIDGE,))
+
+
+def ensure_oms_session(session_id, bridges):
+    """Set each bridged option session-locally on an owned OMS session that has no explicit local value."""
     if not session_id or not SESSION_ID.match(session_id):
         fail_msg(f'invalid session id: {session_id!r}')
         return 'error'
@@ -478,22 +528,30 @@ def ensure_oms_session_mouse(session_id):
         return 'error'
     if env_line.rstrip('\r\n') != f'OMS_PANEL_SESSION={session_name}':
         return 'unchanged'
-    rc, _, err = tmux_run('set-option', '-o', '-t', session_id, 'mouse', 'on')
+    results = [_bridge_session_option(session_id, option, value, marker)
+               for option, value, _, marker in bridges]
+    if 'error' in results:
+        return 'error'
+    return 'changed' if 'changed' in results else 'unchanged'
+
+
+def _bridge_session_option(session_id, option, value, marker):
+    rc, _, err = tmux_run('set-option', '-o', '-t', session_id, option, value)
     if rc != 0:
         if is_already_set_error(err) or is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
-        fail_msg(err.strip() or f'tmux set-option -o mouse on failed for {session_id} (exit {rc})')
+        fail_msg(err.strip() or f'tmux set-option -o {option} {value} failed for {session_id} (exit {rc})')
         return 'error'
-    rc, _, err = tmux_run('set-option', '-t', session_id, MOUSE_BRIDGE_OPT, MOUSE_BRIDGE_WAS_UNSET)
+    rc, _, err = tmux_run('set-option', '-t', session_id, marker, MOUSE_BRIDGE_WAS_UNSET)
     if rc != 0:
         if is_session_gone_error(err) or is_no_server_error(rc, err):
             return 'unchanged'
-        fail_msg(err.strip() or f'tmux set-option {MOUSE_BRIDGE_OPT} failed for {session_id} (exit {rc})')
+        fail_msg(err.strip() or f'tmux set-option {marker} failed for {session_id} (exit {rc})')
         return 'error'
     return 'changed'
 
 
-def scan_mouse():
+def scan_sessions(bridges):
     rc, out, err = tmux_run('list-sessions', '-F', '#{session_id}')
     if rc != 0:
         if is_no_server_error(rc, err):
@@ -503,12 +561,36 @@ def scan_mouse():
     failed = False
     for line in out.splitlines():
         sid = line.strip()
-        if sid and ensure_oms_session_mouse(sid) == 'error':
+        if sid and ensure_oms_session(sid, bridges) == 'error':
             failed = True
     return 1 if failed else 0
 
 
+def scan_mouse():
+    return scan_sessions((MOUSE_BRIDGE,))
+
+
+def scan_prefix():
+    return scan_sessions((PREFIX_BRIDGE,)) if prefix_bridge_enabled() else 0
+
+
+def uninstall_prefix():
+    rc, _, err = tmux_run('set-option', '-g', PREFIX_BRIDGE_OFF_OPT, '1')
+    if rc != 0:
+        if is_no_server_error(rc, err):
+            return 0
+        fail_msg(err.strip() or f'tmux set-option {PREFIX_BRIDGE_OFF_OPT} failed (exit {rc})')
+        return 1
+    return restore_bridge_sessions(PREFIX_BRIDGE)
+
+
 def restore_bridge_mouse_sessions():
+    return restore_bridge_sessions(MOUSE_BRIDGE)
+
+
+def restore_bridge_sessions(bridge):
+    """Unset a bridged option only where the marker says the bridge set it and it still holds the bridged value."""
+    option, _, fmt_value, marker_opt = bridge
     rc, out, err = tmux_run('list-sessions', '-F', '#{session_id}')
     if rc != 0:
         if is_no_server_error(rc, err):
@@ -520,23 +602,24 @@ def restore_bridge_mouse_sessions():
         sid = line.strip()
         if not sid or not SESSION_ID.match(sid):
             continue
-        rc, marker, err = tmux_run('show-options', '-qv', '-t', sid, MOUSE_BRIDGE_OPT)
+        rc, marker, err = tmux_run('show-options', '-qv', '-t', sid, marker_opt)
         if rc != 0:
             if not is_session_gone_error(err) and not is_no_server_error(rc, err):
-                fail_msg(err.strip() or f'tmux show-options {MOUSE_BRIDGE_OPT} failed for {sid} (exit {rc})')
+                fail_msg(err.strip() or f'tmux show-options {marker_opt} failed for {sid} (exit {rc})')
                 failed = True
             continue
         if marker.strip() != MOUSE_BRIDGE_WAS_UNSET:
             continue
-        cond = f'#{{&&:#{{==:#{{{MOUSE_BRIDGE_OPT}}},{MOUSE_BRIDGE_WAS_UNSET}}},#{{==:#{{mouse}},1}}}}'
+        cond = (f'#{{&&:#{{==:#{{{marker_opt}}},{MOUSE_BRIDGE_WAS_UNSET}}},'
+                f'#{{==:#{{{option}}},{escape_tmux_fmt(fmt_value)}}}}}')
         rc, _, err = tmux_run(
             'if-shell', '-F', '-t', sid,
             cond,
-            f'set-option -u -t {sid} mouse ; set-option -qu -t {sid} {MOUSE_BRIDGE_OPT}',
-            f'set-option -qu -t {sid} {MOUSE_BRIDGE_OPT}',
+            f'set-option -u -t {sid} {option} ; set-option -qu -t {sid} {marker_opt}',
+            f'set-option -qu -t {sid} {marker_opt}',
         )
         if rc != 0 and not is_session_gone_error(err) and not is_no_server_error(rc, err):
-            fail_msg(err.strip() or f'tmux guarded mouse restore failed for {sid} (exit {rc})')
+            fail_msg(err.strip() or f'tmux guarded {option} restore failed for {sid} (exit {rc})')
             failed = True
     return 1 if failed else 0
 
@@ -595,7 +678,7 @@ def install():
             return 0
         fail_msg(err.strip() or f'tmux list-sessions failed (exit {rc})')
         return 1
-    failed = False
+    failed = apply_extended_keys() != 0
     for hook in HOOKS:
         rc, _, err = tmux_run('set-hook', '-g', f'{hook}[77]', f'run-shell -b {shlex.quote(shlex.quote(SELF) + " scan")}')
         if rc != 0:
@@ -688,14 +771,15 @@ def main():
         if len(rest) > 1:
             SOCKET[:] = ['-S', rest[1]]
         if rest:
-            return 1 if ensure_oms_session_mouse(rest[0]) == 'error' else 0
-        return scan_mouse()
-    if cmd in ('install', 'scan', 'selftest', 'uninstall-mouse'):
+            return 1 if ensure_oms_session(rest[0], session_bridges()) == 'error' else 0
+        return scan_sessions(session_bridges())
+    if cmd in ('install', 'scan', 'selftest', 'uninstall-mouse', 'uninstall-prefix'):
         return {
             'install': install,
             'scan': scan,
             'selftest': selftest,
             'uninstall-mouse': uninstall_mouse,
+            'uninstall-prefix': uninstall_prefix,
         }[cmd]()
     print(__doc__)
     return 2

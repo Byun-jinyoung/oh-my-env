@@ -1114,6 +1114,14 @@ for event in [e for e, arr in hooks.items() if isinstance(arr, list) and not arr
 # reconciler must never rewrite a key the manifest does not name.
 for key, value in want_settings.items():
     data[key] = value
+# One deliberate exception: a per-model modelSettings.<model>.autoCompactWindow
+# overrides the top-level one, so the window the compact gate is sized against
+# only holds if existing per-model values follow it. Only entries that already
+# carry the key change; other per-model keys stay and no entries are added.
+if "autoCompactWindow" in want_settings and isinstance(data.get("modelSettings"), dict):
+    for entry in data["modelSettings"].values():
+        if isinstance(entry, dict) and "autoCompactWindow" in entry:
+            entry["autoCompactWindow"] = want_settings["autoCompactWindow"]
 
 after = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True)
 if missing:

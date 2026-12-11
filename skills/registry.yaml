@@ -57,6 +57,16 @@ multi-agent-review:
   path: skills/multi-agent-review
   runtimes: [claude, agents]
 
+# Vault-origin skills promoted to global (2026-12-11). research-ppt reads
+# ${VAULT_ROOT}/SecondBrain/ppt/* at run time, so it needs a synced vault.
+submission-audit:
+  path: skills/submission-audit
+  runtimes: [claude, agents]
+
+research-ppt:
+  path: skills/research-ppt
+  runtimes: [claude, agents]
+
 claude-relay:
   path: skills/claude-relay
   runtimes: [codex]

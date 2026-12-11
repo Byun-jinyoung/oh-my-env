@@ -1,0 +1,435 @@
+"""Tests for the v4 HTML/SVG deck pipeline (stdlib only)."""
+
+import hashlib
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import build_v4  # noqa: E402
+import copy  # noqa: E402
+from v4 import verify  # noqa: E402
+from v4.manifest import LAYOUT_SLOTS, ManifestError, load_manifest  # noqa: E402
+from v4.render import render_deck  # noqa: E402
+
+SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" class="condition-chart">'
+       '<line x1="0" y1="190" x2="400" y2="190" class="grid"/>'
+       '<text x="10" y="20" font-size="15">RMSD</text></svg>')
+TABLE = {"kind": "table", "columns": ["Run", "RMSD"], "rows": [["Baseline", {"value": "rmsd_mean"}]]}
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Fixture:
+    """A deck directory with one JSON source, one SVG figure and a manifest."""
+
+    def __init__(self, root: Path, layouts=("wide",), **slide_overrides):
+        self.root = root
+        (root / "data").mkdir(exist_ok=True)
+        (root / "data/metrics.json").write_text(json.dumps({"runs": [{"rmsd": 1.23456}, {"rmsd": 2.5}]}))
+        (root / "fig.svg").write_text(SVG)
+        self.manifest = {
+            "schema": "research-ppt-v4/1",
+            "deck_id": "demo",
+            "title": "Demo deck",
+            "sources": {"S1": {"path": "data/metrics.json", "sha256": sha(root / "data/metrics.json")}},
+            "values": {"rmsd_mean": {"source": "S1", "pointer": "/runs/0/rmsd", "format": ".2f", "unit": "Å"}},
+            "slides": [self.slide(i, layout) for i, layout in enumerate(layouts)],
+        }
+        for key, value in slide_overrides.items():
+            self.manifest["slides"][0][key] = value
+        self.write()
+
+    @staticmethod
+    def slide(index: int, layout: str) -> dict:
+        n = LAYOUT_SLOTS[layout]
+        canvas = [TABLE] if layout == "dense_table" else [{"kind": "svg", "path": "fig.svg"}] * n
+        return {
+            "id": f"s{index + 1:02d}",
+            "title": "Replica repulsion widens the sampled ensemble.",
+            "layout": layout,
+            "section": {"number": "1", "name": "Method"},
+            "canvas": canvas,
+            "bullets": ["This slide shows why the ensemble widens.", "The mean RMSD rises with repulsion."],
+            "notes_ko": "반발 세기에 따라 앙상블 폭이 넓어진다는 점을 설명한다.",
+        }
+
+    def write(self) -> Path:
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps(self.manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+
+class V4Case(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.deck_dir = self.root / "deck"
+        self.deck_dir.mkdir()
+        self.out = self.root / "out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def fixture(self, layouts=("wide",), **overrides) -> Fixture:
+        return Fixture(self.deck_dir, layouts, **overrides)
+
+    def cli(self, *args: str) -> int:
+        return build_v4.main([*args])
+
+
+class LayoutTests(V4Case):
+    def test_all_six_layouts_render_and_pass_every_rule(self):
+        layouts = ("wide", "split", "split_60_40", "stack", "dense_table", "algo_grid")
+        self.assertEqual(set(LAYOUT_SLOTS), set(layouts))
+        fx = self.fixture(layouts)
+        deck = load_manifest(fx.write())
+        html = render_deck(deck, deck.slides)
+        for layout in layouts:
+            self.assertIn(f'data-layout="{layout}"', html)
+        self.assertEqual(verify.lint(html), [])
+        self.assertEqual(html.count('<section class="slide'), 6)
+
+    def test_slot_count_mismatch_is_rejected(self):
+        fx = self.fixture(("split",))
+        fx.manifest["slides"][0]["canvas"] = fx.manifest["slides"][0]["canvas"][:1]
+        with self.assertRaises(ManifestError):
+            load_manifest(fx.write())
+
+    def test_unknown_layout_is_rejected(self):
+        fx = self.fixture()
+        fx.manifest["slides"][0]["layout"] = "cards"
+        with self.assertRaises(ManifestError):
+            load_manifest(fx.write())
+
+
+class ManifestBoundaryTests(V4Case):
+    def test_bullets_must_be_english_sentences_and_notes_korean(self):
+        for bad in ({"bullets": ["no period here"]}, {"bullets": ["한국어 문장입니다."]},
+                    {"bullets": ["One.", "Two.", "Three.", "Four.", "Five."]},
+                    {"notes_ko": "English only notes."}):
+            with self.subTest(bad=bad), self.assertRaises(ManifestError):
+                load_manifest(self.fixture_reset(**bad).write())
+
+    def test_source_path_must_stay_inside_the_manifest_folder(self):
+        fx = self.fixture()
+        fx.manifest["sources"]["S1"]["path"] = "../outside.json"
+        with self.assertRaises(ManifestError):
+            load_manifest(fx.write())
+
+    def test_snippets_with_script_style_or_network_urls_are_rejected(self):
+        for snippet in ('<script>alert(1)</script>', '<p style="color:red">x</p>',
+                        '<img src="https://example.org/a.png">', '<p onclick="x()">x</p>',
+                        '<svg/onload=alert(1)></svg>', '<a href="&#106;avascript:x()">y</a>',
+                        '<svg><a xlink:href=" JaVa&#9;ScRiPt:1">y</a></svg>',
+                        '<svg><image href="data:image/png;base64,AA"/></svg>',
+                        '<svg><use href="&#104;ttps://example.org/a.svg#i"/></svg>',
+                        '<svg><rect fill="url(https://example.org/a)"/></svg>'):
+            with self.subTest(snippet=snippet), self.assertRaises(ManifestError):
+                load_manifest(self.fixture_reset(canvas=[{"kind": "html", "html": snippet}]).write())
+
+    def test_local_svg_references_are_allowed(self):
+        snippet = ('<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"/></defs>'
+                   '<rect fill="url(#g)" width="4" height="4"/><use href="#g"/></svg>')
+        load_manifest(self.fixture(canvas=[{"kind": "html", "html": snippet}]).write())
+
+    def test_malformed_shapes_exit_2_without_traceback(self):
+        def bad_sources(m): m["sources"] = [1]
+        def bad_values(m): m["values"] = [1]
+        def bad_canvas(m): m["slides"][0].update(layout="dense_table", canvas=["x"])
+        def bad_section(m): m["slides"][0]["section"] = "Method"
+        for mutate in (bad_sources, bad_values, bad_canvas, bad_section):
+            with self.subTest(mutate.__name__):
+                fx = self.fixture_reset()
+                mutate(fx.manifest)
+                self.assertEqual(build_v4.main(["--manifest", str(fx.write()), "--out-dir",
+                                                str(self.root / "o"), "--stage", "a2"]), 2)
+
+    def test_every_wrong_json_type_is_a_manifest_error(self):
+        base = copy.deepcopy(self.fixture(("wide", "dense_table")).manifest)
+
+        def paths(node, prefix=()):
+            children = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+            for key, child in children:
+                yield prefix + (key,)
+                yield from paths(child, prefix + (key,))
+
+        manifest_path = self.deck_dir / "manifest.json"
+        for path in paths(base):
+            for bad in ([], {}, [1], 1, None, "x", True):
+                data = copy.deepcopy(base)
+                node = data
+                for key in path[:-1]:
+                    node = node[key]
+                node[path[-1]] = bad
+                manifest_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                try:
+                    load_manifest(manifest_path)
+                except ManifestError:
+                    pass
+                except Exception as e:  # noqa: BLE001 - any other exception is the bug under test
+                    self.fail(f"{path} = {bad!r}: {e.__class__.__name__}: {e}")
+
+    def fixture_reset(self, **overrides) -> Fixture:
+        for child in sorted(self.deck_dir.rglob("*"), reverse=True):
+            child.rmdir() if child.is_dir() else child.unlink()
+        return self.fixture(**overrides)
+
+
+class LintRuleTests(V4Case):
+    def deck_html(self, **overrides) -> str:
+        deck = load_manifest(self.fixture(**overrides).write())
+        return render_deck(deck, deck.slides)
+
+    def rules(self, html: str) -> set[str]:
+        return {v.rule for v in verify.lint(html)}
+
+    def test_clean_deck_passes_all_six_rules(self):
+        self.assertEqual(verify.lint(self.deck_html()), [])
+
+    def test_r_font_rejects_other_font_families(self):
+        html = self.deck_html().replace('font-size="15"', 'font-size="15" font-family="Arial"')
+        self.assertIn("R-font", self.rules(html))
+
+    def test_r_header_rejects_missing_title_and_too_many_bullets(self):
+        html = self.deck_html()
+        self.assertIn("R-header", self.rules(re.sub(r'(<h1 class="slide-title">)[^<]*', r"\1", html, count=1)))
+        extra = "<li>One more sentence.</li>" * 3
+        self.assertIn("R-header", self.rules(html.replace("</ul></section>", extra + "</ul></section>", 1)))
+
+    def test_r_size_rejects_small_text(self):
+        self.assertIn("R-size", self.rules(self.deck_html().replace('font-size="15"', 'font-size="10"')))
+        self.assertIn("R-size", self.rules(self.deck_html().replace("--font-size-body: 17.33px", "--font-size-body: 16px")))
+
+    def test_r_bold_rejects_bold_prose(self):
+        html = self.deck_html().replace("This slide shows", "<strong>This</strong> slide shows")
+        self.assertIn("R-bold", self.rules(html))
+
+    def test_r_box_rejects_cards_and_tinted_boxes(self):
+        html = self.deck_html().replace('<div class="visual-panel"', '<div class="visual-panel callout"', 1)
+        self.assertIn("R-box", self.rules(html))
+        html = self.deck_html().replace('class="grid"/>', 'class="grid"/><rect x="0" y="0" width="300" height="150" '
+                                        'fill="#dbeafe" stroke="#2563eb"/>')
+        self.assertIn("R-box", self.rules(html))
+
+    def test_r_face_rejects_paths_hashes_and_ids_in_visible_text(self):
+        for leak in ("see data/metrics.json", "commit 4c0748ba68", "ticket CR-1545", "var fk_lambda"):
+            with self.subTest(leak=leak):
+                html = self.deck_html().replace("The mean RMSD rises", f"The mean RMSD ({leak}) rises")
+                self.assertIn("R-face", self.rules(html))
+
+    def test_r_face_ignores_speaker_notes_and_provenance(self):
+        html = self.deck_html()
+        self.assertIn("data/metrics.json", html)  # provenance island
+        self.assertNotIn("R-face", self.rules(html))
+
+    def test_csp_allows_only_the_runtime_script(self):
+        html = self.deck_html()
+        csp = re.search(r'Content-Security-Policy" content="([^"]+)"', html).group(1)
+        runtime = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+        digest = __import__("base64").b64encode(hashlib.sha256(runtime.encode()).digest()).decode()
+        self.assertIn(f"script-src 'sha256-{digest}'", csp)
+        self.assertNotIn("script-src 'unsafe-inline'", csp)
+
+    def test_inert_gate_rejects_active_content_in_output(self):
+        deck = load_manifest(self.fixture().write())
+        clean = render_deck(deck, deck.slides)
+        self.assertEqual(verify.check_all(clean, deck, deck.slides)[0]["inert"], "PASS")
+        for payload in ('<p onclick="x()">x</p>', '<a href="&#106;avascript:x()">y</a>'):
+            with self.subTest(payload=payload):
+                html = clean.replace('<div class="visual-panel">', f'<div class="visual-panel">{payload}', 1)
+                self.assertEqual(verify.check_all(html, deck, deck.slides)[0]["inert"], "FAIL")
+
+    def test_rendered_deck_has_no_network_urls(self):
+        html = self.deck_html()
+        self.assertEqual(verify.network_urls(html), [])
+        self.assertTrue(verify.network_urls(html.replace("</body>", '<img src="https://x.org/a.png"></body>')))
+
+
+class ParityTests(V4Case):
+    def test_value_is_recomputed_and_matches_the_dom_hook(self):
+        fx = self.fixture(canvas=[{"kind": "html", "html": '<p>Mean <span data-value="rmsd_mean"></span></p>'}])
+        deck = load_manifest(fx.write())
+        html = render_deck(deck, deck.slides)
+        self.assertIn('data-value="rmsd_mean">1.23 Å</span>', html)
+        self.assertEqual(verify.parity(html, deck, deck.slides), [])
+
+    def test_tampered_dom_value_is_rejected(self):
+        fx = self.fixture(canvas=[TABLE], layout="dense_table")
+        deck = load_manifest(fx.write())
+        html = render_deck(deck, deck.slides).replace("1.23 Å", "0.99 Å")
+        self.assertTrue(verify.parity(html, deck, deck.slides))
+
+    def test_value_dropped_from_both_island_and_dom_is_rejected(self):
+        fx = self.fixture(canvas=[{"kind": "html", "html": '<p>Mean <span data-value="rmsd_mean"></span></p>'}])
+        deck = load_manifest(fx.write())
+        html = render_deck(deck, deck.slides).replace('<span data-value="rmsd_mean">1.23 Å</span>', "")
+        html = re.sub(r'(id="deck-computed-values">)[^<]*', r"\1{}", html)
+        self.assertTrue(verify.parity(html, deck, deck.slides))
+
+    def test_omitted_slide_is_rejected(self):
+        fx = self.fixture(("wide", "dense_table"))
+        deck = load_manifest(fx.write())
+        html = render_deck(deck, deck.slides[:1])  # the table slide that owns the value is missing
+        self.assertTrue(verify.parity(html, deck, deck.slides))
+        self.assertEqual(verify.parity(html, deck, deck.slides[:1]), [])
+
+    def test_tampered_source_bytes_are_rejected_at_load(self):
+        fx = self.fixture()
+        (self.deck_dir / "data/metrics.json").write_text(json.dumps({"runs": [{"rmsd": 9.0}]}))
+        with self.assertRaises(ManifestError):
+            load_manifest(fx.write())
+
+    def test_unknown_value_hook_is_rejected(self):
+        fx = self.fixture(canvas=[{"kind": "html", "html": '<p><span data-value="missing"></span></p>'}])
+        with self.assertRaises(ManifestError):
+            load_manifest(fx.write())
+
+
+class StageTests(V4Case):
+    def a2(self) -> tuple[Path, dict]:
+        manifest = self.fixture(("wide", "split")).write()
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2"), 0)
+        return manifest, json.loads((self.out / "receipt.json").read_text())
+
+    def approve(self, receipt: dict, **changes) -> Path:
+        approval = {**receipt, "approved": True, **changes}
+        path = self.root / "approval.json"
+        path.write_text(json.dumps(approval))
+        return path
+
+    def test_a2_renders_only_the_prototype_slide_with_a_receipt(self):
+        _, receipt = self.a2()
+        html = (self.out / "deck.html").read_text()
+        self.assertEqual(html.count('<section class="slide'), 1)
+        self.assertEqual(receipt["stage"], "a2")
+        self.assertEqual(receipt["prototype_slide"], "s01")
+        self.assertEqual(receipt["output_sha256"], sha(self.out / "deck.html"))
+        self.assertTrue(all(v == "PASS" for v in receipt["checks"].values()))
+
+    def test_full_requires_an_approval(self):
+        manifest, _ = self.a2()
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "full"), 2)
+
+    def test_full_with_matching_approval_renders_every_slide(self):
+        manifest, receipt = self.a2()
+        approval = self.approve(receipt)
+        out = self.root / "full"
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(out), "--stage", "full",
+                                  "--approval", str(approval)), 0)
+        self.assertEqual((out / "deck.html").read_text().count('<section class="slide'), 2)
+        self.assertEqual(json.loads((out / "receipt.json").read_text())["approval_sha256"], sha(approval))
+
+    def test_stale_or_tampered_approval_is_rejected(self):
+        manifest, receipt = self.a2()
+        cases = {"not approved": self.approve(receipt, approved=False),
+                 "prototype changed": self.approve(receipt, output_sha256="0" * 64),
+                 "wrong stage": self.approve(receipt, stage="full")}
+        for label, approval in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.root / "f"),
+                                          "--stage", "full", "--approval", str(approval)), 2)
+        approval = self.approve(receipt)
+        data = json.loads(manifest.read_text())
+        data["slides"][1]["bullets"][0] = "This edited sentence makes the approval stale."
+        manifest.write_text(json.dumps(data, ensure_ascii=False))
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.root / "f"),
+                                  "--stage", "full", "--approval", str(approval)), 2)
+
+    def test_a2_rejects_an_approval_argument(self):
+        manifest, receipt = self.a2()
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.root / "x"), "--stage", "a2",
+                                  "--approval", str(self.approve(receipt))), 2)
+
+    def test_rejected_rebuild_preserves_the_previous_outputs(self):
+        manifest, _ = self.a2()
+        before = {n: sha(self.out / n) for n in ("deck.html", "receipt.json")}
+        data = json.loads(manifest.read_text())
+        data["slides"][0]["bullets"][0] = "This rebuild changes the prototype bytes."
+        manifest.write_text(json.dumps(data, ensure_ascii=False))
+        with mock.patch.object(build_v4, "_browser_check", side_effect=build_v4.Rejected("simulated")) as check:
+            self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2",
+                                      "--browser-check"), 2)
+        self.assertEqual(check.call_args.args[0].suffix, ".html")  # browsers render file:// pages by suffix
+        self.assertEqual({n: sha(self.out / n) for n in before}, before)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["deck.html", "receipt.json"])
+
+    def publish_failing(self, manifest: Path, fail_restore: bool) -> int:
+        real_replace = build_v4.os.replace
+
+        def flaky(src, dst):
+            src, dst = Path(src), Path(dst)
+            if dst == self.out / "receipt.json" and src.parent.name.startswith(".stage-"):
+                raise OSError("simulated publish failure")
+            if fail_restore and src.parent.name == "previous":
+                raise OSError("simulated restore failure")
+            return real_replace(src, dst)
+
+        data = json.loads(manifest.read_text())
+        data["slides"][0]["bullets"][0] = "This rebuild changes the prototype bytes."
+        manifest.write_text(json.dumps(data, ensure_ascii=False))
+        with mock.patch.object(build_v4.os, "replace", side_effect=flaky):
+            return self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2")
+
+    def test_publish_failure_restores_the_previous_pair(self):
+        manifest, _ = self.a2()
+        before = {n: sha(self.out / n) for n in build_v4.OUTPUTS}
+        self.assertEqual(self.publish_failing(manifest, fail_restore=False), 2)
+        self.assertEqual({n: sha(self.out / n) for n in before}, before)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["deck.html", "receipt.json"])
+
+    def test_failure_at_any_publish_step_keeps_the_previous_pair(self):
+        manifest, _ = self.a2()
+        before = {n: sha(self.out / n) for n in build_v4.OUTPUTS}
+        data = json.loads(manifest.read_text())
+        real_replace = build_v4.os.replace
+        for step in range(1, 5):  # backup deck, backup receipt, install deck, install receipt
+            with self.subTest(step=step):
+                data["slides"][0]["bullets"][0] = f"This rebuild changes the prototype bytes at step {step}."
+                manifest.write_text(json.dumps(data, ensure_ascii=False))
+                calls = []
+
+                def flaky(src, dst):
+                    calls.append(dst)
+                    if len(calls) == step:
+                        raise OSError("simulated")
+                    return real_replace(src, dst)
+
+                with mock.patch.object(build_v4.os, "replace", side_effect=flaky):
+                    rc = self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2")
+                self.assertEqual(rc, 2)
+                self.assertEqual({n: sha(self.out / n) for n in before}, before)
+                self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["deck.html", "receipt.json"])
+
+    def test_failed_restore_keeps_the_previous_pair_on_disk(self):
+        manifest, _ = self.a2()
+        before = {sha(self.out / n) for n in build_v4.OUTPUTS}
+        self.assertEqual(self.publish_failing(manifest, fail_restore=True), 2)
+        kept = {sha(p) for p in self.out.glob(".stage-*/previous/*")}
+        self.assertEqual(kept, before)
+
+    def test_lint_failure_exits_2_without_output(self):
+        manifest = self.fixture(bullets=["This mentions data/metrics.json in prose."]).write()
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2"), 2)
+        self.assertFalse((self.out / "deck.html").exists())
+
+    def test_two_runs_are_byte_identical(self):
+        manifest = self.fixture(("wide", "dense_table")).write()
+        hashes = []
+        for name in ("r1", "r2"):
+            out = self.root / name
+            self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(out), "--stage", "a2"), 0)
+            hashes.append((sha(out / "deck.html"), sha(out / "receipt.json")))
+        self.assertEqual(hashes[0], hashes[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

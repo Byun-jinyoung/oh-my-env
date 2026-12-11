@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research PPT"
+  short_description: "Create evidence-aware editable research PPTX decks."
+  default_prompt: "Use $research-ppt to create an editable research deck from my audience, purpose, technical depth, project, results, and source paths while applying my saved preferences and matching each claim to its evidence."

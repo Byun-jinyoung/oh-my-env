@@ -1,0 +1,266 @@
+"""Static gates for a rendered v4 deck: six visual rules, offline check, and value parity."""
+
+from __future__ import annotations
+
+import html as htmllib
+import json
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+
+from .manifest import MAX_BULLETS, VALUE_HOOK_RE, Deck, active_content
+
+RULES = ("R-font", "R-header", "R-size", "R-bold", "R-box", "R-face")
+STAGE_RE = re.compile(r'<div id="stage-scaler">(.*)</div></main>', re.S)
+FLOORS = {"--font-size-body": 17.33, "--font-size-chart-label": 14.67, "--font-size-dense": 15.0}
+MIN_TEXT_PX = 14.67
+FONT_STACK_HEAD = '"Helvetica Neue"'
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+BOX_CLASSES = {"card", "callout", "box", "tile", "badge", "alert", "panel-box"}
+LIGHT_FILLS = {"none", "transparent", "#fff", "#ffffff", "white"}
+FACE_PATTERNS = (
+    ("path", re.compile(r"(?:[\w.-]+/)+[\w.-]+\.\w{1,5}\b|(?:^|\s)\.{0,2}/[\w.-]+/")),
+    ("hash", re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")),
+    ("ticket id", re.compile(r"\b[A-Z]{1,5}-\d{2,}\b|\bseq\s+\d+\b")),
+    ("code token", re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b\w+\.(?:py|json|md|csv|ya?ml|ipynb|sh|js)\b")),
+)
+# Output-side URL gate; manifest.UNSAFE_SNIPPET_RE screens inputs, active_content() covers both.
+NETWORK_RE = re.compile(r"""(?:\b(?:src|href|xlink:href|action|poster)\s*=\s*["']?\s*(?:https?:)?//)"""
+                        r"""|url\(\s*["']?\s*(?:https?:)?//|@import\b""", re.I)
+
+
+@dataclass(frozen=True)
+class Violation:
+    rule: str
+    slide: str
+    detail: str
+
+
+@dataclass
+class SlideScan:
+    id: str
+    text: list = field(default_factory=list)
+    title: list = field(default_factory=list)
+    bullets: list = field(default_factory=list)
+    tags: list = field(default_factory=list)  # (tag, attrs dict)
+
+
+class _Scanner(HTMLParser):
+    """Collect per-slide visible text, title, bullets and tag attributes."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.slides: list[SlideScan] = []
+        self.stack: list[tuple[str, set]] = []
+        self.styles: list[str] = []
+
+    def _in(self, cls: str) -> bool:
+        return any(cls in c for _, c in self.stack)
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        classes = set(a.get("class", "").split())
+        new_slide = tag == "section" and "slide" in classes and not self._in("slide")
+        if new_slide:
+            self.slides.append(SlideScan(a.get("data-slide-id", f"#{len(self.slides) + 1}")))
+        if self.slides and (new_slide or self._in("slide")):
+            self.slides[-1].tags.append((tag, a))
+        if tag not in VOID:
+            self.stack.append((tag, classes))
+        if tag == "li" and self._in("prose-zone") and self.slides:
+            self.slides[-1].bullets.append([])
+
+    def handle_startendtag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if self.slides and self._in("slide"):
+            self.slides[-1].tags.append((tag, a))
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        tags = [t for t, _ in self.stack]
+        if "style" in tags:
+            self.styles.append(data)
+            return
+        if not self.slides or not self._in("slide") or "script" in tags or self._in("speaker-notes"):
+            return
+        slide = self.slides[-1]
+        slide.text.append(data)
+        if self._in("slide-title"):
+            slide.title.append(data)
+        if tags and "li" in tags and self._in("prose-zone") and slide.bullets:
+            slide.bullets[-1].append(data)
+
+
+def scan(document: str) -> _Scanner:
+    scanner = _Scanner()
+    scanner.feed(document)
+    scanner.close()
+    return scanner
+
+
+def _px(value: str) -> float | None:
+    m = re.match(r"\s*([\d.]+)\s*(px)?\s*$", value)
+    return float(m.group(1)) if m else None
+
+
+def _style_props(style: str) -> dict:
+    out = {}
+    for part in style.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip().lower()
+    return out
+
+
+def _css_rules(css: str) -> list[Violation]:
+    found = []
+    stack = re.search(r"--font-sans\s*:\s*([^;]+);", css)
+    if not stack or not stack.group(1).strip().startswith(FONT_STACK_HEAD):
+        found.append(Violation("R-font", "css", "--font-sans must start with Helvetica Neue"))
+    for fam in re.findall(r"(?<![-\w])font-family\s*:\s*([^;}]+)", css):
+        if "var(--font-sans)" not in fam and FONT_STACK_HEAD not in fam:
+            found.append(Violation("R-font", "css", f"font-family {fam.strip()}"))
+    for token, floor in FLOORS.items():
+        m = re.search(re.escape(token) + r"\s*:\s*([\d.]+)px", css)
+        if not m or float(m.group(1)) < floor:
+            found.append(Violation("R-size", "css", f"{token} below {floor}px"))
+    for size in re.findall(r"(?<![-\w])font-size\s*:\s*([\d.]+)px", css):
+        if float(size) < MIN_TEXT_PX:
+            found.append(Violation("R-size", "css", f"font-size {size}px"))
+    if re.search(r"font-weight\s*:\s*(?:bold|bolder|[6-9]00)", css):
+        found.append(Violation("R-bold", "css", "bold font-weight in shared CSS"))
+    if re.search(r"box-shadow\s*:\s*(?!none)", css):
+        found.append(Violation("R-box", "css", "box-shadow in shared CSS"))
+    return found
+
+
+def _slide_rules(s: SlideScan) -> list[Violation]:
+    found = []
+    title = "".join(s.title).strip()
+    if not title:
+        found.append(Violation("R-header", s.id, "missing slide title"))
+    bullets = ["".join(b).strip() for b in s.bullets]
+    if not 1 <= len(bullets) <= MAX_BULLETS:
+        found.append(Violation("R-header", s.id, f"{len(bullets)} bullets (need 1-{MAX_BULLETS})"))
+    for b in bullets:
+        if not re.search(r"[.!?]$", b):
+            found.append(Violation("R-header", s.id, f"bullet is not a sentence: {b[:40]!r}"))
+    for tag, a in s.tags:
+        style = _style_props(a.get("style", ""))
+        family = a.get("font-family") or style.get("font-family", "")
+        if tag == "font" or (family and "helvetica neue" not in family.lower() and "var(--font-sans)" not in family):
+            found.append(Violation("R-font", s.id, f"<{tag}> font-family {family or 'via <font>'}"))
+        size = a.get("font-size") or style.get("font-size", "")
+        if size and (_px(size) is None or _px(size) < MIN_TEXT_PX):
+            found.append(Violation("R-size", s.id, f"<{tag}> font-size {size}"))
+        weight = (a.get("font-weight") or style.get("font-weight", "")).lower()
+        if tag in ("b", "strong") or weight in ("bold", "bolder") or weight[:1] in "6789" and weight:
+            found.append(Violation("R-bold", s.id, f"bold <{tag}>"))
+        classes = set(a.get("class", "").split())
+        if classes & BOX_CLASSES:
+            found.append(Violation("R-box", s.id, f"box class {sorted(classes & BOX_CLASSES)}"))
+        if any(p in style for p in ("border", "box-shadow", "background", "background-color", "outline")):
+            found.append(Violation("R-box", s.id, f"<{tag}> inline box styling"))
+        if tag == "rect" and a.get("stroke", "none").lower() != "none" and \
+                a.get("fill", "#000").lower() not in LIGHT_FILLS:
+            found.append(Violation("R-box", s.id, "filled and outlined <rect> card"))
+    visible = " ".join(" ".join(s.text).split())
+    for label, pattern in FACE_PATTERNS:
+        m = pattern.search(visible)
+        if m:
+            found.append(Violation("R-face", s.id, f"visible {label}: {m.group(0).strip()!r}"))
+    return found
+
+
+def lint(document: str) -> list[Violation]:
+    """Return every R-* violation; an empty list means all six rules pass."""
+    scanner = scan(document)
+    found = _css_rules("\n".join(scanner.styles))
+    if not scanner.slides:
+        found.append(Violation("R-header", "deck", "no slides"))
+    for s in scanner.slides:
+        found.extend(_slide_rules(s))
+    return found
+
+
+def network_urls(document: str) -> list[str]:
+    return [m.group(0) for m in NETWORK_RE.finditer(document)]
+
+
+def active_in_slides(document: str) -> list[str]:
+    """Handlers, executable URLs or blocked tags inside the slide stage (the shell's own runtime is outside it)."""
+    m = STAGE_RE.search(document)
+    return active_content(m.group(1)) if m else ["slide stage not found"]
+
+
+def _island(document: str, island_id: str) -> object:
+    m = re.search(rf'<script type="application/json" id="{island_id}">(.*?)</script>', document, re.S)
+    if not m:
+        raise ValueError(f"missing #{island_id}")
+    return json.loads(m.group(1).replace("<\\/", "</"))
+
+
+def parity(document: str, deck: Deck, slides: tuple) -> list[str]:
+    """Recompute every value from its (SHA-verified) source and match the island and the DOM hooks.
+
+    `slides` are the slides this stage was asked to render; the output must contain exactly those, in
+    order, and the expected keys and hook counts come from them, so a value dropped from both the
+    island and the DOM, or a whole slide left out, is still reported.
+    """
+    try:
+        island = _island(document, "deck-computed-values")
+    except (ValueError, json.JSONDecodeError) as e:
+        return [f"computed-values island unreadable: {e}"]
+    errors = []
+    rendered = [s.id for s in scan(document).slides]
+    wanted = [s.id for s in slides]
+    if rendered != wanted:
+        errors.append(f"rendered slides {rendered} != stage slides {wanted}")
+    expected: dict = {}
+    for slide in slides:
+        for fragment in slide.canvas:
+            for key in VALUE_HOOK_RE.findall(fragment):
+                expected[key] = expected.get(key, 0) + 1
+    shown_counts: dict = {}
+    for key in re.findall(r'<span data-value="([^"]+)">', document):
+        shown_counts[key] = shown_counts.get(key, 0) + 1
+    for key in sorted(set(expected) | set(shown_counts)):
+        if expected.get(key, 0) != shown_counts.get(key, 0):
+            errors.append(f"{key}: {shown_counts.get(key, 0)} DOM hook(s), manifest expects {expected.get(key, 0)}")
+    errors += [f"{key}: missing from the computed-values island" for key in sorted(set(expected) - set(island))]
+    for key, got in sorted(island.items()):
+        v = deck.values.get(key)
+        if v is None:
+            errors.append(f"{key}: not declared in the manifest")
+            continue
+        want = {"display": v.display, "value": v.raw, "source": v.source, "pointer": v.pointer,
+                "sha256": deck.sources[v.source]["sha256"]}
+        if got != want:
+            errors.append(f"{key}: island {got!r} != recomputed {want!r}")
+    for key, shown in re.findall(r'<span data-value="([^"]+)">([^<]*)</span>', document):
+        v = deck.values.get(key)
+        if key not in island or v is None:
+            errors.append(f"{key}: DOM hook has no computed value")
+        elif htmllib.unescape(shown) != v.display:
+            errors.append(f"{key}: DOM shows {htmllib.unescape(shown)!r}, recomputed {v.display!r}")
+    return errors
+
+
+def check_all(document: str, deck: Deck, slides: tuple) -> tuple[dict, list[str]]:
+    """Return per-gate PASS/FAIL and the readable problems behind any FAIL."""
+    violations = lint(document)
+    nets = network_urls(document)
+    par = parity(document, deck, slides)
+    checks = {rule: "FAIL" if any(v.rule == rule for v in violations) else "PASS" for rule in RULES}
+    active = active_in_slides(document)
+    checks["offline"] = "FAIL" if nets else "PASS"
+    checks["inert"] = "FAIL" if active else "PASS"
+    checks["parity"] = "FAIL" if par else "PASS"
+    problems = [f"{v.rule} [{v.slide}] {v.detail}" for v in violations] + \
+               [f"offline: {u}" for u in nets] + [f"inert: {a}" for a in active] + [f"parity: {p}" for p in par]
+    return checks, problems

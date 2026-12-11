@@ -283,6 +283,9 @@ hook_cfg="$TMP/hookcfg"; mkdir -p "$hook_cfg/hooks"
 cat > "$hook_cfg/settings.json" <<JSON
 {"statusLine":{"command":"keep-me"},
  "autoCompactWindow":300000,
+ "modelSettings":{"opus":{"autoCompactWindow":"auto","effortLevel":"high"},
+                  "sonnet":{"autoCompactWindow":300000,"effortLevel":"medium"},
+                  "haiku":{"effortLevel":"low"}},
  "hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}],
           "SessionStart":[{"hooks":[{"type":"command","command":"$hook_cfg/hooks/foreign-tool.mjs"}]}]}}
 JSON
@@ -330,6 +333,15 @@ if "autoCompactWindow" not in want:
 for key, value in want.items():
     if d.get(key) != value:
         print(f"{key} not reconciled: {d.get(key)!r} != {value!r}"); sys.exit(1)
+# Per-model overrides follow the manifest window; other per-model keys survive,
+# and an entry without the key does not gain one.
+ms = d.get("modelSettings", {})
+if [ms[m].get("autoCompactWindow") for m in ("opus", "sonnet")] != [want["autoCompactWindow"]] * 2:
+    print(f"per-model autoCompactWindow not reconciled: {ms}"); sys.exit(1)
+if [ms[m].get("effortLevel") for m in ("opus", "sonnet", "haiku")] != ["high", "medium", "low"]:
+    print(f"per-model effortLevel clobbered: {ms}"); sys.exit(1)
+if "autoCompactWindow" in ms["haiku"]:
+    print("per-model autoCompactWindow invented for haiku"); sys.exit(1)
 ceilings = [int(m) for c in cmds for m in re.findall(r"COMPACT_HARD_CEILING=(\d+)", c)]
 if len(ceilings) != 1: print(f"expected one compact ceiling, found {ceilings}"); sys.exit(1)
 if ceilings[0] <= d["autoCompactWindow"]:
@@ -2198,7 +2210,8 @@ assert "client-session-changed[78]" in tmux
 assert "--managed-hook=oh-my-env-oms-mouse-78" in tmux
 assert "#{==:#{client-attached[78]}," in tmux
 assert "set-option -go" in tmux
-assert "#{m:" not in tmux
+assert not any("#{m:" in line for line in tmux.splitlines() if "[78]" in line)  # mouse hook identity is exact, never a glob
+assert "set -s extended-keys on" in tmux
 assert "session-created[78]" not in tmux
 PY
 test -L "$h34/.local/bin/gjc-herdr" || fail "[34] gjc-herdr wrapper was not linked"
@@ -3095,5 +3108,44 @@ cmp -s "$t39/keep-skill.orig" "$h39sl/.claude/skills/graphify/SKILL.md" \
   || fail "[39:sig-symlink] orphan .graphify.* left behind after SIGTERM"
 [ -z "$(ls -A "$t39/gfy-sig-tmp")" ] \
   || fail "[39:sig-symlink] staging TMPDIR not cleaned up after SIGTERM"
+
+echo "[40] globally linked research-ppt finds the vault by content, not by its install path"
+# sync links ~/.claude/skills/research-ppt to this checkout, whose parent is not a
+# vault; deriving the vault from the install path silently lost SecondBrain/ppt/*.
+t40="$TMP/t40"; h40="$t40/home"; v40="$h40/PROject/vault"; e40="$t40/empty"
+mkdir -p "$h40/.claude/skills" "$v40/SecondBrain/ppt" "$e40" "$t40/elsewhere"
+ln -s "$ROOT/skills/research-ppt" "$h40/.claude/skills/research-ppt"
+printf '%s\n' '20 pt' 'One sentence = one slide' 'Front-loaded Claim DAG' 'result figures dominate' \
+  'method papers' 'PowerPoint' > "$v40/SecondBrain/ppt/design-profile.md"
+printf '%s\n' '## Simplified problem model' '## Repeat prevention' '## Verification' 'technical-depth profile' \
+  'theory-heavy' 'feedback promotion' '### Empirical validation record' > "$v40/SecondBrain/ppt/PROJECT.md"
+: > "$v40/SecondBrain/ppt/reference-template.md"
+: > "$v40/SecondBrain/ppt/research-ppt-header-template.pptx"
+: > "$v40/SecondBrain/ppt/research-ppt-template-pack.pptx"
+vc40="$h40/.claude/skills/research-ppt/scripts/validate_contract.py"
+rp40() { (cd "$1" && shift && env -u VAULT_ROOT HOME="$h40" python3 -B "$vc40" "$@") 2>&1; }
+for cwd in "$v40" "$t40/elsewhere"; do  # cwd route, then the $HOME/PROject/vault fallback
+  out40="$(rp40 "$cwd")" || fail "[40] linked validate_contract failed from $cwd: $out40"
+  case "$out40" in *"Contract validation passed"*) ;; *) fail "[40] no pass line: $out40" ;; esac
+  case "$out40" in *standalone*) fail "[40] resolved no vault from $cwd: $out40" ;; esac
+done
+out40="$(rp40 "$e40" --vault-root "$v40")" || fail "[40] --vault-root failed: $out40"
+# An empty explicit selection is invalid, not absent: it must not fall through to the cwd vault.
+rc40=0; out40="$(rp40 "$v40" --vault-root "")" || rc40=$?
+[ "$rc40" = 2 ] || fail "[40] --vault-root \"\" from a vault cwd gave rc $rc40: $out40"
+rc40=0; out40="$(cd "$v40" && VAULT_ROOT="" HOME="$h40" python3 -B "$vc40" 2>&1)" || rc40=$?
+[ "$rc40" = 2 ] || fail "[40] empty VAULT_ROOT from a vault cwd gave rc $rc40: $out40"
+# A partial sync can leave the PROJECT.md marker without the design profile.
+p40="$t40/partial"; mkdir -p "$p40/SecondBrain/ppt"; cp "$v40/SecondBrain/ppt/PROJECT.md" "$p40/SecondBrain/ppt/"
+if out40="$(rp40 "$e40" --vault-root "$p40")"; then fail "[40] partial vault validated"; fi
+case "$out40" in *Traceback*) fail "[40] partial vault raised a traceback: $out40" ;; esac
+case "$out40" in *design-profile.md*) ;; *) fail "[40] partial vault did not name design-profile.md: $out40" ;; esac
+h40="$e40"  # from here on no vault is reachable by any route
+out40="$(rp40 "$e40" --standalone)" || fail "[40] --standalone failed without a vault: $out40"
+case "$out40" in *standalone*) ;; *) fail "[40] --standalone did not say so: $out40" ;; esac
+if out40="$(rp40 "$e40")"; then fail "[40] missing vault without --standalone exited 0"; fi
+case "$out40" in *Traceback*) fail "[40] missing vault raised a traceback: $out40" ;; esac
+case "$out40" in *--vault-root*--standalone*) ;; *) fail "[40] missing-vault message names no remedy: $out40" ;; esac
+[ -z "$(find "$ROOT/skills/research-ppt" -name __pycache__)" ] || fail "[40] bytecode written into the skill"
 
 echo "smoke-refactor OK"

@@ -55,6 +55,15 @@ class TmuxServer:
     def bridge_marker(self, sid):
         return self.must('show-options', '-qv', '-t', sid, '@oms_panel_mouse_bridge').strip()
 
+    def local_prefix(self, sid):
+        return self.must('show-options', '-v', '-t', sid, 'prefix').strip()
+
+    def prefix_marker(self, sid):
+        return self.must('show-options', '-qv', '-t', sid, '@oms_panel_prefix_bridge').strip()
+
+    def extkeys_count(self):
+        return self.must('show-options', '-sv', 'terminal-features').count('extkeys')
+
     def hook_val(self, slot):
         return self.must('show-options', '-gv', slot).strip()
 
@@ -415,9 +424,20 @@ class HerdrTmuxOscTests(unittest.TestCase):
                 self.assertEqual(srv.must('show-options', '-gv', 'mouse').strip(), 'off')
                 self.assertEqual(srv.must('list-keys', '-T', 'root'), root_keys_before)
 
+                # R2-A: the attach/switch hook also moves owned OMS sessions to prefix C-].
+                self.assertEqual(srv.local_prefix(s_attach), 'C-]')
+                self.assertEqual(srv.local_prefix(s_switch), 'C-]')
+                for sid in (s_foreign_none, s_foreign_repo_only, s_foreign_mismatch, s_foreign_empty, s_plain):
+                    self.assertEqual(srv.local_prefix(sid), '')
+                self.assertEqual(srv.must('show-options', '-gv', 'prefix').strip(), 'C-b')
+                # R1 from tmux.conf.
+                self.assertEqual(srv.must('show-options', '-sv', 'extended-keys').strip(), 'on')
+                self.assertEqual(srv.extkeys_count(), 1)
+
                 # Re-sourcing tmux.conf when owned hooks already exist must succeed idempotently.
                 r_reload = srv.run('source-file', str(TMUX_CONF), use_conf=False)
                 self.assertEqual(r_reload.returncode, 0, r_reload.stderr)
+                self.assertEqual(srv.extkeys_count(), 1)
 
                 hooks = srv.must('show-hooks', '-g')
                 self.assertIn('session-created[77]', hooks)
@@ -501,6 +521,102 @@ class HerdrTmuxOscTests(unittest.TestCase):
             s_after = self._mk_session(srv, 'oms-after-uninstall', repo='/repo/after', env_session='oms-after-uninstall')
             srv.attach_and_run('oms-after-uninstall', lambda _c: time.sleep(0.2))
             self.assertEqual(srv.local_mouse(s_after), '')
+        finally:
+            srv.run('kill-server', use_conf=False)
+
+    def test_install_extended_keys_idempotent_and_tolerates_tmux34(self):
+        self._require_tmux()
+        real_tmux = shutil.which('tmux')
+        with tempfile.TemporaryDirectory(prefix='herdr-tmux-extkeys-') as td:
+            root = Path(td)
+            # tmux 3.4 has no extended-keys-format: a wrapper rejects it like 3.4 does.
+            wrap_dir = root / 'bin'
+            wrap_dir.mkdir()
+            wrapper = wrap_dir / 'tmux'
+            wrapper.write_text(
+                f'#!{sys.executable}\n'
+                'import os, sys\n'
+                'if "extended-keys-format" in sys.argv:\n'
+                '    print("invalid option: extended-keys-format", file=sys.stderr); sys.exit(1)\n'
+                f'os.execv({real_tmux!r}, ["tmux", *sys.argv[1:]])\n'
+            )
+            wrapper.chmod(0o755)
+            for label, path_prefix in (('real', None), ('tmux34', wrap_dir)):
+                env = self._clean_env(root)
+                if path_prefix is not None:
+                    env['PATH'] = f'{path_prefix}:{env.get("PATH", "")}'
+                srv = TmuxServer(f'herdr-r1-{label}-{os.getpid()}', '/dev/null', env)
+                try:
+                    srv.must('new-session', '-d', '-s', 'plain', 'sleep 60')
+                    sock_path = srv.must('display-message', '-p', '#{socket_path}').strip()
+                    for _ in range(2):
+                        r = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, 'install'], capture_output=True, text=True, env=env)
+                        self.assertEqual(r.returncode, 0, f'{label}: {r.stderr}')
+                    self.assertEqual(srv.must('show-options', '-sv', 'extended-keys').strip(), 'on')
+                    self.assertEqual(srv.extkeys_count(), 1, label)
+                    if label == 'real':
+                        fmt = srv.run('show-options', '-sv', 'extended-keys-format')
+                        if fmt.returncode == 0:
+                            self.assertEqual(fmt.stdout.strip(), 'csi-u')
+                finally:
+                    srv.run('kill-server', use_conf=False)
+
+    def test_prefix_bridge_owned_only_custom_preserved_and_uninstall_restore(self):
+        self._require_tmux()
+        env = self._clean_env()
+        srv = TmuxServer(f'herdr-r2-{os.getpid()}', '/dev/null', env)
+
+        def run(*args):
+            r = subprocess.run([sys.executable, str(SCRIPT), '-S', sock_path, *args], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, f'{args}: {r.stderr}')
+
+        try:
+            s_own = self._mk_session(srv, 'oms-own', repo='/repo/own', env_session='oms-own')
+            s_custom = self._mk_session(srv, 'oms-custom', repo='/repo/custom', env_session='oms-custom')
+            srv.must('set-option', '-t', s_custom, 'prefix', 'C-a')
+            s_foreign = self._mk_session(srv, 'oms-foreign', repo='/repo/foreign')
+            s_plain = self._mk_session(srv, 'plain')
+            sock_path = srv.must('display-message', '-p', '#{socket_path}').strip()
+
+            run('install')
+            self.assertEqual(srv.local_prefix(s_own), 'C-]')
+            self.assertEqual(srv.prefix_marker(s_own), 'was-unset')
+            self.assertEqual(srv.local_prefix(s_custom), 'C-a')
+            self.assertEqual(srv.prefix_marker(s_custom), '')
+            for sid in (s_foreign, s_plain):
+                self.assertEqual(srv.local_prefix(sid), '')
+                self.assertEqual(srv.prefix_marker(sid), '')
+            self.assertEqual(srv.must('show-options', '-gv', 'prefix').strip(), 'C-b')
+
+            # Sessions created later get it from the [77] scan and the [78] attach hook paths.
+            s_scan = self._mk_session(srv, 'oms-scan', repo='/repo/scan', env_session='oms-scan')
+            run('scan')
+            self.assertEqual(srv.local_prefix(s_scan), 'C-]')
+            s_hook = self._mk_session(srv, 'oms-hook', repo='/repo/hook', env_session='oms-hook')
+            run('mouse', '--managed-hook=oh-my-env-oms-mouse-78', s_hook, sock_path)
+            self.assertEqual(srv.local_prefix(s_hook), 'C-]')
+            self.assertEqual(srv.local_mouse(s_hook), 'on')
+
+            # User changes a bridged session before rollback: kept.
+            srv.must('set-option', '-t', s_scan, 'prefix', 'C-x')
+
+            run('uninstall-prefix')
+            self.assertEqual(srv.local_prefix(s_own), '')
+            self.assertEqual(srv.prefix_marker(s_own), '')
+            self.assertEqual(srv.local_prefix(s_hook), '')
+            self.assertEqual(srv.local_mouse(s_hook), 'on')
+            self.assertEqual(srv.local_prefix(s_scan), 'C-x')
+            self.assertEqual(srv.prefix_marker(s_scan), '')
+            self.assertEqual(srv.local_prefix(s_custom), 'C-a')
+            run('uninstall-prefix')
+
+            # After rollback neither scan, the hook path nor re-install sets C-] again; mouse still does.
+            s_after = self._mk_session(srv, 'oms-after', repo='/repo/after', env_session='oms-after')
+            run('scan')
+            run('mouse', '--managed-hook=oh-my-env-oms-mouse-78', s_after, sock_path)
+            run('install')
+            self.assertEqual(srv.local_prefix(s_after), '')
+            self.assertEqual(srv.local_mouse(s_after), 'on')
         finally:
             srv.run('kill-server', use_conf=False)
 

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Build a v4 offline HTML deck from a manifest in two stages.
+
+  a2   render only the prototype slide and write deck.html + receipt.json
+  full render every slide; needs --approval: the a2 receipt plus "approved": true,
+       still matching the current manifest, sources and re-rendered prototype bytes
+
+Exit 0 on success, 2 when the manifest, a gate, or the approval is rejected (nothing is written).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from v4.manifest import SCHEMA, Deck, ManifestError, load_manifest, sha256_bytes  # noqa: E402
+from v4.render import render_deck  # noqa: E402
+from v4.verify import check_all  # noqa: E402
+
+APPROVAL_PINS = ("schema", "deck_id", "prototype_slide", "manifest_sha256", "sources")
+
+
+class Rejected(Exception):
+    """A gate or approval check failed; the message is shown to the user."""
+
+
+def _render_checked(deck: Deck, slides: tuple) -> tuple[bytes, dict]:
+    document = render_deck(deck, slides)
+    checks, problems = check_all(document, deck, slides)
+    if problems:
+        raise Rejected("gates failed:\n  " + "\n  ".join(problems))
+    return document.encode("utf-8"), checks
+
+
+def _prototype(deck: Deck) -> tuple:
+    return tuple(s for s in deck.slides if s.id == deck.prototype)
+
+
+def _check_approval(path: Path, deck: Deck) -> str:
+    try:
+        raw = path.read_bytes()
+        approval = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise Rejected(f"cannot read approval ({e.__class__.__name__})") from None
+    if not isinstance(approval, dict) or approval.get("approved") is not True:
+        raise Rejected('approval must contain "approved": true')
+    if approval.get("stage") != "a2":
+        raise Rejected("approval must be an a2 receipt")
+    current = {"schema": SCHEMA, "deck_id": deck.deck_id, "prototype_slide": deck.prototype,
+               "manifest_sha256": deck.manifest_sha256, "sources": deck.sources}
+    stale = [k for k in APPROVAL_PINS if approval.get(k) != current[k]]
+    if stale:
+        raise Rejected(f"approval is stale: {', '.join(stale)} changed since a2")
+    prototype_bytes, _ = _render_checked(deck, _prototype(deck))
+    if approval.get("output_sha256") != sha256_bytes(prototype_bytes):
+        raise Rejected("approval is stale: the prototype slide no longer renders to the approved bytes")
+    return sha256_bytes(raw)
+
+
+def _browser_check(deck_path: Path, slide_count: int) -> None:
+    """Click every control in a real Chromium; any failure raises Rejected."""
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError:
+        raise Rejected("--browser-check needs the playwright Python package") from None
+    problems: list[str] = []
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except PlaywrightError:  # no downloaded browser: use an installed Chrome instead
+                browser = p.chromium.launch(channel="chrome")
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.on("console", lambda m: m.type == "error" and problems.append(f"console: {m.text}"))
+            page.on("pageerror", lambda e: problems.append(f"page error: {e}"))
+            page.on("request", lambda r: not r.url.startswith(("file:", "data:")) and
+                    problems.append(f"network: {r.url}"))
+            page.goto(deck_path.as_uri())
+            counter = page.locator("#slide-counter-label")
+            expect_last = f"{slide_count} / {slide_count}"
+            for _ in range(slide_count):
+                page.click("#next-slide-btn")
+            if counter.inner_text() != expect_last:
+                problems.append(f"next: counter {counter.inner_text()!r}, want {expect_last!r}")
+            page.click("#prev-slide-btn")
+            if slide_count > 1 and counter.inner_text() != f"{slide_count - 1} / {slide_count}":
+                problems.append(f"prev: counter {counter.inner_text()!r}")
+            page.select_option("#slide-select", "0")
+            if counter.inner_text() != f"1 / {slide_count}":
+                problems.append("select: did not jump to slide 1")
+            page.click("#notes-toggle-btn")
+            if not page.is_visible("#notes-drawer") or not page.inner_text("#notes-drawer").strip():
+                problems.append("notes: drawer hidden or empty after toggle")
+            page.click("#print-all-btn")
+            shown = page.locator("#stage-scaler > .slide:visible").count()
+            if shown != slide_count:
+                problems.append(f"print-all: {shown} of {slide_count} slides visible")
+            browser.close()
+    except PlaywrightError as e:
+        problems.append(f"playwright: {str(e).splitlines()[0]}")
+    if problems:
+        raise Rejected("browser check failed:\n  " + "\n  ".join(problems))
+
+
+OUTPUTS = ("deck.html", "receipt.json")
+
+
+def _publish(stage: Path, out_dir: Path) -> None:
+    """Swap the staged pair in as a unit: on any failure the previous pair is put back."""
+    previous = stage / "previous"
+    previous.mkdir()
+    moved, placed = [], []
+    try:
+        for name in OUTPUTS:
+            if (out_dir / name).exists():
+                os.replace(out_dir / name, previous / name)
+                moved.append(name)
+        for name in OUTPUTS:
+            os.replace(stage / name, out_dir / name)
+            placed.append(name)
+    except OSError:
+        # undo only this attempt: put backed-up files back, remove files it newly installed
+        for name in OUTPUTS:
+            try:
+                if name in moved:
+                    os.replace(previous / name, out_dir / name)
+                elif name in placed:
+                    (out_dir / name).unlink()
+            except OSError:
+                pass  # the old file stays in previous/, and the caller keeps the scratch dir
+        raise
+
+
+def _write(out_dir: Path, document: bytes, receipt: dict, browser: bool, slide_count: int) -> None:
+    """Build both files in a private scratch dir inside out_dir, then publish them together."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=out_dir))
+    except OSError as e:
+        raise Rejected(f"cannot prepare {out_dir} ({e.__class__.__name__})") from None
+    published = False
+    try:
+        (stage / "deck.html").write_bytes(document)  # real suffix: browsers render file:// pages by it
+        if browser:
+            _browser_check(stage / "deck.html", slide_count)
+            receipt["checks"]["browser"] = "PASS"
+        text = json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        (stage / "receipt.json").write_text(text, encoding="utf-8")
+        _publish(stage, out_dir)
+        published = True
+    except OSError as e:
+        kept = any((stage / "previous").glob("*"))
+        where = f"; previous outputs left in {stage}" if kept else "; previous outputs unchanged"
+        raise Rejected(f"cannot write outputs ({e.__class__.__name__}){where}") from None
+    finally:
+        # never delete a previous pair that could not be restored
+        if published or not any((stage / "previous").glob("*")):
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def build(args: argparse.Namespace) -> None:
+    deck = load_manifest(args.manifest)
+    receipt = {"schema": SCHEMA, "stage": args.stage, "deck_id": deck.deck_id,
+               "prototype_slide": deck.prototype, "manifest_sha256": deck.manifest_sha256,
+               "sources": deck.sources}
+    if args.stage == "a2":
+        if args.approval:
+            raise Rejected("--approval applies only to --stage full")
+        slides = _prototype(deck)
+    else:
+        if not args.approval:
+            raise Rejected("--stage full needs --approval (the approved a2 receipt)")
+        receipt["approval_sha256"] = _check_approval(args.approval, deck)
+        slides = deck.slides
+    document, checks = _render_checked(deck, slides)
+    receipt.update(slides=[s.id for s in slides], output_sha256=sha256_bytes(document), checks=checks)
+    _write(args.out_dir, document, receipt, args.browser_check, len(slides))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--stage", choices=("a2", "full"), required=True)
+    parser.add_argument("--approval", type=Path)
+    parser.add_argument("--browser-check", action="store_true", help="click every control in headless Chromium")
+    args = parser.parse_args(argv)
+    try:
+        build(args)
+    except (ManifestError, Rejected) as e:
+        print(f"build_v4: {e}", file=sys.stderr)
+        return 2
+    print(f"build_v4: {args.stage} OK -> {args.out_dir / 'deck.html'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
