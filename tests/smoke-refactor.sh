@@ -3147,5 +3147,24 @@ if out40="$(rp40 "$e40")"; then fail "[40] missing vault without --standalone ex
 case "$out40" in *Traceback*) fail "[40] missing vault raised a traceback: $out40" ;; esac
 case "$out40" in *--vault-root*--standalone*) ;; *) fail "[40] missing-vault message names no remedy: $out40" ;; esac
 [ -z "$(find "$ROOT/skills/research-ppt" -name __pycache__)" ] || fail "[40] bytecode written into the skill"
+# Skill sync links the skill root, not a same-named content subdir: research-ppt/agents
+# (openai.yaml only) once became ~/.agents/skills/research-ppt with no SKILL.md.
+s40="$t40/sync"; mkdir -p "$s40"
+(
+  HOME="$s40"; SCRIPT_DIR="$ROOT"; LOG_FILE="$TMP/t40-sync.log"
+  CONFIG_DIR="$s40/.claude"; CODEX_DIR="$s40/.codex"; AGENTS_DIR="$s40/.agents"; GEMINI_DIR="$s40/.gemini"
+  # shellcheck disable=SC1091
+  source "$ROOT/lib/common.sh" 2>/dev/null || true
+  # shellcheck disable=SC1091
+  source "$ROOT/lib/sync/skills.sh"
+  sync_skills_statusline >/dev/null
+) || fail "[40] sync_skills_statusline errored"
+for rt in .claude .agents; do
+  [ -f "$s40/$rt/skills/research-ppt/SKILL.md" ] || fail "[40] $rt/skills/research-ppt has no SKILL.md"
+  [ "$(readlink "$s40/$rt/skills/research-ppt")" = "$ROOT/skills/research-ppt" ] \
+    || fail "[40] $rt/skills/research-ppt -> $(readlink "$s40/$rt/skills/research-ppt")"
+done
+[ "$(readlink "$s40/.codex/skills/paper-analyzer")" = "$ROOT/skills/paper-analyzer/codex" ] \
+  || fail "[40] paper-analyzer per-runtime variant lost: $(readlink "$s40/.codex/skills/paper-analyzer")"
 
 echo "smoke-refactor OK"

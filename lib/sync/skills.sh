@@ -39,8 +39,10 @@ dirs = {"claude": "$CONFIG_DIR/skills", "codex": "$CODEX_DIR/skills", "agents": 
 for name, info in reg.items():
     for rt in info.get("runtimes", []):
         if rt not in dirs: continue
-        src = os.path.join("$SCRIPT_DIR", info["path"], rt)
-        if not os.path.exists(src): src = os.path.join("$SCRIPT_DIR", info["path"])
+        # A per-runtime variant is a subdir holding its own SKILL.md (paper-analyzer/codex);
+        # any other same-named subdir (research-ppt/agents = openai.yaml) is skill content.
+        src = os.path.join("$SCRIPT_DIR", info["path"])
+        if os.path.isfile(os.path.join(src, rt, "SKILL.md")): src = os.path.join(src, rt)
         dst = os.path.join(dirs[rt], name)
         os.makedirs(dirs[rt], exist_ok=True)
         if os.path.islink(dst): os.remove(dst)
