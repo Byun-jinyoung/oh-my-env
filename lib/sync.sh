@@ -92,6 +92,7 @@ cmd_sync() {
   # Local configuration is also independent of network availability. It writes
   # only managed keys/blocks and installs repository-backed wrapper symlinks.
   sync_agent_cli_configs
+  sync_cua_driver_mcp
 
   # Network-dependent steps (skip with --skip-network)
   if $SKIP_NETWORK; then

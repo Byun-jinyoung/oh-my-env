@@ -3167,4 +3167,180 @@ done
 [ "$(readlink "$s40/.codex/skills/paper-analyzer")" = "$ROOT/skills/paper-analyzer/codex" ] \
   || fail "[40] paper-analyzer per-runtime variant lost: $(readlink "$s40/.codex/skills/paper-analyzer")"
 
+
+echo "[41] cua-driver MCP is wired into agy/claude/codex only where allowed, idempotently, and never over foreign config"
+h41="$TMP/t41"; mkdir -p "$h41/.local/bin" "$h41/.gemini/config" "$h41/.codex" "$h41/.claude"
+printf '#!/bin/sh\n[ "$1 $2" = "telemetry status" ] && echo "Telemetry: disabled"\nexit 0\n' > "$h41/.local/bin/cua-driver"
+chmod +x "$h41/.local/bin/cua-driver"
+printf '{"mcpServers": {"serena": {"command": "serena"}}}\n' > "$h41/.gemini/config/mcp_config.json"
+printf '{"numStartups": 3, "mcpServers": {"keep": {"command": "x"}}}\n' > "$h41/.claude.json"; chmod 600 "$h41/.claude.json"
+cat > "$h41/.codex/config.toml" <<'TOML'
+model = "m"
+
+[mcp_servers.computer-use]
+command = "./Codex Computer Use.app/x"
+args = ["mcp"]
+enabled = false
+
+[mcp_servers.cua-driver]
+command = "/old/cua-driver"
+args = []
+startup_timeout_sec = 30
+
+[mcp_servers.cua-driver.env]
+A = "1"
+
+[mcp_servers.serena]
+command = "serena"
+TOML
+cu41() { sed -n '/^\[mcp_servers.computer-use\]/,/^enabled/p' "$h41/.codex/config.toml"; }
+cu0="$(cu41)"
+sync41() {
+  ( HOME="$h41"; SCRIPT_DIR="$ROOT"; LOG_FILE="$TMP/t41.log"; ERRORS=0; WARNINGS=0
+    GEMINI_DIR="$h41/.gemini"; CODEX_DIR="$h41/.codex"; export OH_MY_ENV_HOST="$1"
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/common.sh" 2>/dev/null || true
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/sync/agent-clis.sh"
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/doctor/agent-mcp.sh"
+    sync_cua_driver_mcp >/dev/null
+    doctor_cua_driver_mcp > "$TMP/t41.doctor"
+    echo "$ERRORS $WARNINGS" )
+}
+sum41() { cat "$h41/.gemini/config/mcp_config.json" "$h41/.claude.json" "$h41/.codex/config.toml" | cksum; }
+L41="$h41/.local/bin/cua-driver"
+# Codex TOML is edited only with tomllib/tomli; a bare older python runs just the fail-closed cases below.
+if python3 -c 'import tomllib' 2>/dev/null || python3 -c 'import tomli' 2>/dev/null; then
+r41="$(sync41 mac-test)"; [ "$r41" = "0 0" ] || fail "[41] wire gave errors/warnings $r41: $(cat "$TMP/t41.doctor")"
+python3 - "$h41" "$L41" <<'PY' || fail "[41] wired state wrong"
+import json, sys
+h, L = sys.argv[1:]
+want = {"command": L, "args": ["mcp"]}
+g = json.load(open(h + "/.gemini/config/mcp_config.json"))["mcpServers"]
+assert g["cua-driver"] == want and "serena" in g, g
+c = json.load(open(h + "/.claude.json"))
+assert c["mcpServers"]["cua-driver"] == want and c["mcpServers"]["keep"] and c["numStartups"] == 3, c
+# Text, not tomllib: some hosts running this smoke are python 3.10.
+t = open(h + "/.codex/config.toml").read()
+sec = t.split("[mcp_servers.cua-driver]\n", 1)[1].split("\n[mcp_servers.serena]", 1)[0]
+assert sec.startswith('command = "%s"\nargs = ["mcp"]\nstartup_timeout_sec = 30\n' % L), sec
+assert '[mcp_servers.cua-driver.env]\nA = "1"' in sec and t.count("[mcp_servers.cua-driver]") == 1, t
+PY
+[ "$(cu41)" = "$cu0" ] || fail "[41] codex computer-use table changed"
+case "$(ls -l "$h41/.claude.json")" in -rw-------*) ;; *) fail "[41] .claude.json mode not kept" ;; esac
+grep -q 'telemetry disabled' "$TMP/t41.doctor" || fail "[41] doctor did not read telemetry: $(cat "$TMP/t41.doctor")"
+s41="$(sum41)"; sync41 mac-test >/dev/null; [ "$(sum41)" = "$s41" ] || fail "[41] second sync not byte-identical"
+for x41 in master ai-master lcdd-master lcdd-ai-master LCDD-Master; do
+  sync41 mac-test >/dev/null
+  r41="$(sync41 "$x41")"; [ "$r41" = "0 0" ] || fail "[41] excluded $x41 gave $r41: $(cat "$TMP/t41.doctor")"
+  grep -q 'cua-driver' "$h41/.gemini/config/mcp_config.json" "$h41/.claude.json" "$h41/.codex/config.toml" \
+    && fail "[41] excluded host $x41 kept a cua-driver entry"
+  [ "$(grep '^\[' "$h41/.codex/config.toml" | tr '\n' ' ')" = "[mcp_servers.computer-use] [mcp_servers.serena] " ] \
+    || fail "[41] retract on $x41 damaged codex config: $(cat "$h41/.codex/config.toml")"
+done
+[ "$(cu41)" = "$cu0" ] || fail "[41] retract changed codex computer-use table"
+sync41 mac-test >/dev/null; rm "$L41"
+r41="$(PATH="$(dirname "$(command -v python3)"):/usr/bin:/bin" sync41 mac-test)"  # keep this python, drop the real driver; [ "$r41" = "0 0" ] || fail "[41] absent binary gave $r41"
+grep -q 'cua-driver' "$h41/.gemini/config/mcp_config.json" "$h41/.claude.json" "$h41/.codex/config.toml" \
+  && fail "[41] absent binary kept a cua-driver entry"
+# Malformed or foreign config is reported and left byte-for-byte alone; the other files still converge.
+printf '#!/bin/sh\nexit 0\n' > "$L41"; chmod +x "$L41"
+printf '{"mcpServers": {' > "$h41/.gemini/config/mcp_config.json"
+printf '{"mcpServers": {"cua-driver": {"command": "npx", "args": ["other"]}}}\n' > "$h41/.claude.json"
+g41="$(cksum < "$h41/.gemini/config/mcp_config.json")"; c41="$(cksum < "$h41/.claude.json")"
+r41="$(sync41 mac-test)"; [ "${r41%% *}" = 1 ] || fail "[41] malformed/foreign config not counted as an error: $r41"
+[ "$(cksum < "$h41/.gemini/config/mcp_config.json")" = "$g41" ] || fail "[41] malformed agy config rewritten"
+[ "$(cksum < "$h41/.claude.json")" = "$c41" ] || fail "[41] foreign claude entry rewritten"
+grep -q "command = \"$L41\"" "$h41/.codex/config.toml" || fail "[41] codex not wired beside a broken sibling"
+
+# Review regressions (seq 815/820/825).
+f41() { d41="$TMP/t41f/$1"; mkdir -p "$d41/.gemini/config" "$d41/.codex" "$d41/.claude"; printf '{}\n' > "$d41/.claude.json"; }
+run41() { python3 -B "$ROOT/lib/sync/cua_driver_mcp.py" "$1" "$2" "$d41/.gemini/config/mcp_config.json" "$d41/.claude.json" "$d41/.codex/config.toml" "$d41/.claude"; }
+X41=/opt/x/cua-driver
+f41 malformed; printf '[mcp_servers.x\ncommand = "a"\n' > "$d41/.codex/config.toml"; k41="$(cksum < "$d41/.codex/config.toml")"
+if run41 wire "$X41" >/dev/null; then fail "[41] malformed TOML wired with rc 0"; fi
+[ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] malformed TOML rewritten"
+f41 multiline; printf '[mcp_servers.cua-driver]\ncommand = "/old/cua-driver"\nargs = [\n  "x", # c\n  "y",\n]\n\n[mcp_servers.cua-driver.env]\nargs = "z"\n' > "$d41/.codex/config.toml"
+run41 wire "$X41" >/dev/null || fail "[41] multiline args wire failed"
+run41 check "$X41" >/dev/null || fail "[41] multiline args not wired: $(cat "$d41/.codex/config.toml")"
+grep -q '"y"' "$d41/.codex/config.toml" && fail "[41] multiline args left behind"
+grep -q '^args = "z"$' "$d41/.codex/config.toml" || fail "[41] subtable args was edited"
+f41 subtable; printf '[mcp_servers.cua-driver]\ncommand = "/old/cua-driver"\n[mcp_servers.cua-driver.env]\nargs = "z"\n' > "$d41/.codex/config.toml"
+run41 wire "$X41" >/dev/null && run41 check "$X41" >/dev/null || fail "[41] args under a subtable mistaken for the table's own: $(cat "$d41/.codex/config.toml")"
+f41 quoted; printf 'a = 1\n\n[ "mcp_servers" . '"'"'cua-driver'"'"' ]\ncommand = "/old/cua-driver"\n\n[mcp_servers.serena]\ncommand = "serena"\n' > "$d41/.codex/config.toml"
+run41 retract "" >/dev/null || fail "[41] quoted-header retract failed"
+grep -q 'cua-driver' "$d41/.codex/config.toml" && fail "[41] quoted header not retracted: $(cat "$d41/.codex/config.toml")"
+f41 escaped; printf '[mcp_servers."cua\\u002Ddriver"]\ncommand = "/old/cua-driver"\n' > "$d41/.codex/config.toml"
+run41 wire "$X41" >/dev/null && run41 check "$X41" >/dev/null || fail "[41] escaped header not wired in place: $(cat "$d41/.codex/config.toml")"
+run41 retract "" >/dev/null && ! grep -q driver "$d41/.codex/config.toml" || fail "[41] escaped header not retracted: $(cat "$d41/.codex/config.toml")"
+# Subtable-first: the splice would leave .env behind; only the re-parse comparison can catch that.
+f41 subfirst; printf '[mcp_servers.cua-driver.env]\nA = "1"\n\n[mcp_servers.cua-driver]\ncommand = "/x/cua-driver"\n' > "$d41/.codex/config.toml"
+k41="$(cksum < "$d41/.codex/config.toml")"
+if run41 retract "" >/dev/null; then fail "[41] subtable-first retract gave rc 0"; fi
+[ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] subtable-first retract wrote a partial removal"
+# Final sign-off regressions (seq 830): quoted keys the locator cannot splice, and a non-table mcp_servers.
+f41 quotedkeys; printf '[mcp_servers.cua-driver]\n"command" = "/old/cua-driver"\n"args" = []\n' > "$d41/.codex/config.toml"
+k41="$(cksum < "$d41/.codex/config.toml")"; o41="$(run41 wire "$X41")" && fail "[41] wire passed with quoted keys left stale: $o41"
+[ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] quoted-key wire wrote a partial edit"
+f41 shape; printf 'mcp_servers = false\n' > "$d41/.codex/config.toml"; k41="$(cksum < "$d41/.codex/config.toml")"
+o41="$(run41 wire "$X41" 2>&1)" && fail "[41] wire on a non-table mcp_servers gave rc 0"
+case "$o41" in *Traceback*) fail "[41] non-table mcp_servers raised: $o41" ;; *"unexpected mcp_servers shape"*) ;; *) fail "[41] non-table mcp_servers not named: $o41" ;; esac
+[ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] non-table mcp_servers rewritten"
+f41 dotted; printf '[mcp_servers]\ncua-driver.command = "/x/cua-driver"\n' > "$d41/.codex/config.toml"
+if run41 retract "" >/dev/null; then fail "[41] dotted-key entry reported clean"; fi
+f41 crlf; printf 'a = 1\r\n\r\n[mcp_servers.computer-use]\r\ncommand = "c"\r\nenabled = false\r\n' > "$d41/.codex/config.toml"
+run41 wire "$X41" >/dev/null || fail "[41] CRLF wire failed"
+python3 -c 'import sys; t = open(sys.argv[1], "rb").read(); assert t.count(b"\n") == t.count(b"\r\n") and t.startswith(b"a = 1\r\n\r\n[mcp_servers.computer-use]\r\ncommand = \"c\"\r\nenabled = false\r\n"), t' \
+  "$d41/.codex/config.toml" || fail "[41] CRLF bytes not preserved"
+f41 symlink; printf '{"x": 1}\n' > "$d41/real.json"; ln -s real.json "$d41/.gemini/config/mcp_config.json"
+if run41 wire "$X41" >/dev/null; then fail "[41] symlinked config wired with rc 0"; fi
+[ -L "$d41/.gemini/config/mcp_config.json" ] && [ "$(cat "$d41/real.json")" = '{"x": 1}' ] || fail "[41] symlinked config or its target changed"
+f41 disabled; printf '[mcp_servers.cua-driver]\ncommand = "%s"\nargs = ["mcp"]\nenabled = false\n' "$X41" > "$d41/.codex/config.toml"
+run41 wire "$X41" >/dev/null || fail "[41] disabled fixture wire failed"
+o41="$(run41 check "$X41")" && fail "[41] check passed a disabled entry"
+case "$o41" in *"miss codex entry is disabled"*) ;; *) fail "[41] check did not report enabled = false: $o41" ;; esac
+f41 noclaude; command rm "$d41/.claude.json"; run41 wire "$X41" >/dev/null || fail "[41] wire failed without .claude.json"
+[ -e "$d41/.claude.json" ] && fail "[41] wire created .claude.json"
+o41="$(run41 check "$X41")" && fail "[41] check passed with .claude.json missing"
+case "$o41" in *"miss claude"*) ;; *) fail "[41] check did not name the missing .claude.json: $o41" ;; esac
+
+# Malformed input is refused byte-for-byte; an entry hidden in an inline or dotted form is refused on every mode.
+for c41 in 'a = ["x" "y"]' 'foo = bar' 'a = 1\na = 2' '[t]\n[t]' 'd = 2026-02-31' 't = 99:00:00' 'a.b = 1\n[a]' '[[t]]\n[t]'; do
+  f41 bad; printf "$c41\n" > "$d41/.codex/config.toml"; k41="$(cksum < "$d41/.codex/config.toml")"
+  if run41 wire "$X41" >/dev/null; then fail "[41] malformed TOML '$c41' wired with rc 0"; fi
+  [ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] malformed TOML '$c41' rewritten"
+done
+# runnp41 hides tomllib and tomli: Codex TOML must then be refused, never edited.
+runnp41() { python3 -B -c 'import runpy, sys; sys.modules["tomllib"] = sys.modules["tomli"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
+  "$ROOT/lib/sync/cua_driver_mcp.py" "$1" "$2" "$d41/.gemini/config/mcp_config.json" "$d41/.claude.json" "$d41/.codex/config.toml" "$d41/.claude"; }
+f41 inline-other; printf 'mcp_servers = { serena = { command = "serena" } }\n' > "$d41/.codex/config.toml"; k41="$(cksum < "$d41/.codex/config.toml")"
+run41 retract "" >/dev/null || fail "[41] retract on an unrelated inline mcp_servers failed"
+o41="$(run41 wire "$X41")" && fail "[41] wire into an inline mcp_servers gave rc 0: $o41"
+[ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] wire rewrote an inline mcp_servers"
+fi
+for r41 in run41 runnp41; do
+  if [ "$r41" = run41 ] && ! { python3 -c 'import tomllib' 2>/dev/null || python3 -c 'import tomli' 2>/dev/null; }; then continue; fi
+  for m41 in wire retract check; do
+    f41 inline; printf 'mcp_servers = { "cua-driver" = { command = "/x/cua-driver", args = ["mcp"] } }\n' > "$d41/.codex/config.toml"
+    k41="$(cksum < "$d41/.codex/config.toml")"; l41="$X41"; [ "$m41" = retract ] && l41=""
+    o41="$($r41 "$m41" "$l41")" && fail "[41] $r41 $m41 on an inline entry gave rc 0: $o41"
+    case "$o41" in *"fail codex"*) ;; *) fail "[41] $r41 $m41 did not refuse the inline entry: $o41" ;; esac
+    [ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] $r41 $m41 rewrote the inline entry"
+  done
+done
+
+for m41 in wire check retract; do
+  f41 noparser; printf '[mcp_servers.cua-driver]\ncommand = "%s"\nargs = ["mcp"]\n' "$X41" > "$d41/.codex/config.toml"
+  k41="$(cksum < "$d41/.codex/config.toml")"; l41="$X41"; [ "$m41" = retract ] && l41=""
+  o41="$(runnp41 "$m41" "$l41")" && fail "[41] $m41 without tomllib/tomli gave rc 0: $o41"
+  case "$o41" in *"fail codex: tomllib/tomli unavailable"*) ;; *) fail "[41] $m41 without a parser did not say why: $o41" ;; esac
+  [ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] $m41 without a parser rewrote codex config"
+done
+# Retract with no parser may only pass when no cua-driver spelling can be present at all.
+f41 noparser-clean; printf '[mcp_servers.serena]\ncommand = "serena"\n' > "$d41/.codex/config.toml"
+runnp41 retract "" >/dev/null || fail "[41] no-parser retract on a provably clean file failed"
+f41 noparser-escape; printf '[mcp_servers."cua\\u002Ddriver"]\ncommand = "/x/cua-driver"\n' > "$d41/.codex/config.toml"
+if runnp41 retract "" >/dev/null; then fail "[41] no-parser retract passed with an escaped key present"; fi
+
 echo "smoke-refactor OK"

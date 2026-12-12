@@ -392,3 +392,28 @@ PYEOF
   echo ""
 
 }
+
+# cua-driver MCP: the 3-CLI parity sync_cua_driver_mcp converges to. Read-only;
+# `telemetry status` reads local state and starts no daemon.
+doctor_cua_driver_mcp() {
+  echo "[ cua-driver MCP (agy/claude/codex) ]"
+  local launcher="" why="" out rc=0 tele
+  if cua_driver_host_excluded; then why="excluded host"
+  elif ! launcher="$(cua_driver_launcher)"; then launcher=""; why="not installed"
+  fi
+  command -v python3 &>/dev/null || { echo "  [SKIP] python3 not found"; return 0; }
+  out="$(python3 "$SCRIPT_DIR/lib/sync/cua_driver_mcp.py" check "$launcher" \
+    "$GEMINI_DIR/config/mcp_config.json" "$HOME/.claude.json" "$CODEX_DIR/config.toml" \
+    "${CONFIG_DIR:-$HOME/.claude}" 2>&1)" || rc=$?
+  [ -n "$why" ] && echo "  [INFO] cua-driver $why: expecting no entries"
+  printf '%s\n' "$out" | sed -e 's/^ok /  [OK] /' -e 's/^skip /  [SKIP] /' -e 's/^miss /  [MISS] /' \
+    -e 's/^stale /  [WARN] stale: /' -e 's/^fail /  [WARN] /'
+  [ "$rc" -eq 0 ] || { echo "  -> run setup.sh sync"; WARNINGS=$((WARNINGS+1)); }
+  [ -n "$launcher" ] || return 0
+  tele="$(maybe_timeout 10 "$launcher" telemetry status 2>/dev/null | head -1)"
+  case "$tele" in
+    *[Dd]isabled*) echo "  [OK] cua-driver telemetry disabled" ;;
+    *[Ee]nabled*) echo "  [WARN] cua-driver telemetry enabled — run: cua-driver telemetry disable"; WARNINGS=$((WARNINGS+1)) ;;
+    *) echo "  [INFO] cua-driver telemetry status unreadable" ;;
+  esac
+}

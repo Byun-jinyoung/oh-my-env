@@ -13,6 +13,7 @@ cmd_doctor() {
   doctor_claude_surfaces
   doctor_codex_integrity
   doctor_agent_mcp_surfaces
+  doctor_cua_driver_mcp
   doctor_framework_surfaces
 
   echo ""

@@ -607,6 +607,46 @@ sync_gjc_default_profile() {
   fi
 }
 
+# Short hostname; both excluded servers report `master`. OH_MY_ENV_HOST overrides (tests).
+cua_driver_host_excluded() {
+  local h="${OH_MY_ENV_HOST:-$(hostname -s 2>/dev/null || hostname)}"
+  case "$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]')" in
+    master|ai-master|lcdd-master|lcdd-ai-master) return 0 ;;
+  esac
+  return 1
+}
+
+# The stable launcher, never its resolved target: an upgrade repoints the symlink.
+cua_driver_launcher() {
+  local p
+  if [ -x "$HOME/.local/bin/cua-driver" ]; then p="$HOME/.local/bin/cua-driver"
+  else p="$(command -v cua-driver 2>/dev/null)" || return 1
+  fi
+  case "$p" in /*) [ -x "$p" ] && printf '%s\n' "$p" ;; *) return 1 ;; esac
+}
+
+# Offline-safe: edits three local config files only. No daemon, network or
+# telemetry call here; telemetry opt-out is an install step, checked by doctor.
+sync_cua_driver_mcp() {
+  local launcher="" mode=retract why rc=0 out
+  if cua_driver_host_excluded; then why="excluded host"
+  elif launcher="$(cua_driver_launcher)"; then mode=wire
+  else why="cua-driver not installed"
+  fi
+  command -v python3 >/dev/null 2>&1 || { log_and_print "    [SKIP] cua-driver MCP — python3 not found"; return 0; }
+  out="$(python3 "$SCRIPT_DIR/lib/sync/cua_driver_mcp.py" "$mode" "$launcher" \
+    "$GEMINI_DIR/config/mcp_config.json" "$HOME/.claude.json" "$CODEX_DIR/config.toml" \
+    "${CONFIG_DIR:-$HOME/.claude}" 2>&1)" || rc=$?
+  [ "$mode" = wire ] || log "    cua-driver MCP: retract ($why)"
+  printf '%s\n' "$out" | while IFS= read -r line; do
+    case "$line" in changed\ *|fail\ *) log_and_print "    [cua-driver] $line" ;; *) log "    [cua-driver] $line" ;; esac
+  done
+  if [ "$rc" -ne 0 ]; then
+    log_and_print "    [FAIL] cua-driver MCP $mode (rc=$rc)"; ERRORS=$((ERRORS+1))
+  fi
+  return 0
+}
+
 sync_agent_cli_configs() {
   local gjc_dir="${GJC_CODING_AGENT_DIR:-$HOME/.gjc/agent}"
   local omo_dir="${OMO_CODING_AGENT_DIR:-$HOME/.omo/agent}"
