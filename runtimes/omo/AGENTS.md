@@ -26,7 +26,7 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 ## Background computer use (never take the user's mouse, keyboard or focus)
 - With the `cua-driver` MCP, use `delivery_mode="background"` (default). On macOS, if background input fails or an isolated canvas is needed, use `agent_display` + `set_window_frame` and remove the display when done.
 - Without explicit user approval this turn, never use `delivery_mode="foreground"`, `bring_to_front`, `osascript ... activate`, a focus-taking headed browser, or built-in foreground `computer_*` tools.
-- If a widget or modal rejects background delivery, stop and ask the user. Full rule: `~/.claude/rules/cua-computer-use.md`.
+- If a widget or modal rejects background delivery, stop and ask the user. Full rule: `~/.claude/rules/cua-computer-use.md`; procedure: skill `cua-computer-use`; reference: `~/.oh-my-env/docs/cua-computer-use-manual.md`.
 
 ## 보고
 - `hc ls --json`으로 각 peer의 `name`·주소·`parent`(= main 주소)를 확인해 보고한다.

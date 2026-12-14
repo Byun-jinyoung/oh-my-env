@@ -3423,4 +3423,57 @@ for m42 in 'x\n<!-- oh-my-env:cua-computer-use begin -->\n' \
   [ "$(sync42)" -ge 1 ] && cmp -s "$g42" "$h42/g2.md" && grep -q "fail agy: malformed" "$TMP/t42.log" || fail "[42] malformed block not refused as is: $m42"
 done
 
+echo "[43] cua-computer-use skill and manual match the live cua-driver 0.73.7 tool list"
+# The fixture is the captured MCP tools/list; a renamed tool, argument or section fails here.
+o43="$(python3 -B - "$ROOT" <<'PY'
+import re, sys
+root = sys.argv[1]
+man_rel = "docs/cua-computer-use-manual.md"
+fix = root + "/tests/fixtures/cua-driver-0.73.7-tools.txt"
+docs = {p: open(root + "/" + p).read() for p in (man_rel, "skills/cua-computer-use/SKILL.md")}
+lines = [l.split() for l in open(fix) if l.strip() and not l.startswith("#")]
+known = {w for l in lines for w in [l[0]] + l[2:]}
+bad = []
+if "cua-driver 0.73.7" not in open(fix).readline():
+    bad.append("fixture header is not 0.73.7")
+for p, t in docs.items():
+    if "0.73.7" not in t:
+        bad.append(p + ": no 0.73.7 pin")
+    for code in re.findall(r"`([^`\n]+)`", t):
+        m = re.match(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", code)
+        if m and m.group(0) not in known:
+            bad.append(p + ": unknown tool/argument " + m.group(0))
+slugs = {re.sub(r"[^a-z0-9 _-]", "", h.strip().lower()).replace(" ", "-")
+         for h in re.findall(r"^#+ (.+)$", docs[man_rel], re.M)}
+for a in re.findall(r"cua-computer-use-manual\.md#([\w-]+)", docs["skills/cua-computer-use/SKILL.md"]):
+    if a not in slugs:
+        bad.append("SKILL.md: dead anchor #" + a)
+for p in ("runtimes/claude/rules/cua-computer-use.md", "runtimes/omo/AGENTS.md"):
+    if "~/.oh-my-env/" + man_rel not in open(root + "/" + p).read():
+        bad.append(p + ": no manual pointer")
+print("\n".join(bad))
+PY
+)" || fail "[43] checker crashed"
+[ -z "$o43" ] || fail "[43] drift: $o43"
+s43="$TMP/t43"; mkdir -p "$s43"
+sync43() (
+  HOME="$s43"; SCRIPT_DIR="$ROOT"; LOG_FILE="$TMP/t43-sync.log"
+  CONFIG_DIR="$s43/.claude"; CODEX_DIR="$s43/.codex"; AGENTS_DIR="$s43/.agents"; GEMINI_DIR="$s43/.gemini"
+  # shellcheck disable=SC1091
+  source "$ROOT/lib/common.sh" 2>/dev/null || true
+  # shellcheck disable=SC1091
+  source "$ROOT/lib/sync/skills.sh"
+  sync_skills_statusline >/dev/null
+)
+for n43 in 1 2; do
+  sync43 || fail "[43] skill sync run $n43 errored"
+  for rt in .claude .agents; do
+    [ "$(readlink "$s43/$rt/skills/cua-computer-use")" = "$ROOT/skills/cua-computer-use" ] \
+      || fail "[43] run $n43: $rt/skills/cua-computer-use not linked"
+  done
+  # Codex reads ~/.agents/skills; a second ~/.codex/skills link would load the skill twice.
+  [ ! -e "$s43/.codex/skills/cua-computer-use" ] || fail "[43] run $n43: codex got a duplicate skill link"
+done
+[ -z "$(find "$s43" -name 'cua-computer-use.bak*')" ] || fail "[43] re-sync left a .bak"
+
 echo "smoke-refactor OK"

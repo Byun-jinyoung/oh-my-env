@@ -1,0 +1,70 @@
+# cua-driver 0.73.7 MCP tools/list, captured 2026-12-14 from `cua-driver mcp`
+# on macOS (63 tools) and Linux X11 (66 tools). Line: <tool> <platforms> <argument names...>
+# A mac,linux row lists the union of both platforms' argument names.
+agent_display mac action display_id height name session width
+bring_to_front mac,linux pid session window_id
+browser_click mac,linux delivery_mode input_route ref session tab_id target_id x y
+browser_dialog mac,linux action delivery_mode dialog_id prompt_text session tab_id target_id
+browser_download mac,linux destination_root ref session tab_id target_id timeout_ms
+browser_motion_policy mac,linux mode session tab_id target_id
+browser_navigate mac,linux session tab_id target_id url
+browser_pointer mac,linux action delivery_mode delta_x delta_y destination_ref input_route ref session tab_id target_id to_x to_y x y
+browser_prepare mac,linux allow_launch delivery_mode pid profile session strategy window_id
+browser_select mac,linux label ref session tab_id target_id value
+browser_set_input_files mac,linux files ref session tab_id target_id
+browser_type mac,linux mode ref replace session tab_id target_id text
+check_for_update mac,linux session
+check_permissions mac,linux probe_direct_capture prompt session
+click mac,linux action button capture_id coordinate_frame count cursor_id debug_image_out delivery_mode element_token from_zoom modifier pid post_action_wait scope session target ui_tree_revision window_id x y
+clipboard_read mac,linux include_text session
+clipboard_write mac,linux file_path image_path session text
+double_click mac,linux coordinate_frame cursor_id delivery_mode element_token from_zoom pid post_action_wait session ui_tree_revision window_id x y
+drag mac,linux button coordinate_frame cursor_id delivery_mode duration_ms from_x from_y from_zoom modifier pid post_action_wait scope session steps target to_x to_y ui_tree_revision window_id
+end_session mac,linux session
+get_accessibility_tree mac,linux session
+get_agent_cursor_state mac,linux session
+get_browser_state mac,linux continuation include_screenshot include_snapshot max_image_dimension pid query scope_ref screenshot_clip screenshot_format screenshot_quality session snapshot_format tab_id target_id window_id
+get_config mac,linux session
+get_cursor_position mac,linux session
+get_desktop_state mac,linux max_image_dimension screenshot_out_file session
+get_guide mac,linux session topic
+get_recording_state mac,linux session
+get_screen_size mac,linux session
+get_session mac,linux session
+get_window_state mac,linux capture_mode display_only full_output include_accessibility_tree include_screenshot max_depth max_dimension max_elements max_image_dimension pid query screenshot_format screenshot_out_file screenshot_quality session since timeout_ms tree_format verbose window_id
+health_report mac,linux include session skip
+hotkey mac,linux delivery_mode element_token keys pid post_action_wait scope session target ui_tree_revision window_id x y
+install_extension mac,linux confirm name session
+install_ffmpeg mac,linux confirm session
+invoke_menu mac,linux delivery_mode path pid session window_id
+kill_app mac,linux pid session
+launch_app mac,linux additional_arguments bundle_id creates_new_application_instance launch_path name session urls webkit_inspector_port
+list_apps mac,linux session
+list_sessions mac,linux cursor limit
+list_windows mac,linux app on_screen_only pid session
+mouse_button_down linux button coordinate_frame cursor_id from_zoom pid session window_id x y
+mouse_button_up linux coordinate_frame cursor_id from_zoom pid session window_id x y
+mouse_drag linux cursor_id duration_ms from_zoom pid session steps window_id x y
+move_cursor mac,linux cursor_id delivery_mode scope session target x y
+page mac,linux action attributes css_selector pid session window_id
+parallel_mouse_drag linux drags session
+parse_visual_regions mac,linux capture_id options session
+press_key mac,linux coordinate_frame delivery_mode element_token key locked_input modifiers pid post_action_wait scope session target ui_tree_revision window_id x y
+replay_trajectory mac,linux delay_ms dir session stop_on_error
+right_click mac,linux coordinate_frame cursor_id delivery_mode element_token from_zoom modifier pid post_action_wait session ui_tree_revision window_id x y
+run_script mac,linux max_calls script session timeout_ms
+run_steps mac,linux app delay_ms delivery_mode foreground_fallback observe pid session steps window window_id
+scroll mac,linux amount by coordinate_frame cursor_id delivery_mode direction element_token pid post_action_wait scope session target ui_tree_revision window_id x y
+set_agent_cursor_badge mac,linux session show_session_label
+set_agent_cursor_enabled mac,linux enabled session
+set_agent_cursor_motion mac,linux arc_flow arc_size dwell_after_click_ms effects end_handle glide_duration_ms idle_hide_ms session spring start_handle style timing turn_radius
+set_agent_cursor_theme mac,linux reduced_motion session theme_id
+set_config mac,linux capture_mode cursor.badges cursor.float cursor.halo cursor.marks cursor.motion cursor.motion.effects.glow cursor.motion.effects.magnet cursor.motion.effects.ripple cursor.motion.effects.squish cursor.motion.effects.trail cursor.motion.style cursor.motion.timing cursor.rotate fast_path get_window_state.max_depth get_window_state.max_elements max_image_dimension session
+set_value mac,linux delivery_mode element_token pid post_action_wait session ui_tree_revision value window_id
+set_window_frame mac,linux height pid session width window_id x y
+start_recording mac,linux include_accessibility_tree output_dir record_video redact_values session state_timeout_ms
+start_session mac,linux capture_scope cursor_badge cursor_motion cursor_theme session
+stop_recording mac,linux session
+type_text mac,linux coordinate_frame delay_ms delivery_mode element_token literal locked_input pid post_action_wait scope session target text ui_tree_revision window_id x y
+verify_state mac,linux expect include_screenshot pid session stable_samples timeout_ms window_id
+zoom mac,linux pid session window_id x1 x2 y1 y2

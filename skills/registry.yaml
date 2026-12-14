@@ -70,3 +70,9 @@ research-ppt:
 claude-relay:
   path: skills/claude-relay
   runtimes: [codex]
+
+# Background computer use via cua-driver. `agents` also covers Codex: Codex 0.177.3
+# loads ~/.agents/skills (app-server skills/list, 2026-12-14), so a `codex` link would load it twice.
+cua-computer-use:
+  path: skills/cua-computer-use
+  runtimes: [claude, agents]
