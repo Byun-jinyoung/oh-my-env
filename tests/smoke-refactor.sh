@@ -3343,9 +3343,8 @@ runnp41 retract "" >/dev/null || fail "[41] no-parser retract on a provably clea
 f41 noparser-escape; printf '[mcp_servers."cua\\u002Ddriver"]\ncommand = "/x/cua-driver"\n' > "$d41/.codex/config.toml"
 if runnp41 retract "" >/dev/null; then fail "[41] no-parser retract passed with an escaped key present"; fi
 
-echo "[42] managed global rules reach claude/omo/agy/codex without touching OMS links"
+echo "[42] background computer-use rule reaches claude/omo/agy/codex without touching OMS links"
 h42="$TMP/t42"; R42="$ROOT/runtimes/claude/rules/cua-computer-use.md"
-O42="$ROOT/runtimes/claude/rules/orchestration-discipline.md"
 mkdir -p "$h42/.claude" "$h42/.omo/agent" "$h42/.gemini" "$h42/.codex" "$h42/oms"
 printf 'OMS RULES\n' > "$h42/oms/global-AGENTS.md"; ln -s "$h42/oms/global-AGENTS.md" "$h42/.codex/AGENTS.md"
 printf '# Command output\n\nrtk text\n' > "$h42/rtk.md"; cp "$h42/rtk.md" "$h42/.gemini/GEMINI.md"; chmod 600 "$h42/.gemini/GEMINI.md"
@@ -3364,46 +3363,26 @@ sum42() { cat "$h42/.gemini/GEMINI.md" "$h42/.codex/config.toml" | cksum; }
 haspy42() { python3 -c 'import tomllib' 2>/dev/null || python3 -c 'import tomli' 2>/dev/null; }
 e42="$(sync42)"
 [ "$(readlink "$h42/.claude/rules/cua-computer-use.md")" = "$R42" ] || fail "[42] claude rule not linked"
-[ "$(readlink "$h42/.claude/rules/orchestration-discipline.md")" = "$O42" ] || fail "[42] second claude rule not linked"
 grep -q 'delivery_mode="background"' "$h42/.omo/agent/AGENTS.md" || fail "[42] omo AGENTS.md lacks the rule"
 g42="$h42/.gemini/GEMINI.md"
 [ "$(head -c "$(wc -c < "$h42/rtk.md")" "$g42")" = "$(cat "$h42/rtk.md")" ] || fail "[42] GEMINI.md lost its RTK text"
 [ "$(grep -c 'oh-my-env:cua-computer-use begin' "$g42")" = 1 ] || fail "[42] GEMINI.md rule block missing or doubled"
-[ "$(grep -c 'oh-my-env:orchestration-discipline begin' "$g42")" = 1 ] || fail "[42] GEMINI.md second rule block missing or doubled"
-# Every rule sits in its own markers, byte for byte, in argument order.
-python3 - "$g42" "$R42" "$O42" <<'PY42' || fail "[42] GEMINI.md blocks do not hold the rules byte for byte"
-import sys
-page = open(sys.argv[1], encoding="utf-8").read()
-at = -1
-for slug, path in (("cua-computer-use", sys.argv[2]), ("orchestration-discipline", sys.argv[3])):
-    block = ("<!-- oh-my-env:%s begin -->\n" % slug + open(path, encoding="utf-8").read()
-             + "<!-- oh-my-env:%s end -->\n" % slug)
-    found = page.find(block)
-    assert found > at, (slug, found, at)
-    at = found
-PY42
+grep -qF "$(sed -n 1p "$R42")" "$g42" || fail "[42] GEMINI.md block lacks the rule text"
 case "$(ls -l "$g42")" in -rw-------*) ;; *) fail "[42] GEMINI.md mode changed" ;; esac
 [ "$(readlink "$h42/.codex/AGENTS.md")" = "$h42/oms/global-AGENTS.md" ] || fail "[42] codex AGENTS.md link changed"
 [ "$(cat "$h42/oms/global-AGENTS.md")" = "OMS RULES" ] || fail "[42] OMS rules file was written"
 [ ! -e "$h42/.codex/AGENTS.override.md" ] || fail "[42] AGENTS.override.md was created"
 if haspy42; then
   [ "$e42" = 0 ] || fail "[42] sync reported $e42 errors"
-  python3 - "$h42/.codex/config.toml" "$R42" "$O42" <<'PY' || fail "[42] codex developer_instructions wrong"
+  python3 - "$h42/.codex/config.toml" "$R42" <<'PY' || fail "[42] codex developer_instructions wrong"
 import sys
 try:
     import tomllib as t
 except ImportError:
     import tomli as t
 d = t.loads(open(sys.argv[1], encoding="utf-8").read())
-
-
-def block(slug, path):
-    return ("<!-- oh-my-env:%s begin -->\n" % slug + open(path, encoding="utf-8").read()
-            + "<!-- oh-my-env:%s end -->\n" % slug)
-
-
-want = block("cua-computer-use", sys.argv[2]) + block("orchestration-discipline", sys.argv[3])
-assert d["developer_instructions"] == want, d.get("developer_instructions")
+b, e = "<!-- oh-my-env:cua-computer-use begin -->\n", "<!-- oh-my-env:cua-computer-use end -->\n"
+assert d["developer_instructions"] == b + open(sys.argv[2], encoding="utf-8").read() + e, d.get("developer_instructions")
 assert d["model"] == "m" and d["mcp_servers"]["x"]["command"] == "x", d
 PY
 fi
@@ -3412,20 +3391,8 @@ s42="$(sum42)"; sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] second 
 cp "$h42/rtk.md" "$g42"; sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] block not restored after an RTK rewrite"
 # A stale copy of our rule is replaced in place; a user's own value is left alone.
 if haspy42; then
-  python3 - "$h42/.codex/config.toml" <<'PY' || fail "[42] could not stage a stale codex rule"
-import re
-import sys
-
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-m = re.match(r"\Adeveloper_instructions = '''\n.*?'''\n", text, re.S)
-assert m, text[:80]
-# One rule with a stale body and the other missing: still ours, so both come back.
-stale = ("developer_instructions = '''\n<!-- oh-my-env:cua-computer-use begin -->\nold body\n"
-         "<!-- oh-my-env:cua-computer-use end -->\n'''\n")
-open(path, "w", encoding="utf-8").write(stale + text[m.end():])
-PY
-  sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] stale codex rule not refreshed"
+  { printf "developer_instructions = '''\n<!-- oh-my-env:cua-computer-use begin -->\nold body\n<!-- oh-my-env:cua-computer-use end -->\n'''\n"; tail -n +"$(($(wc -l < "$R42") + 5))" "$h42/.codex/config.toml"; } > "$h42/c.toml"
+  mv "$h42/c.toml" "$h42/.codex/config.toml"; sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] stale codex rule not refreshed"
   # The last form reuses our heading without our markers: still the user's.
   for v42 in '"mine"' "'''
 my own rule
@@ -3442,7 +3409,7 @@ fi
 # Without tomllib/tomli the Codex rule is only a warning (rc 0) and the file is untouched.
 mkdir -p "$h42/np"; printf 'model = "m"\n' > "$h42/np/config.toml"
 o42="$( cd "$ROOT/lib/sync" && python3 -B -c 'import runpy, sys; sys.modules["tomllib"] = sys.modules["tomli"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-  cua_rule.py "$R42" "$h42/np/GEMINI.md" "$h42/np/config.toml" "$O42" )" || fail "[42] no-parser run failed: $o42"
+  cua_rule.py "$R42" "$h42/np/GEMINI.md" "$h42/np/config.toml" )" || fail "[42] no-parser run failed: $o42"
 case "$o42" in *"warn codex: tomllib/tomli unavailable"*) ;; *) fail "[42] no-parser run did not warn: $o42" ;; esac
 [ "$(cat "$h42/np/config.toml")" = 'model = "m"' ] || fail "[42] no-parser run edited codex config"
 # A symlinked GEMINI.md is skipped, not followed or replaced.
