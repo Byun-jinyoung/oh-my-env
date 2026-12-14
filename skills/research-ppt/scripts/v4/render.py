@@ -8,7 +8,8 @@ import json
 from html import escape
 from pathlib import Path
 
-from .manifest import KEY_CSS, Deck, Slide, key_spans
+from .manifest import KEY_CSS, Deck, Slide, bullet_parts
+from .mathml import to_mathml
 
 ASSETS = Path(__file__).resolve().parent
 CSP = ("default-src 'none'; script-src 'sha256-{js_hash}'; style-src 'unsafe-inline'; "
@@ -24,6 +25,8 @@ CSP = ("default-src 'none'; script-src 'sha256-{js_hash}'; style-src 'unsafe-inl
 # indefinite, which drops `svg{height:100%}` back to the viewBox ratio and clips the figure.
 # R6 the section number and name share one 9..50px band, the number centred in the slot the
 # separator closes, so the header reads as one line instead of three loose offsets.
+# R-math keeps MathML on the deck's own font stack and at prose size inline, so an equation in a
+# bullet sits on the text baseline instead of jumping to the browser's math-font metrics.
 GEOMETRY_V2 = """
 .section-separator{width:2.4px;height:45px}
 .section-number{left:8px;top:9px;width:46px;height:41px;display:flex;align-items:center;
@@ -37,6 +40,10 @@ min-height:0;gap:32px;align-items:stretch}
 .canvas-zone[data-layout="dense_table"]{flex:0 1 auto}
 .visual-panel{display:flex;flex-direction:column;justify-content:center}
 .prose-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:0 0 auto}
+math{font-family:var(--font-sans);font-size:1em}
+math[display="block"]{display:block;font-size:26px;margin:8px auto;text-align:center}
+.math-block{display:flex;flex-direction:column;justify-content:center;gap:8px}
+.math-caption{margin:0;text-align:center;font-size:var(--font-size-chart-label)}
 @media print{.slide{display:flex}}
 """
 
@@ -58,10 +65,15 @@ def _fill_values(fragment: str, deck: Deck) -> str:
 
 
 def _bullet(text: str, key_bold: bool) -> str:
-    """Escape every segment; only /2 decks wrap key spans, in a fixed attribute-free-of-input tag."""
+    """Escape every segment; only /2 decks wrap key spans and convert `$...$` TeX to MathML.
+
+    Both wrappers are fixed tags whose attributes never come from the manifest.
+    """
     if not key_bold:
         return escape(text)
-    return "".join(f'<strong class="key">{escape(p)}</strong>' if key else escape(p) for p, key in key_spans(text))
+    parts = {"key": lambda p: f'<strong class="key">{escape(p)}</strong>',
+             "math": to_mathml, "text": escape}
+    return "".join(parts[kind](payload) for kind, payload in bullet_parts(text, True))
 
 
 def _section(slide: Slide, deck: Deck, page: int, active: bool) -> str:

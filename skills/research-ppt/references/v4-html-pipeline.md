@@ -27,11 +27,23 @@ Write `<out>` under the task workspace (`$TMPDIR`), never inside the vault or un
 | `prototype` | optional slide id for the a2 stage |
 
 - Layouts and canvas slots: `wide` 1, `split` 2, `split_60_40` 2, `stack` 2, `dense_table` 1 (table only), `algo_grid` 2.
-- Canvas items: `{"kind": "svg", "path": ...}`, `{"kind": "html", "html": ...}`, or `{"kind": "table", "columns": [...], "rows": [...]}` where a cell `{"value": key}` shows a computed value.
+- Canvas items: `{"kind": "svg", "path": ...}`, `{"kind": "html", "html": ...}`, or `{"kind": "table", "columns": [...], "rows": [...]}` where a cell `{"value": key}` shows a computed value. `research-ppt-v4/2` adds `{"kind": "math", "tex": ..., "caption": ...}` for a display equation.
 - A number on a slide is written as `<span data-value="key"></span>` (or a table value cell) and is filled from the source; never type the number into the snippet.
 - Snippets are parsed (entities decoded) and rejected for blocked tags (`script`, `style`, `iframe`, `object`, `embed`, `link`, `meta`, `base`, `form`, `foreignObject`), any `on*` handler or `style` attribute, `javascript:`/`vbscript:`/`data:` values, URL attributes (`href`, `xlink:href`, `src`, ...) that are not a local `#fragment`, `url()` that is not `url(#...)`, plain-text network URLs and `@import`. The same parser check runs on the rendered slides (`inert` gate).
 - `bullets`: 1-4 complete English sentences, shown below the figure in Light weight. `notes_ko`: Korean speaker notes, shown only in the Notes drawer.
 - Key-phrase bold (`research-ppt-v4/2` only): mark a key phrase in a bullet as `**phrase**`. Per bullet at most 2 spans of 1-6 words each, and bold words fewer than half the bullet's words; at most 4 spans per slide. Markers must pair, must not nest, pad or be empty, must not touch a letter, digit or `_` outside the span, and two spans need words between them. Nothing may nest inside a rendered key span, and the token gate also reads each bullet and title without the tag breaks. The span renders as `<strong class="key">` (Helvetica Neue Bold over the Light body); titles, notes and canvas snippets stay bold-free. A `/1` manifest renders `**` literally and its output bytes are unchanged.
+
+## TeX math (`research-ppt-v4/2` only, R-math)
+
+Every equation, symbol, Greek letter, operator, subscript and superscript is authored in TeX. Unicode approximations (`λ`, `≤`, `₀`, `²`, the angstrom sign U+212B) and plain-text math (`lambda_I`, `10^-6`, `x0-hat`, `->`, `B=32`, `O*`) fail the `R-math` gate wherever a slide shows them, SVG `<text>` included. Unit symbols are typography, not mathematics: `Å` (U+00C5), `%` and `°` stay plain text.
+
+- Inline `$...$` is allowed in bullets and in table headers and cells; `\$` is a literal dollar. Titles and `section.name` must stay plain prose, because the Stage 2 PPTX bridge fills those placeholders as plain text. Display math is the `{"kind": "math"}` canvas item, not `$$...$$`.
+- `scripts/v4/mathml.py` converts TeX offline with the standard library alone: Greek macros, `_`/`^` (braced or single, combined through `msubsup`), `\frac`, `\sqrt`, `\hat`, `\bar`, `\tilde`, `\vec`, `\text{...}`, `\mathrm{...}`, `\,`/`\;`, `\le \ge \ne \approx \times \div \pm \to \leftarrow \cdot \propto \sim \infty \sum \prod \int \partial \nabla \ast \langle \rangle`, `\left`/`\right`, `\|`, `\AA`, `\%`, digits, letters and ASCII operators. Anything else — `\mathbf`, `\boldsymbol`, an unknown macro, an unclosed brace, a dangling `_` — raises and the build stops. The subset sits inside what `latex2mathml` accepts, because the Stage 2 PPTX route converts the same TeX string with latex2mathml and Word's `mathml2omml.xsl`; a test asserts both take the whole corpus.
+- The output carries only `math, mrow, mi, mn, mo, msub, msup, msubsup, mover, munder, mfrac, msqrt, mtext, mspace` with only `display`, `accent`, `mathvariant="normal"` and `width`. Hand-written `<math` in an HTML snippet or an SVG file is refused, so the allowlist is a property of this converter's output and `R-math` re-checks every rendered subtree.
+- Bold and math stay disjoint: a `**` pair that straddles a math span leaves an unpaired marker and is refused, and `**` inside `$...$` is refused too. Each math span counts as one word for the key-span caps and for the complete-sentence rule, so an equation mid-sentence reads as prose.
+- `R-face` skips text inside `<math>`: once `\lambda_I` and `x_0` are MathML they are not snake_case code tokens. Written as prose they still fail both `R-face` and `R-math`. `\text{...}` is the exception: `<mtext>` is literal prose, so `R-face` and `R-math` read it like any other visible text and `$\text{CR-1584}$` fails. A `<math>` inside a key span is itself an `R-bold` violation, because the caps cannot see the words it hides.
+- The exemption belongs to `/2` alone. A `/1` deck has no math path, so `verify` judges any `<math>` there as ordinary markup and its text as ordinary prose — the subtree is a hole in no gate.
+- For a `/2` deck the receipt adds `equations`: one `{id, slide, tex_sha256}` per TeX string, canvas before prose, so Stage 2 can prove it rendered the same source.
 
 ## Adaptive spatial harmony (`research-ppt-v4/2` only, R1-R5)
 
@@ -63,7 +75,8 @@ The gate also measures **ink**, not just boxes: for an SVG it takes `getBBox()` 
 | `R-size` | tokens below body 17.33 px, chart label 14.67 px, dense table 15 px; any text below 14.67 px |
 | `R-bold` | `<b>`, `<strong>`, weight 600+; in a `/2` deck only a `<strong class="key">` directly in a bullet within the caps above, and the one rule `.prose-zone li strong.key{font-weight:700}` |
 | `R-box` | card/callout/box classes, inline borders or backgrounds, filled and outlined SVG rects, box-shadow |
-| `R-face` | paths, commit hashes, ticket ids and code tokens in visible slide text (notes and provenance excluded) |
+| `R-face` | paths, commit hashes, ticket ids and code tokens in visible slide text (notes, provenance and rendered `<math>` excluded) |
+| `R-math` | `/2` only: Unicode or plain-text math in visible slide text, and any MathML tag or attribute outside the allowlist |
 | `offline` | any network URL in the output |
 | `inert` | handlers, executable or external URLs, or blocked tags inside the slide stage |
 | `parity` | `#deck-computed-values` or a DOM value that differs from the value recomputed from the SHA-checked source; rendered slide ids or order that differ from the stage's slides; a key or hook count that differs from what those slides expect, including a value missing from both |
@@ -76,5 +89,5 @@ Slide CSS comes only from `scripts/v4/shell.css` (plus the key-span rule and the
 
 ## Verification
 
-- `python3 -B -m unittest discover -s tests -p 'test_v4.py' -v` covers the six layouts, manifest boundaries, every R-* rule (pass and fail), parity tampering (including a value dropped from both island and DOM), active-content payloads on input and output, the CSP hash, every wrong JSON type at every manifest node, omitted slides, stage approval, preserved outputs on a rejected rebuild or a failed publish, determinism, the `/1` golden bytes, and the R1-R5 geometry gate (unit cases plus one real headless run over `split`, `stack`, `dense_table` and `wide` with 1-4 bullets).
+- `python3 -B -m unittest discover -s tests -p 'test_v4.py' -v` covers the six layouts, manifest boundaries, every R-* rule (pass and fail), parity tampering (including a value dropped from both island and DOM), active-content payloads on input and output, the CSP hash, every wrong JSON type at every manifest node, omitted slides, stage approval, preserved outputs on a rejected rebuild or a failed publish, determinism, the `/1` golden bytes, the R1-R5 geometry gate (unit cases plus one real headless run over `split`, `stack`, `dense_table` and `wide` with 1-4 bullets), and R-math (the TeX subset and its refusals, inline and display math through every gate, bold-math disjointness, the Unicode and plain-text bans against a false-positive corpus, tampered MathML, the equation digests, and one real headless run of a deck carrying inline and display math).
 - Open the deck in a real browser before delivery (`--browser-check`, or a manual look at desktop and 375 px widths); a static pass is not an observation.

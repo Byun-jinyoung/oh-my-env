@@ -281,6 +281,10 @@ def build(args: argparse.Namespace) -> None:
         slides = deck.slides
     document, checks = _render_checked(deck, slides)
     receipt.update(slides=[s.id for s in slides], output_sha256=sha256_bytes(document), checks=checks)
+    if deck.key_bold:
+        # The TeX string is the single source for Stage 2 PPTX; the digest lets it prove a 1:1 match.
+        receipt["equations"] = [{"id": eid, "slide": s.id, "tex_sha256": sha256_bytes(tex.encode("utf-8"))}
+                                for s in slides for eid, tex in s.equations]
     _write(args.out_dir, document, receipt, args.browser_check, len(slides), deck.key_bold)
 
 

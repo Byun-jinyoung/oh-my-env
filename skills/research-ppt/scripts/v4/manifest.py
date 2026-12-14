@@ -14,20 +14,26 @@ from html import escape
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
+from .mathml import TexError, inline_html, math_segments, tex_spans, to_mathml
+
 SCHEMA = "research-ppt-v4/1"
-# /2 adds **key phrase** bold in bullets; /1 decks render byte-identically and stay bold-free.
+# /2 adds **key phrase** bold in bullets and $...$ TeX math; /1 renders byte-identically without both.
 SCHEMA_KEY_BOLD = "research-ppt-v4/2"
 SCHEMAS = (SCHEMA, SCHEMA_KEY_BOLD)
 KEY_CSS = ".prose-zone li strong.key{font-weight:700}"
 MAX_KEY_SPANS_BULLET, MAX_KEY_WORDS, MAX_KEY_SPANS_SLIDE = 2, 6, 4
 LAYOUT_SLOTS = {"wide": 1, "split": 2, "split_60_40": 2, "stack": 2, "dense_table": 1, "algo_grid": 2}
 CANVAS_KINDS = ("svg", "html", "table")
+MATH_KIND = "math"  # /2 only: a display equation authored as TeX
+# The sentence and key-span rules read a bullet with each math span standing in as one word.
+MATH_WORD = "X"
 ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 HANGUL_RE = re.compile(r"[가-힣]")
 SENTENCE_RE = re.compile(r"^[A-Z0-9\"'(].*[.!?]$", re.S)
 VALUE_HOOK_RE = re.compile(r'<span data-value="([^"]+)">\s*</span>')
 # Network URLs written as plain text; tags, handlers and attribute URLs are judged by active_content().
 UNSAFE_SNIPPET_RE = re.compile(r"https?://(?!www\.w3\.org/)|@import", re.I)
+HAND_MATHML_RE = re.compile(r"<\s*math\b", re.I)
 MAX_BULLETS = 4
 BLOCKED_TAGS = {"script", "style", "iframe", "object", "embed", "link", "meta", "base", "form", "foreignobject"}
 BLOCKED_SCHEMES = ("javascript:", "vbscript:", "data:")
@@ -61,6 +67,7 @@ class Slide:
     bullets: tuple[str, ...]
     notes_ko: str
     value_keys: tuple[str, ...]
+    equations: tuple[tuple[str, str], ...] = ()  # /2 only: (equation id, TeX) in document order
 
 
 @dataclass(frozen=True)
@@ -149,6 +156,9 @@ def _check_snippet(text: str, label: str) -> str:
     if found or UNSAFE_SNIPPET_RE.search(text):
         detail = ", ".join(found) or "network URL or CSS import"
         raise ManifestError(f"{label}: snippet contains active content: {detail}")
+    # All MathML must come from mathml.to_mathml, so the tag allowlist is a property of our output.
+    if HAND_MATHML_RE.search(text):
+        raise ManifestError(f"{label}: hand-written MathML; author the equation as TeX instead")
     return text
 
 
@@ -158,11 +168,11 @@ def _mapping(value: object, label: str) -> dict:
     return value
 
 
-def _table(spec: dict, label: str) -> str:
+def _table(spec: dict, label: str, key_bold: bool) -> str:
     columns, rows = spec.get("columns"), spec.get("rows")
     if not isinstance(columns, list) or not columns or not isinstance(rows, list) or not rows:
         raise ManifestError(f"{label}: table needs non-empty columns and rows")
-    head = "".join(f"<th>{escape(str(c))}</th>" for c in columns)
+    head = "".join(f"<th>{_inline(str(c), key_bold, label)}</th>" for c in columns)
     body = []
     for r, row in enumerate(rows):
         if not isinstance(row, list) or len(row) != len(columns):
@@ -172,19 +182,46 @@ def _table(spec: dict, label: str) -> str:
             if isinstance(cell, dict) and set(cell) == {"value"}:
                 cells.append(f'<td class="num"><span data-value="{escape(str(cell["value"]))}"></span></td>')
             elif isinstance(cell, (str, int, float)) and not isinstance(cell, bool):
-                cells.append(f"<td>{escape(str(cell))}</td>")
+                cells.append(f"<td>{_inline(str(cell), key_bold, label)}</td>")
             else:
                 raise ManifestError(f"{label}: table cell must be text, a number or {{'value': key}}")
         body.append(f"<tr>{''.join(cells)}</tr>")
     return f'<table class="visual-table"><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table>'
 
 
-def _canvas_item(item: object, base: Path, label: str) -> str:
-    if not isinstance(item, dict) or item.get("kind") not in CANVAS_KINDS:
+def _inline(text: str, key_bold: bool, label: str) -> str:
+    """Escaped prose with `$...$` rendered as MathML (/2 only); a bad span is a manifest error."""
+    try:
+        return inline_html(text, key_bold)
+    except TexError as e:
+        raise ManifestError(f"{label}: {e}") from None
+
+
+def _math_item(item: dict, label: str, key_bold: bool) -> str:
+    if not key_bold:
+        raise ManifestError(f"{label}: canvas item kind must be one of {CANVAS_KINDS}")
+    tex = item.get("tex")
+    if not isinstance(tex, str) or not tex.strip():
+        raise ManifestError(f"{label}: math item needs a non-empty 'tex' string")
+    try:
+        equation = to_mathml(tex, display=True)
+    except TexError as e:
+        raise ManifestError(f"{label}: {e}") from None
+    caption = item.get("caption", "")
+    if not isinstance(caption, str):
+        raise ManifestError(f"{label}: math caption must be a string")
+    shown = f'<p class="math-caption">{_inline(caption, True, label)}</p>' if caption.strip() else ""
+    return f'<div class="math-block">{equation}{shown}</div>'
+
+
+def _canvas_item(item: object, base: Path, label: str, key_bold: bool = False) -> str:
+    if not isinstance(item, dict) or item.get("kind") not in CANVAS_KINDS + (MATH_KIND,):
         raise ManifestError(f"{label}: canvas item kind must be one of {CANVAS_KINDS}")
     kind = item["kind"]
+    if kind == MATH_KIND:
+        return _math_item(item, label, key_bold)
     if kind == "table":
-        return _table(item, label)
+        return _table(item, label, key_bold)
     if kind == "html":
         if not isinstance(item.get("html"), str) or not item["html"].strip():
             raise ManifestError(f"{label}: html item needs a non-empty 'html' string")
@@ -218,6 +255,28 @@ def key_spans(bullet: str) -> list[tuple[str, bool]]:
     return [(p, i % 2 == 1) for i, p in enumerate(parts) if p]
 
 
+def bullet_parts(bullet: str, key_bold: bool) -> list[tuple[str, str]]:
+    """Split a /2 bullet into ('text'|'key'|'math', payload) parts in order.
+
+    Math is taken out first, so a `**` pair that straddles a math span leaves an unpaired marker
+    in one of the prose segments and `key_spans` refuses it: bold and math stay disjoint.
+    """
+    if not key_bold:
+        return [("text", bullet)]
+    parts: list[tuple[str, str]] = []
+    for segment, is_math in math_segments(bullet):
+        if is_math:
+            parts.append(("math", segment))
+        else:
+            parts += [("key" if key else "text", p) for p, key in key_spans(segment)]
+    return parts
+
+
+def bullet_prose(parts: list[tuple[str, str]]) -> str:
+    """The bullet as the sentence and word-count rules read it: each math span is one word."""
+    return "".join(MATH_WORD if kind == "math" else text for kind, text in parts)
+
+
 def key_bold_problems(words: int, spans: list[int]) -> list[str]:
     """Per-bullet caps on key spans, given the bullet's word count and each span's word count."""
     problems = []
@@ -233,6 +292,26 @@ def _text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ManifestError(f"{label}: must be a non-empty string")
     return value.strip()
+
+
+def _equations(sid: str, slide: dict, key_bold: bool) -> tuple[tuple[str, str], ...]:
+    """Every TeX string on the slide, canvas before prose, so Stage 2 can match the same SSOT.
+
+    Called only after the slide validated, so no span here can still be malformed.
+    """
+    if not key_bold:
+        return ()
+    found: list[str] = []
+    for item in slide.get("canvas", []):
+        if item.get("kind") == MATH_KIND:
+            found.append(str(item["tex"]))
+            found += tex_spans(str(item.get("caption", "")))
+        elif item.get("kind") == "table":
+            cells = list(item.get("columns") or [])
+            cells += [c for row in item.get("rows") or [] if isinstance(row, list) for c in row]
+            found += [t for c in cells if isinstance(c, str) for t in tex_spans(c)]
+    found += [t for b in slide.get("bullets", []) for t in tex_spans(b.strip())]
+    return tuple((f"{sid}-eq{n}", tex) for n, tex in enumerate(found, 1))
 
 
 def load_manifest(path: Path | str) -> Deck:
@@ -301,7 +380,9 @@ def load_manifest(path: Path | str) -> Deck:
         canvas = s.get("canvas")
         if not isinstance(canvas, list) or len(canvas) != LAYOUT_SLOTS[layout]:
             raise ManifestError(f"{label}: layout {layout} needs exactly {LAYOUT_SLOTS[layout]} canvas item(s)")
-        fragments = tuple(_canvas_item(item, base, f"{label}.canvas[{j}]") for j, item in enumerate(canvas))
+        key_bold = schema == SCHEMA_KEY_BOLD
+        fragments = tuple(_canvas_item(item, base, f"{label}.canvas[{j}]", key_bold)
+                          for j, item in enumerate(canvas))
         if layout == "dense_table" and canvas[0]["kind"] != "table":
             raise ManifestError(f"{label}: dense_table needs a table canvas item")
         keys = tuple(sorted({k for f in fragments for k in VALUE_HOOK_RE.findall(f)}))
@@ -314,13 +395,15 @@ def load_manifest(path: Path | str) -> Deck:
         slide_spans = 0
         for b in bullets:
             plain = b
-            if schema == SCHEMA_KEY_BOLD and isinstance(b, str):
+            if key_bold and isinstance(b, str):
                 try:
-                    segs = key_spans(b.strip())
-                except ValueError as e:
+                    parts = bullet_parts(b.strip(), True)
+                    for tex in (t for kind, t in parts if kind == "math"):
+                        to_mathml(tex)
+                except (ValueError, TexError) as e:
                     raise ManifestError(f"{label}: {e} in bullet {b!r}") from None
-                plain = "".join(p for p, _ in segs)
-                spans = [len(p.split()) for p, key in segs if key]
+                plain = bullet_prose(parts)
+                spans = [len(p.split()) for kind, p in parts if kind == "key"]
                 problems = key_bold_problems(len(plain.split()), spans) if spans else []
                 if problems:
                     raise ManifestError(f"{label}: {'; '.join(problems)} in bullet {b!r}")
@@ -333,10 +416,17 @@ def load_manifest(path: Path | str) -> Deck:
         if not HANGUL_RE.search(notes):
             raise ManifestError(f"{label}: notes_ko must be written in Korean")
         section = _mapping(s.get("section", {}), f"{label}.section")
+        title = _text(s.get("title"), f"{label}.title")
+        if key_bold:
+            # The Stage 2 PPTX bridge fills title and section placeholders as plain text.
+            for field, text in (("title", title), ("section.name", str(section.get("name", "")))):
+                if "$" in text:
+                    raise ManifestError(f"{label}.{field}: must stay plain prose, with no TeX math")
         slides.append(Slide(
-            id=sid, title=_text(s.get("title"), f"{label}.title"), layout=layout,
+            id=sid, title=title, layout=layout,
             section_number=str(section.get("number", "")), section_name=str(section.get("name", "")),
-            canvas=fragments, bullets=tuple(b.strip() for b in bullets), notes_ko=notes, value_keys=keys))
+            canvas=fragments, bullets=tuple(b.strip() for b in bullets), notes_ko=notes, value_keys=keys,
+            equations=_equations(sid, s, key_bold)))
 
     prototype = str(data.get("prototype", slides[0].id))
     if prototype not in seen:

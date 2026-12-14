@@ -8,10 +8,13 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
-from .manifest import (KEY_CSS, MAX_BULLETS, MAX_KEY_SPANS_SLIDE, VALUE_HOOK_RE, Deck, active_content,
-                       key_bold_problems)
+from .manifest import (KEY_CSS, MATH_WORD, MAX_BULLETS, MAX_KEY_SPANS_SLIDE, VALUE_HOOK_RE, Deck,
+                       active_content, key_bold_problems)
+from .mathml import ALLOWED_ATTRS, ALLOWED_TAGS, ATTR_VALUES
 
 RULES = ("R-font", "R-header", "R-size", "R-bold", "R-box", "R-face")
+# /2 only, so a /1 receipt keeps its exact six rules and verdict.
+RULES_KEY_BOLD = RULES + ("R-math",)
 STAGE_RE = re.compile(r'<div id="stage-scaler">(.*)</div></main>', re.S)
 FLOORS = {"--font-size-body": 17.33, "--font-size-chart-label": 14.67, "--font-size-dense": 15.0}
 MIN_TEXT_PX = 14.67
@@ -24,6 +27,22 @@ FACE_PATTERNS = (
     ("hash", re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")),
     ("ticket id", re.compile(r"\b[A-Z]{1,5}-\d{2,}\b|\bseq\s+\d+\b")),
     ("code token", re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b\w+\.(?:py|json|md|csv|ya?ml|ipynb|sh|js)\b")),
+)
+# R-math: what may not appear in visible slide text once every equation is authored as TeX.
+# The ranges deliberately exclude the dashes (U+2013/U+2014), the degree sign and U+00C5, which
+# are punctuation and unit symbols rather than mathematics; U+212B is banned because it is a
+# second spelling of U+00C5 that NFC folds away.
+MATH_PATTERNS = (
+    ("Greek letter", re.compile(r"[Ͱ-Ͽἀ-῿]")),
+    ("Unicode sub/superscript", re.compile(r"[²³¹⁰-₟]")),
+    ("math operator", re.compile(r"[←-⇿∀-⋿′-‴×÷±−]")),
+    ("angstrom sign", re.compile("Å")),
+    ("plain-text subscript", re.compile(r"[A-Za-z]_[A-Za-z0-9]")),
+    ("plain-text superscript", re.compile(r"\^")),
+    ("plain-text accent", re.compile(r"[A-Za-z0-9]-(?:hat|bar|tilde|star|prime)\b")),
+    ("ASCII arrow", re.compile(r"->")),
+    ("plain-text equation", re.compile(r"\b[A-Za-z]\s*=\s*-?\d")),
+    ("plain-text star", re.compile(r"\b[A-Za-z]\*")),
 )
 # Output-side URL gate; manifest.UNSAFE_SNIPPET_RE screens inputs, active_content() covers both.
 NETWORK_RE = re.compile(r"""(?:\b(?:src|href|xlink:href|action|poster)\s*=\s*["']?\s*(?:https?:)?//)"""
@@ -45,13 +64,17 @@ class SlideScan:
     bullets: list = field(default_factory=list)
     tags: list = field(default_factory=list)  # (tag, attrs dict); a /2 key span is tagged "strong.key"
     keys: list = field(default_factory=list)  # [bullet index, text parts, start, end] per key span
+    math: list = field(default_factory=list)  # (tag, attrs dict) for every element inside a <math>
+    math_text: list = field(default_factory=list)  # <mtext> runs: literal prose, so R-face/R-math judge it
 
 
 class _Scanner(HTMLParser):
     """Collect per-slide visible text, title, bullets and tag attributes."""
 
-    def __init__(self):
+    def __init__(self, key_bold: bool = False):
         super().__init__(convert_charrefs=True)
+        # Only a /2 deck may carry MathML, so only there is <math> routed away from the prose rules.
+        self.key_bold = key_bold
         self.slides: list[SlideScan] = []
         self.stack: list[tuple[str, set]] = []
         self.styles: list[str] = []
@@ -61,6 +84,9 @@ class _Scanner(HTMLParser):
 
     def _in_key(self) -> bool:
         return any(t == "strong" and c == {"key"} for t, c in self.stack)
+
+    def _in_math(self) -> bool:
+        return any(t == "math" for t, _ in self.stack)
 
     def _bullet_len(self) -> int:
         return len("".join(self.slides[-1].bullets[-1])) if self.slides and self.slides[-1].bullets else 0
@@ -77,8 +103,18 @@ class _Scanner(HTMLParser):
         name = "key-child" if self._in_key() else "strong.key" if key else tag
         if key:
             self.slides[-1].keys.append([len(self.slides[-1].bullets) - 1, [], self._bullet_len(), None])
+        outer_math = tag == "math" and not self._in_math()
         if self.slides and (new_slide or self._in("slide")):
-            self.slides[-1].tags.append((name, a))
+            # MathML goes to its own list: R-math judges it, and the prose rules never see it.
+            if self.key_bold and (tag == "math" or self._in_math()):
+                self.slides[-1].math.append((tag, a))
+                if outer_math and self._in_key():
+                    self.slides[-1].tags.append(("key-child", a))
+            else:
+                self.slides[-1].tags.append((name, a))
+        # bullet_prose() counts an equation as one word, so the scan must see the same placeholder.
+        if outer_math and self.key_bold and self._in("prose-zone") and self.slides and self.slides[-1].bullets:
+            self.slides[-1].bullets[-1].append(MATH_WORD)
         if tag not in VOID:
             self.stack.append((tag, classes))
         if tag == "li" and self._in("prose-zone") and self.slides:
@@ -87,7 +123,12 @@ class _Scanner(HTMLParser):
     def handle_startendtag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
         if self.slides and self._in("slide"):
-            self.slides[-1].tags.append(("key-child" if self._in_key() else tag, a))
+            if self.key_bold and (tag == "math" or self._in_math()):
+                self.slides[-1].math.append((tag, a))
+                if tag == "math" and self._in_key():
+                    self.slides[-1].tags.append(("key-child", a))
+            else:
+                self.slides[-1].tags.append(("key-child" if self._in_key() else tag, a))
 
     def handle_endtag(self, tag):
         for i in range(len(self.stack) - 1, -1, -1):
@@ -105,6 +146,12 @@ class _Scanner(HTMLParser):
             return
         if not self.slides or not self._in("slide") or "script" in tags or self._in("speaker-notes"):
             return
+        # Rendered math is authored TeX, so it is neither prose to lint nor a code token to flag --
+        # except <mtext>, which is literal prose and would otherwise smuggle code faces past R-face.
+        if self.key_bold and self._in_math():
+            if "mtext" in tags:
+                self.slides[-1].math_text.append(data)
+            return
         slide = self.slides[-1]
         slide.text.append(data)
         if self._in("slide-title"):
@@ -115,8 +162,8 @@ class _Scanner(HTMLParser):
                 slide.keys[-1][1].append(data)
 
 
-def scan(document: str) -> _Scanner:
-    scanner = _Scanner()
+def scan(document: str, key_bold: bool = False) -> _Scanner:
+    scanner = _Scanner(key_bold)
     scanner.feed(document)
     scanner.close()
     return scanner
@@ -189,6 +236,27 @@ def _key_rules(s: SlideScan, bullets: list[str]) -> list[Violation]:
     return found
 
 
+def _math_rules(s: SlideScan) -> list[Violation]:
+    """R-math: every <math> subtree is allowlisted markup, and no math survives as plain text."""
+    found = []
+    for tag, a in s.math:
+        if tag not in ALLOWED_TAGS:
+            found.append(Violation("R-math", s.id, f"MathML tag <{tag}>"))
+        extra = sorted(set(a) - ALLOWED_ATTRS.get(tag, set()))
+        if extra:
+            found.append(Violation("R-math", s.id, f"<{tag}> attribute(s) {extra}"))
+        for name, value in sorted(a.items()):
+            if name in ATTR_VALUES and value not in ATTR_VALUES[name]:
+                found.append(Violation("R-math", s.id, f"<{tag} {name}={value!r}>"))
+    visible = " ".join(" ".join(s.text).split())
+    texts = [visible, "".join(s.title), "".join(s.math_text)] + ["".join(b) for b in s.bullets]
+    for label, pattern in MATH_PATTERNS:
+        m = next((m for m in map(pattern.search, texts) if m), None)
+        if m:
+            found.append(Violation("R-math", s.id, f"{label} outside TeX: {m.group(0)!r}"))
+    return found
+
+
 def _slide_rules(s: SlideScan, key_bold: bool = False) -> list[Violation]:
     found = []
     title = "".join(s.title).strip()
@@ -221,10 +289,10 @@ def _slide_rules(s: SlideScan, key_bold: bool = False) -> list[Violation]:
                 a.get("fill", "#000").lower() not in LIGHT_FILLS:
             found.append(Violation("R-box", s.id, "filled and outlined <rect> card"))
     if key_bold:
-        found += _key_rules(s, bullets)
+        found += _key_rules(s, bullets) + _math_rules(s)
     visible = " ".join(" ".join(s.text).split())
     # Inline tags split text nodes; a bullet or title read unsplit catches "CR-<strong>1584</strong>".
-    texts = [visible, "".join(s.title)] + ["".join(b) for b in s.bullets]
+    texts = [visible, "".join(s.title), "".join(s.math_text)] + ["".join(b) for b in s.bullets]
     for label, pattern in FACE_PATTERNS:
         m = next((m for m in map(pattern.search, texts) if m), None)
         if m:
@@ -238,7 +306,7 @@ def lint(document: str, key_bold: bool = False) -> list[Violation]:
     `key_bold` (a /2 deck) admits bounded <strong class="key"> spans in bullets; the default is the
     strict /1 contract with no bold at all.
     """
-    scanner = scan(document)
+    scanner = scan(document, key_bold)
     found = _css_rules("\n".join(scanner.styles), key_bold)
     if not scanner.slides:
         found.append(Violation("R-header", "deck", "no slides"))
@@ -315,7 +383,8 @@ def check_all(document: str, deck: Deck, slides: tuple) -> tuple[dict, list[str]
     violations = lint(document, deck.key_bold)
     nets = network_urls(document)
     par = parity(document, deck, slides)
-    checks = {rule: "FAIL" if any(v.rule == rule for v in violations) else "PASS" for rule in RULES}
+    rules = RULES_KEY_BOLD if deck.key_bold else RULES
+    checks = {rule: "FAIL" if any(v.rule == rule for v in violations) else "PASS" for rule in rules}
     active = active_in_slides(document)
     checks["offline"] = "FAIL" if nets else "PASS"
     checks["inert"] = "FAIL" if active else "PASS"

@@ -17,6 +17,7 @@ import build_v4  # noqa: E402
 import copy  # noqa: E402
 from v4 import verify  # noqa: E402
 from v4.manifest import KEY_CSS, LAYOUT_SLOTS, ManifestError, load_manifest  # noqa: E402
+from v4.mathml import ALLOWED_ATTRS, ALLOWED_TAGS, ATTR_VALUES, TexError, to_mathml  # noqa: E402
 from v4.render import GEOMETRY_V2, render_deck  # noqa: E402
 
 SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" class="condition-chart">'
@@ -676,6 +677,241 @@ class GeometryTests(V4Case):
         for slide, bullets in zip(fx.manifest["slides"], counts):
             slide["bullets"] = bullets
         fx.manifest["slides"][0]["bullets"] = ["The **mean RMSD** rises as repulsion grows across replicas."]
+        deck = load_manifest(fx.write())
+        path = self.root / "deck.html"
+        path.write_text(render_deck(deck, deck.slides), encoding="utf-8")
+        build_v4._browser_check(path, len(deck.slides), geometry=True)  # raises Rejected on any gap
+
+
+class MathTests(V4Case):
+    """research-ppt-v4/2 R-math: offline TeX to MathML, and no math left as plain text."""
+
+    # Every construct the three W2 decks need, so the subset is proven on real content.
+    CORPUS = (
+        r"\lambda_I", r"x_0", r"x_i^2", r"B = 32", r"10^{-6}", r"\tau = 0.5", r"O^*",
+        r"\sum_{i=1}^K c_i", r"\frac{\tau_{\mathrm{rel}} D_{S,k}}{(K-1)u}",
+        r"R_k \le Q_k \le \tau_{\mathrm{rel}}", r"z_i = -(V_i - \bar{V}) / \mathrm{RMS}(V)",
+        r"\mathrm{ESS} \ge 2.5", r"\lambda^*", r"\hat{x}_0", r"\tilde{s}", r"\vec{u}",
+        r"5.0\,\text{\AA}", r"\sqrt{x}", r"\left( a + b \right)", r"B/(2n-B)", r"\|v\|",
+        r"\Delta G \approx 1.5", r"\sigma \times \mu \pm \infty", r"P \to Q \leftarrow R",
+    )
+    MATH_ITEM = {"kind": "math", "tex": r"c_k = \frac{\tau_{\mathrm{rel}} D_{S,k}}{(K-1)u}",
+                 "caption": r"Weight for cohort $k$."}
+
+    def v2(self, svg=None, **overrides) -> Fixture:
+        fx = self.fixture()  # rebuilds fig.svg, so a replacement figure is written after it
+        fx.manifest["schema"] = "research-ppt-v4/2"
+        fx.manifest["slides"][0].update(overrides)
+        fx.write()
+        if svg is not None:
+            (self.deck_dir / "fig.svg").write_text(svg)
+        return fx
+
+    def gates(self, **overrides) -> tuple[dict, list]:
+        deck = load_manifest(self.v2(**overrides).write())
+        return verify.check_all(render_deck(deck, deck.slides), deck, deck.slides)
+
+    def test_subset_converts_and_emits_only_allowlisted_markup(self):
+        for tex in self.CORPUS:
+            with self.subTest(tex=tex):
+                html = to_mathml(tex)
+                self.assertTrue(html.startswith('<math display="inline">'), html)
+                for tag, attrs in re.findall(r"<(\w+)((?:\s+[\w-]+=\"[^\"]*\")*)", html):
+                    self.assertIn(tag, ALLOWED_TAGS)
+                    for name, value in re.findall(r'([\w-]+)="([^"]*)"', attrs):
+                        self.assertIn(name, ALLOWED_ATTRS.get(tag, set()), f"<{tag} {name}>")
+                        self.assertIn(value, ATTR_VALUES[name])
+        self.assertTrue(to_mathml("a", display=True).startswith('<math display="block">'))
+
+    def test_converter_refuses_everything_outside_the_subset(self):
+        for tex in (r"\mathbf{x}", r"\boldsymbol{\mu}", r"\unknown", r"\quad", r"\Alpha",
+                    "x_", "{a", "a}", "x__2", "", "   ", r"a**b**", r"\text{a\b}",
+                    r"\text{<script>}", r"\left\{a\right\}", "x_1_2"):
+            with self.subTest(tex=tex), self.assertRaises(TexError):
+                to_mathml(tex)
+
+    def test_inline_and_display_math_pass_every_gate(self):
+        deck = load_manifest(self.v2(
+            layout="split",
+            canvas=[{"kind": "svg", "path": "fig.svg"}, self.MATH_ITEM],
+            bullets=[r"The penalty $\lambda_I$ sets the **sampled spread** across replicas.",
+                     r"Each draw takes $B = 32$ rows per cohort today."]).write())
+        html = render_deck(deck, deck.slides)
+        checks, problems = verify.check_all(html, deck, deck.slides)
+        self.assertEqual(problems, [])
+        self.assertEqual(checks["R-math"], "PASS")
+        self.assertTrue(all(v == "PASS" for v in checks.values()), checks)
+        self.assertEqual(html.count('<math display="inline">'), 3)  # two bullets and the caption
+        self.assertEqual(html.count('<math display="block">'), 1)
+        self.assertIn('<math display="inline"><mrow><msub><mi>λ</mi><mi>I</mi></msub></mrow></math>', html)
+        self.assertIn('<div class="math-block">', html)
+        # Bold and math coexist in one bullet, each in its own fixed wrapper.
+        self.assertIn('<strong class="key">sampled spread</strong>', html)
+        self.assertEqual([tex for _, tex in deck.slides[0].equations],
+                         [self.MATH_ITEM["tex"], "k", r"\lambda_I", "B = 32"])
+
+    def test_math_is_v2_only(self):
+        fx = self.fixture()
+        fx.manifest["slides"][0]["canvas"] = [dict(self.MATH_ITEM)]
+        with self.assertRaises(ManifestError):
+            load_manifest(fx.write())
+        # A /1 deck keeps the delimiters literal, exactly as it keeps ** literal.
+        deck = load_manifest(self.fixture(bullets=[r"The penalty $\lambda$ sets the spread here."]).write())
+        html = render_deck(deck, deck.slides)
+        self.assertIn(r"<li>The penalty $\lambda$ sets the spread here.</li>", html)
+        self.assertNotIn("<math", html)
+        self.assertEqual(set(verify.check_all(html, deck, deck.slides)[0]) & {"R-math"}, set())
+
+    def test_bold_math_and_delimiters_fail_closed_in_the_manifest(self):
+        for name, over in {
+            "bold wrapping math": {"bullets": [r"The **penalty $\lambda$** sets the spread here."]},
+            "bold inside math": {"bullets": [r"The $a**b**c$ term sets the spread here."]},
+            "unpaired delimiter": {"bullets": [r"The penalty $\lambda sets the spread here."]},
+            "display math in a bullet": {"bullets": [r"The penalty $$\lambda$$ sets the spread here."]},
+            "empty span": {"bullets": [r"The penalty $ $ sets the spread here."]},
+            "bad macro": {"bullets": [r"The penalty $\mathbf{x}$ sets the spread here."]},
+            "math in the title": {"title": r"The penalty $\lambda$ widens the ensemble."},
+            "math in the section name": {"section": {"number": "1", "name": "Method $k$"}},
+            "math in a table cell": {"layout": "dense_table",
+                                     "canvas": [{"kind": "table", "columns": ["Run", "RMSD"],
+                                                 "rows": [[r"Baseline $\mathbf{x}$", {"value": "rmsd_mean"}]]}]},
+            "math item without tex": {"canvas": [{"kind": "math", "tex": "  "}]},
+        }.items():
+            with self.subTest(name=name), self.assertRaises(ManifestError):
+                load_manifest(self.v2(**over).write())
+        # A literal dollar sign is still available, and stays out of the equation list.
+        deck = load_manifest(self.v2(bullets=[r"The budget rose by \$5 per replica here."]).write())
+        self.assertIn("<li>The budget rose by $5 per replica here.</li>", render_deck(deck, deck.slides))
+        self.assertEqual(deck.slides[0].equations, ())
+
+    def test_r_math_rejects_unicode_and_plain_text_math_everywhere(self):
+        cases = (
+            ("Greek letter", {"bullets": ["The spread grows with λ across replicas."]}),
+            ("Unicode sub/superscript", {"bullets": ["The value N₀ stays fixed across replicas."]}),
+            ("math operator", {"bullets": ["The score stays ≤ 0.5 across replicas today."]}),
+            ("angstrom sign", {"bullets": ["The cutoff is 5.0 Å across every replica."]}),
+            ("plain-text subscript", {"bullets": ["The penalty lambda_I sets the spread here."]}),
+            ("plain-text superscript", {"bullets": ["The tolerance is 10^-6 across all replicas."]}),
+            ("plain-text accent", {"bullets": ["The estimate x0-hat stays fixed across replicas."]}),
+            ("ASCII arrow", {"bullets": ["The pipeline runs from A -> B across replicas."]}),
+            ("plain-text equation", {"bullets": ["Each cohort draws B=32 rows per replica today."]}),
+            ("plain-text star", {"bullets": ["The reference scale O* stays fixed across replicas."]}),
+            # A table header and an SVG axis label are visible slide text too.
+            ("Greek letter", {"layout": "dense_table",
+                              "canvas": [{"kind": "table", "columns": ["Run", "λ"],
+                                          "rows": [["Baseline", {"value": "rmsd_mean"}]]}]}),
+            ("plain-text subscript", {"svg": SVG.replace(">RMSD<", ">RMSD lambda_I<")}),
+        )
+        for expected, over in cases:
+            with self.subTest(expected=expected, over=sorted(over)):
+                checks, problems = self.gates(**over)
+                self.assertEqual(checks["R-math"], "FAIL")
+                self.assertTrue(any(expected in p for p in problems), problems)
+
+    def test_r_math_passes_units_identifiers_and_ordinary_prose(self):
+        for bullets in (
+            ["The 3D map used BLOSUM62 with Boltz-2 over 32-NN and 5-NN today."],
+            ["KaiB, RfaH and GlnBP each cover 1,560 rows at 22.8% in Asec here."],
+            ["The 5-NN and 32-NN cohorts both used kNN recall over 1,539 rows."],
+            ["The run reached ARI 0.9106 at 5.0 Å and 20 °C — a clean pass."],
+            [r"The penalty $\lambda_I$ and the draw $B = 32$ stay fixed here."],
+        ):
+            with self.subTest(bullets=bullets):
+                checks, problems = self.gates(bullets=bullets)
+                self.assertEqual(problems, [])
+                self.assertEqual(checks["R-math"], "PASS")
+
+    def test_r_face_ignores_rendered_math_but_r_math_catches_the_prose_form(self):
+        tex = self.gates(bullets=[r"The penalty $\lambda_I$ and $x_0$ stay fixed here."])[0]
+        self.assertEqual((tex["R-face"], tex["R-math"]), ("PASS", "PASS"))
+        prose = self.gates(bullets=["The penalty lambda_I and x_0 stay fixed here."])[0]
+        self.assertEqual((prose["R-face"], prose["R-math"]), ("FAIL", "FAIL"))
+
+    def test_hand_written_mathml_is_refused_in_snippets_and_figures(self):
+        with self.assertRaises(ManifestError):
+            load_manifest(self.v2(canvas=[{"kind": "html", "html": "<div><math><mi>x</mi></math></div>"}]).write())
+        with self.assertRaises(ManifestError):
+            load_manifest(self.v2(svg=SVG.replace("</svg>", "<math><mi>x</mi></math></svg>")).write())
+
+    def test_r_math_rejects_tampered_mathml_in_the_output(self):
+        deck = load_manifest(self.v2(bullets=[r"The penalty $\lambda$ sets the spread here."]).write())
+        html = render_deck(deck, deck.slides)
+        mi = "<mi>λ</mi>"
+        self.assertIn(mi, html)
+        for name, swap in {"disallowed tag": '<mglyph src="x"/>' + mi,
+                           "style attribute": '<mi style="font-weight:700">λ</mi>',
+                           "bold mathvariant": '<mi mathvariant="bold">λ</mi>',
+                           "url attribute": '<mi href="javascript:x">λ</mi>'}.items():
+            with self.subTest(name=name):
+                self.assertIn("R-math", {v.rule for v in verify.lint(html.replace(mi, swap), key_bold=True)})
+
+    def test_math_cannot_smuggle_bold_or_code_faces_past_the_prose_rules(self):
+        """A <math> subtree is exempt from the prose rules, so it must not be able to carry them."""
+        deck = load_manifest(self.v2(bullets=["The **wider ensemble** follows from it here."]).write())
+        html = render_deck(deck, deck.slides)
+        li = '<li>The <strong class="key">wider ensemble</strong> follows from it here.</li>'
+        self.assertIn(li, html)
+        # A key span wrapping math hides its words from the caps, so the span itself is a violation.
+        hidden = html.replace(li, '<li><strong class="key">The <math display="inline">'
+                                  "<mtext>seven bold words hidden inside math here</mtext>"
+                                  "</math></strong> stays stable today.</li>")
+        self.assertIn("R-bold", {v.rule for v in verify.lint(hidden, key_bold=True)})
+        # <mtext> is literal prose, so R-face reads it like any other visible text.
+        for tex in (r"\text{CR-1584}", r"\text{src/app.py}"):
+            with self.subTest(tex=tex):
+                checks = self.gates(bullets=[f"The ${tex}$ metric stays stable across every run today."])[0]
+                self.assertEqual(checks["R-face"], "FAIL")
+
+    def test_a_v1_deck_judges_mathml_as_ordinary_markup(self):
+        """/1 has no math path, so a hand-added <math> must not become a hole in the other gates."""
+        deck = load_manifest(self.fixture().write())
+        html = render_deck(deck, deck.slides)
+        li = "<li>This slide shows why the ensemble widens.</li>"
+        self.assertIn(li, html)
+        tampered = html.replace(li, '<li><math><b style="font-weight:900">CR-1584 foo_bar</b></math> '
+                                    "The mean value holds.</li>")
+        self.assertEqual({v.rule for v in verify.lint(tampered, key_bold=False)}, {"R-bold", "R-face"})
+
+    def test_an_equation_counts_as_one_word_in_the_bold_caps(self):
+        """verify must place the same placeholder as bullet_prose(), or valid bullets get rejected."""
+        for name, bullet in {
+            "math keeps the bullet long enough for one key span": "**Key scale** equals $a$ here.",
+            "math separates two key spans": "**Mean** $x$ **rises** across every single test run today.",
+        }.items():
+            with self.subTest(name=name):
+                checks, problems = self.gates(bullets=[bullet])
+                self.assertEqual(problems, [])
+                self.assertEqual(checks["R-bold"], "PASS")
+
+    def test_receipt_records_one_digest_per_equation(self):
+        manifest = self.v2(bullets=[r"The penalty $\lambda_I$ sets the spread here."]).write()
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2"), 0)
+        equations = json.loads((self.out / "receipt.json").read_text())["equations"]
+        self.assertEqual(equations, [{"id": "s01-eq1", "slide": "s01",
+                                      "tex_sha256": hashlib.sha256(rb"\lambda_I").hexdigest()}])
+        # A /1 receipt gains neither the summary nor the seventh rule.
+        self.assertEqual(self.cli("--manifest", str(self.fixture().write()), "--out-dir", str(self.out),
+                                  "--stage", "a2"), 0)
+        receipt = json.loads((self.out / "receipt.json").read_text())
+        self.assertNotIn("equations", receipt)
+        self.assertNotIn("R-math", receipt["checks"])
+
+    @unittest.skipUnless(importlib.util.find_spec("latex2mathml"), "latex2mathml not installed")
+    def test_stage_2_converter_accepts_the_same_subset(self):
+        """The Stage 2 PPTX route reads the same TeX, so both converters must take all of it."""
+        from latex2mathml.converter import convert
+        for tex in self.CORPUS:
+            with self.subTest(tex=tex):
+                for tag in re.findall(r"<(\w+)", convert(tex)):
+                    self.assertIn(tag, ALLOWED_TAGS, f"latex2mathml emits <{tag}> for {tex}")
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "playwright not installed")
+    def test_real_browser_check_passes_with_inline_and_display_math(self):
+        fx = self.fixture(("split", "wide"))
+        fx.manifest["schema"] = "research-ppt-v4/2"
+        fx.manifest["slides"][0].update(canvas=[{"kind": "svg", "path": "fig.svg"}, dict(self.MATH_ITEM)],
+                                        bullets=[r"The penalty $\lambda_I$ sets the **sampled spread** here.",
+                                                 r"Each draw takes $B = 32$ rows per cohort today."])
         deck = load_manifest(fx.write())
         path = self.root / "deck.html"
         path.write_text(render_deck(deck, deck.slides), encoding="utf-8")
