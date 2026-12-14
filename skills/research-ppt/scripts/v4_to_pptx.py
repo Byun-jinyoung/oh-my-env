@@ -169,25 +169,50 @@ def _prose_height(slide: Slide, deck: Deck) -> float:
     return lines * PROSE_LINE_PT + len(slide.bullets) * PROSE_AFTER_PT
 
 
-def _panels(layout: str, kinds: list[str], top: float,
-            height: float) -> list[tuple[float, float, float, float]]:
+def _svg_aspect(item: dict, base: Path) -> float | None:
+    """viewBox width/height of a canvas figure, or None when the slot holds something else."""
+    if str(item.get("kind")) != "svg":
+        return None
+    path = (base / str(item.get("path", ""))).resolve()
+    if not path.is_file():
+        return None
+    box = (etree.fromstring(path.read_bytes()).get("viewBox") or "").split()
+    if len(box) != 4:
+        return None
+    try:
+        width, height = float(box[2]), float(box[3])
+    except ValueError:
+        return None
+    return width / height if height > 0 else None
+
+
+def _panels(layout: str, kinds: list[str], top: float, height: float,
+            aspects: list[float | None] | None = None,
+            ) -> list[tuple[float, float, float, float]]:
     """One (x, y, w, h) box per canvas slot, in points, for each of the six v4 layouts."""
     if layout in ("wide", "dense_table"):
         return [(BODY_X, top, BODY_W, height)]
     if layout == "stack":
         # An equation row takes only what it needs; the figure row keeps the rest.
         rows: list[float | None] = [MATH_ROW_H if kind == "math" else None for kind in kinds]
+        # A figure row is sized by its own aspect at body width, as Stage 1's
+        # `grid-template-rows: auto` now does, so the row cannot letterbox the drawing.
+        for index, aspect in enumerate(aspects or []):
+            if rows[index] is None and aspect:
+                rows[index] = min(height, BODY_W / aspect)
         flexible = [i for i, h in enumerate(rows) if h is None]
         slack = height - STACK_GAP * (len(kinds) - 1)
         free = slack - sum(h for h in rows if h is not None)
-        if flexible and free > 0:
+        if free < 0 or (flexible and free == 0):
+            rows = [max(1.0, slack / len(kinds))] * len(kinds)
+        elif flexible:
             # The flexible row absorbs the slack, as `flex: 1 1 auto` does in Stage 1. It must
             # not have a floor of its own: that is what pushed a stacked table over the prose.
             for index in flexible:
                 rows[index] = free / len(flexible)
-        else:
-            rows = [max(1.0, slack / len(kinds))] * len(kinds)
-        boxes, y = [], top
+        used = sum(float(h or 0.0) for h in rows) + STACK_GAP * (len(kinds) - 1)
+        # Rows that no longer fill the band are centred in it, as Stage 1 centres a short column.
+        boxes, y = [], top + max(0.0, (height - used) / 2)
         for row_h in rows:
             boxes.append((BODY_X, y, BODY_W, float(row_h or 0.0)))
             y += (row_h or 0.0) + STACK_GAP
@@ -392,7 +417,8 @@ def _render_v4(root: etree._Element, *, headline: str | None = None,
     prose_h = _prose_height(slide, ctx.deck)
     canvas_h = max(MIN_CANVAS_H, BODY_BOTTOM - prose_h - CANVAS_PROSE_GAP - BODY_TOP)
     items = list(raw.get("canvas") or [])
-    boxes = _panels(slide.layout, [str(it.get("kind")) for it in items], BODY_TOP, canvas_h)
+    boxes = _panels(slide.layout, [str(it.get("kind")) for it in items], BODY_TOP, canvas_h,
+                    [_svg_aspect(it, base) for it in items])
     if len(items) != len(boxes):
         raise V4PptxError(
             f"slide {slide.id}: {len(items)} canvas items for {len(boxes)} {slide.layout} slots"
@@ -457,8 +483,56 @@ def _parity(deck: Deck, receipt_path: Path) -> tuple[str, int]:
 # ─── rasterising Stage-1 figures with the browser Stage 1 itself renders in ──────────────────
 
 
+# R9: a raster that repeats itself is a capture defect, not a drawing. Measured over the three W2
+# decks: the one known-bad fallback scores 0.00 on both axes and the 28 good ones score 5.43 or more,
+# so this floor separates them by more than fivefold and needs no reference render.
+R9_PERIODIC_FLOOR = 1.0
+
+
+def _raster_periodicity(png: bytes) -> tuple[float | None, float | None]:
+    """Mean |difference| between the two halves of a PNG across and down.
+
+    An axis of one pixel cannot be halved, so it is reported as None rather than as a match: the
+    stand-in PNGs the offline tests rasterise with are 1x1, and a real capture never is.
+    """
+    import io
+    import statistics
+
+    try:
+        from PIL import Image, ImageChops
+    except ImportError:  # fail closed: an unchecked fallback must never reach a published deck
+        raise V4PptxError("the R9 figure-fallback check needs the pillow package") from None
+
+    image = Image.open(io.BytesIO(png)).convert("L")
+    width, height = image.size
+
+    def halves(box_a: tuple, box_b: tuple) -> float:
+        diff = ImageChops.difference(image.crop(box_a), image.crop(box_b))
+        return statistics.fmean(diff.getdata())
+
+    across = halves((0, 0, width // 2, height), (width // 2, 0, width // 2 * 2, height)) if width > 1 else None
+    down = halves((0, 0, width, height // 2), (0, height // 2, width, height // 2 * 2)) if height > 1 else None
+    return across, down
+
+
+def check_raster(name: str, png: bytes) -> None:
+    """R9: reject a figure fallback whose halves match, the signature of a tiled capture."""
+    measured = _raster_periodicity(png)
+    if not any(v is not None for v in measured) or any(
+            v is not None and v >= R9_PERIODIC_FLOOR for v in measured):
+        return
+    shown = " and ".join(f"{v:.2f} {axis}" for v, axis in zip(measured, ("across", "down"))
+                         if v is not None)
+    raise V4PptxError(f"R9 {name}: the raster repeats itself (half differences {shown}, min "
+                      f"{R9_PERIODIC_FLOOR}) - the capture tiled instead of drawing")
+
+
 def _rasterise(paths: list[Path], out_dir: Path, scale: int = 2) -> dict[Path, Path]:
-    """Crisp PNG fallbacks for the SVG blips, from the same Chromium that gated Stage 1."""
+    """Crisp PNG fallbacks for the SVG blips, from the same Chromium that gated Stage 1.
+
+    Each figure gets its own page sized at creation: resizing one shared page between captures let a
+    stale layout reach the screenshot, which tiled the viewport instead of drawing the figure.
+    """
     if not paths:
         return {}
     try:
@@ -471,19 +545,45 @@ def _rasterise(paths: list[Path], out_dir: Path, scale: int = 2) -> dict[Path, P
             browser = runtime.chromium.launch()
         except PlaywrightError:
             browser = runtime.chromium.launch(channel="chrome")
-        page = browser.new_page(device_scale_factor=scale)
         for path in paths:
             box = (etree.fromstring(path.read_bytes()).get("viewBox") or "").split()
             if len(box) != 4:
                 raise V4PptxError(f"figure {path.name} has no four-value viewBox")
-            page.set_viewport_size({"width": int(round(float(box[2]))),
-                                    "height": int(round(float(box[3])))})
-            page.goto(path.as_uri())
+            page = browser.new_page(device_scale_factor=scale,
+                                    viewport={"width": int(round(float(box[2]))),
+                                              "height": int(round(float(box[3])))})
             png = out_dir / f"{path.stem}.png"
-            page.screenshot(path=str(png), omit_background=True)
+            try:
+                page.goto(path.as_uri())
+                page.screenshot(path=str(png), omit_background=True)
+            finally:
+                page.close()
+            check_raster(path.name, png.read_bytes())
             produced[path] = png
         browser.close()
     return produced
+
+
+IMAGE_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+
+
+def scan_package_rasters(files: dict[str, bytes]) -> None:
+    """R9 again, on the packaged bytes a slide actually points at through its relationships."""
+    import posixpath
+
+    for part, payload in sorted(files.items()):
+        if not (part.startswith("ppt/slides/_rels/") and part.endswith(".xml.rels")):
+            continue
+        slide_dir = posixpath.dirname(part.replace("/_rels/", "/"))
+        for relationship in etree.fromstring(payload):
+            if relationship.get("Type") != IMAGE_REL_TYPE:
+                continue
+            target = relationship.get("Target") or ""
+            if not target.lower().endswith(".png"):
+                continue
+            media = posixpath.normpath(posixpath.join(slide_dir, target))
+            if media in files:
+                check_raster(f"{posixpath.basename(part)} -> {posixpath.basename(media)}", files[media])
 
 
 # ─── package post-pass: figures, display equations, LaTeX provenance ─────────────────────────
@@ -504,6 +604,7 @@ def _apply(files: dict[str, bytes], ctx: BuildContext, scratch: Path) -> None:
         }
         for item in ctx.figures
     ])
+    scan_package_rasters(files)
 
     parser = etree.XMLParser(remove_blank_text=False)
     roots: dict[str, etree._Element] = {}

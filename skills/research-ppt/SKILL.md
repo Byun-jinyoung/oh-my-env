@@ -159,11 +159,13 @@ The PPTX route, its template and its 20 pt prose floor are unchanged; the v4 gat
 
 ## Quality gate
 
+A gate that has never been run against a known-bad slide is not evidence, and a gate proves only what it measures: state which box each number divides by. `references/v4-html-pipeline.md` records these rules as S1-S6.
+
 Before delivery:
 
 1. Render every slide.
-2. Inspect every rendered slide at full size.
-3. Repair unintended overlap, clipping, wrapping, unresolved placeholders, distorted figures, broken connectors, and chart/data mismatches. Repair dead whitespace and aspect mismatch in the same pass: hollow containers with more than 45 percent empty height, padded `viewBox`es, figures whose natural `W/H` is 2.2 or more sitting in a split-family panel, and labels that render below the 12.5 px floor. For a v4/2 HTML deck `--browser-check` asserts these four as R7-a/b/c.
+2. Inspect every rendered slide at full size, and compare every generated raster with the figure it came from. A PNG that repeats itself is a tiled capture, not a drawing, and it passes every structural check; Stage 2 asserts this mechanically as R9.
+3. Repair unintended overlap, clipping, wrapping, unresolved placeholders, distorted figures, broken connectors, and chart/data mismatches. Repair dead whitespace and aspect mismatch in the same pass: hollow containers with more than 45 percent empty height, padded `viewBox`es, figures whose natural `W/H` is 2.2 or more sitting in a split-family panel, and labels that render below the 12.5 px floor. For a v4/2 HTML deck `--browser-check` asserts these four as R7-a/b/c. Judge the air **against the panel on screen, not against the figure's own `viewBox`**: a drawing can fill its `viewBox` and still reach a third of its panel (R7-d, min 0.78 of the panel width and 0.70 of its height), and the gaps between the drawings themselves are bounded ink to ink (R8-a: 48 px between a stacked pair, 64 px down to the prose). The drop from the title band to the first ink is reported, not gated — when a figure's own aspect cannot fill a 16:9 slide, say so with the measurement and name it as held for a redraw rather than passing it in silence.
 4. Open the saved PPTX in Microsoft PowerPoint and inspect slides containing dense text, justified text, and large result figures. Repair native wrapping or alignment differences, then save the deck in PowerPoint when native formatting was changed.
 5. Run OpenAI `slides_test.py`, the installed Anthropic structural validator, and any template-specific fidelity check after the final save. Pass the selected template as the validator baseline when supported.
 6. Produce a contact sheet after repairs for user review.

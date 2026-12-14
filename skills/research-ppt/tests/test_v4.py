@@ -24,6 +24,29 @@ SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" class="con
        '<line x1="0" y1="190" x2="400" y2="190" class="grid"/>'
        '<text x="10" y="20" font-size="15">RMSD</text></svg>')
 TABLE = {"kind": "table", "columns": ["Run", "RMSD"], "rows": [["Baseline", {"value": "rmsd_mean"}]]}
+# Each layout's panel, measured at 1280 px in print-all. A figure authored for a different box is the
+# R7 defect itself, so a slide that must PASS carries a figure drawn at the size of its own slot.
+PANEL_VIEWBOX = {"split": (592, 420), "split_60_40": (710, 420), "algo_grid": (592, 296),
+                 "stack": (1216, 190), "wide": (1216, 420)}
+
+
+def panel_svg(width: int, height: int) -> str:
+    """A figure whose ink reaches every edge of its viewBox, with a label above the 12.5 px floor."""
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" class="condition-chart">'
+            f'<line x1="0" y1="{height}" x2="{width}" y2="0" class="grid"/>'
+            '<text x="10" y="24" font-size="15">RMSD</text></svg>')
+
+
+def author_for_panels(fixture, deck_dir: Path) -> None:
+    """Point every figure of every slide at one drawn for the panel that slide puts it in."""
+    for slide in fixture.manifest["slides"]:
+        figures = [item for item in slide["canvas"] if item.get("kind") == "svg"]
+        if not figures:
+            continue
+        name = f"fig-{slide['layout']}.svg"
+        (deck_dir / name).write_text(panel_svg(*PANEL_VIEWBOX[slide["layout"]]))
+        for item in figures:
+            item["path"] = name
 
 
 def sha(path: Path) -> str:
@@ -670,6 +693,7 @@ class GeometryTests(V4Case):
         """Render split, stack, dense_table and wide with 1-4 bullets and gate the real boxes."""
         fx = self.fixture(("split", "stack", "dense_table", "wide"))
         fx.manifest["schema"] = "research-ppt-v4/2"
+        author_for_panels(fx, self.deck_dir)
         counts = (["Only one bullet carries this slide today."],
                   ["First point lands here.", "Second point lands here.", "Third point lands here."],
                   ["One point here now.", "Two points here now.", "Three here now.", "Four here now."],
@@ -740,6 +764,58 @@ class R7Tests(V4Case):
             build_v4._browser_check(path, len(deck.slides), geometry=True)
         self.assertIn("R7-a", str(caught.exception))
         self.assertIn("R7-b", str(caught.exception))
+
+
+class ScreenSpaceTests(V4Case):
+    """R7-d and R8-a: the same ink judged against the panel and the gaps the reader sees."""
+
+    def slide(self, layout: str = "wide", panels: list | None = None, **over) -> dict:
+        """A wide figure that reaches its panel and sits close to the band and the prose."""
+        panel = {"box": {"l": 40.0, "r": 1240.0, "t": 150.0, "b": 560.0},
+                 "ink": {"l": 60.0, "r": 1220.0, "t": 160.0, "b": 550.0}, "svgs": [{}]}
+        slide = {"id": "s01", "layout": layout, "panels": panels if panels is not None else [panel],
+                 "band": {"b": 140.0}, "prose": {"t": 600.0}, "svgs": []}
+        slide.update(over)
+        return slide
+
+    def test_a_figure_that_reaches_its_panel_passes(self):
+        self.assertEqual(verify.r7_problems([self.slide()]), [])
+        self.assertEqual(verify.r8_problems([self.slide()]), [])
+
+    def test_a_letterboxed_panel_is_caught_even_when_the_viewbox_is_full(self):
+        # mrr s01: ink fills its own viewBox, then fills a third of the panel on screen.
+        slide = self.slide()
+        slide["panels"][0]["ink"] = {"l": 60.0, "r": 1220.0, "t": 290.0, "b": 425.0}
+        problems = verify.r7_problems([slide])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("R7-d s01 panel 0: ink fills 0.97 of the panel width and 0.33", problems[0])
+
+    def test_a_table_or_equation_panel_is_not_measured_as_a_drawing(self):
+        panel = {"box": {"l": 40.0, "r": 1240.0, "t": 150.0, "b": 560.0},
+                 "ink": {"l": 60.0, "r": 1220.0, "t": 290.0, "b": 425.0}, "svgs": []}
+        self.assertEqual(verify.r7_problems([self.slide(panels=[panel])]), [])
+
+    def test_the_gaps_between_the_drawings_are_bounded(self):
+        top = {"box": {"l": 40.0, "r": 1240.0, "t": 150.0, "b": 330.0},
+               "ink": {"l": 60.0, "r": 1220.0, "t": 155.0, "b": 325.0}, "svgs": [{}]}
+        low = {"box": {"l": 40.0, "r": 1240.0, "t": 350.0, "b": 560.0},
+               "ink": {"l": 60.0, "r": 1220.0, "t": 500.0, "b": 555.0}, "svgs": [{}]}
+        problems = verify.r8_problems([self.slide("stack", [top, low])])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("175px between the stacked drawings", problems[0])
+
+    def test_the_drop_from_the_last_drawing_to_the_prose_is_bounded(self):
+        slide = self.slide()
+        slide["prose"]["t"] = 700.0
+        self.assertIn("150px from the last drawing to the prose", verify.r8_problems([slide])[0])
+
+    def test_the_band_drop_is_reported_but_does_not_fail_the_build(self):
+        slide = self.slide()
+        slide["panels"][0]["ink"]["t"] = 320.0  # a 180px band-to-ink drop, as mrr s01 has
+        slide["svgs"] = [{"containers": [{"w": 200.0, "h": 120.0, "dead": 0.73}]}]
+        self.assertEqual(verify.r8_problems([slide]), [])
+        self.assertEqual(verify.layout_notes([slide]),
+                         ["s01 wide: band to first ink 180px, worst container 73% dead"])
 
 
 class MathTests(V4Case):
@@ -971,6 +1047,7 @@ class MathTests(V4Case):
         fx.manifest["slides"][0].update(canvas=[{"kind": "svg", "path": "fig.svg"}, dict(self.MATH_ITEM)],
                                         bullets=[r"The penalty $\lambda_I$ sets the **sampled spread** here.",
                                                  r"Each draw takes $B = 32$ rows per cohort today."])
+        author_for_panels(fx, self.deck_dir)
         deck = load_manifest(fx.write())
         path = self.root / "deck.html"
         path.write_text(render_deck(deck, deck.slides), encoding="utf-8")

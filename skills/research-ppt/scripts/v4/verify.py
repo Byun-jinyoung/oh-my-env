@@ -325,6 +325,15 @@ R7_INK_FILL_W = 0.78        # drawn width / viewBox width: anything less is a pa
 R7_INK_FILL_H = 0.72
 R7_DEAD_VERTICAL = 0.45     # share of a hollow container's height with nothing drawn in it
 R7_HORIZONTAL = ("split", "split_60_40", "algo_grid")
+# R7-d measures the same ink against the panel the reader actually sees, in screen pixels. R7-c alone
+# passed figures that fill their own viewBox and still sit in a letterboxed panel: a viewBox is the
+# author's frame, so only the panel can say how much of the slide the drawing reaches.
+R7_PANEL_FILL_W = 0.78
+R7_PANEL_FILL_H = 0.70
+# R8-a bounds the gaps the eye reads as empty: between a stacked pair's drawings, and from the last
+# drawing down to the prose. Both are measured ink-to-ink, so a tall empty element cannot hide in them.
+R8_STACK_INK_GAP = 48
+R8_INK_TO_PROSE = 64
 
 
 def r7_problems(slides: list) -> list[str]:
@@ -352,7 +361,68 @@ def r7_problems(slides: list) -> list[str]:
                 found.append(f"R7-c {where}: {len(hollow)} hollow container(s), worst {worst['w']:.0f}x"
                              f"{worst['h']:.0f} at {worst['dead'] * 100:.0f}% dead vertical air "
                              f"(max {R7_DEAD_VERTICAL * 100:.0f}%)")
+        found.extend(_panel_fill(m))
     return found
+
+
+def _panel_fill(m: dict) -> list[str]:
+    """R7-d: how much of each figure panel, on screen, the drawing reaches."""
+    found = []
+    for i, panel in enumerate(m.get("panels") or []):
+        ink, box = panel.get("ink"), panel["box"]
+        if not ink or not panel.get("svgs"):  # a table or an equation panel is not a drawing
+            continue
+        box_w, box_h = box["r"] - box["l"], box["b"] - box["t"]
+        if box_w <= 0 or box_h <= 0:
+            continue
+        fill_w, fill_h = (ink["r"] - ink["l"]) / box_w, (ink["b"] - ink["t"]) / box_h
+        if fill_w < R7_PANEL_FILL_W or fill_h < R7_PANEL_FILL_H:
+            found.append(f"R7-d {m['id']} panel {i}: ink fills {fill_w:.2f} of the panel width and "
+                         f"{fill_h:.2f} of its height on screen "
+                         f"(min {R7_PANEL_FILL_W}/{R7_PANEL_FILL_H})")
+    return found
+
+
+def r8_problems(slides: list) -> list[str]:
+    """R8-a: the empty bands between the drawings themselves, measured ink to ink."""
+    found = []
+    for m in slides:
+        inked = [p["ink"] for p in m.get("panels") or [] if p.get("ink")]
+        if not inked:
+            continue
+        if m.get("layout") == "stack" and len(inked) == 2:
+            gap = inked[1]["t"] - inked[0]["b"]
+            if gap > R8_STACK_INK_GAP:
+                found.append(f"R8-a {m['id']}: {gap:.0f}px between the stacked drawings "
+                             f"(max {R8_STACK_INK_GAP})")
+        tail = m["prose"]["t"] - max(k["b"] for k in inked)
+        if tail > R8_INK_TO_PROSE:
+            found.append(f"R8-a {m['id']}: {tail:.0f}px from the last drawing to the prose "
+                         f"(max {R8_INK_TO_PROSE})")
+    return found
+
+
+def layout_notes(slides: list) -> list[str]:
+    """Report-only telemetry: the endpoints no gate owns yet, printed so a HOLD can be named.
+
+    The band-to-ink drop cannot be a gate in this pass. Shrinking a canvas zone only re-centres the
+    column, so a figure whose own aspect cannot fill a 16:9 slide keeps its drop whatever the CSS
+    does; closing it needs the figure redrawn, which is a content change.
+    """
+    notes = []
+    for m in slides:
+        inked = [p["ink"] for p in m.get("panels") or [] if p.get("ink")]
+        if not inked:
+            continue
+        drop = min(k["t"] for k in inked) - m["band"]["b"]
+        # Prefer the boxes measured against each figure's own scale: an absolute floor in author
+        # units is escaped by drawing the same container smaller (S3).
+        containers = [b for svg in m.get("svgs") or []
+                      for b in (svg.get("relative") or svg.get("containers") or [])]
+        worst = max((b["dead"] for b in containers), default=None)
+        relative = f", worst container {worst * 100:.0f}% dead" if worst is not None else ""
+        notes.append(f"{m['id']} {m.get('layout')}: band to first ink {drop:.0f}px{relative}")
+    return notes
 
 
 def network_urls(document: str) -> list[str]:

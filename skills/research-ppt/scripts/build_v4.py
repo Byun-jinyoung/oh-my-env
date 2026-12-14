@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from v4.manifest import Deck, ManifestError, load_manifest, sha256_bytes  # noqa: E402
 from v4.render import render_deck  # noqa: E402
-from v4.verify import check_all, r7_problems  # noqa: E402
+from v4.verify import check_all, layout_notes, r7_problems, r8_problems  # noqa: E402
 
 APPROVAL_PINS = ("schema", "deck_id", "prototype_slide", "manifest_sha256", "sources")
 
@@ -102,9 +102,12 @@ MEASURE_JS = """() => [...document.querySelectorAll('section.slide')].map(s => {
     out.minLabelPx = min;
     const marks = [...el.querySelectorAll(MARKS)];
     out.containers = [];
+    out.relative = [];  // the same boxes judged against this figure's own scale, for telemetry only
     for (const rect of el.querySelectorAll('rect')) {
       const w = rect.width.baseVal.value, h = rect.height.baseVal.value;
-      if (w < 90 || h < 90) continue;  // smaller than this holds nothing; chart bars stay out
+      const gated = w >= 90 && h >= 90;  // smaller than this holds nothing; chart bars stay out
+      const scaled = w >= 40 && h >= 0.08 * out.vbH;  // a box this figure draws as a container
+      if (!gated && !scaled) continue;
       const o = rect.getBoundingClientRect(), rows = [];
       for (const k of marks) {
         const b = k.getBoundingClientRect();
@@ -121,7 +124,9 @@ MEASURE_JS = """() => [...document.querySelectorAll('section.slide')].map(s => {
         if (t > hi) { drawn += hi - lo; lo = t; hi = b; } else if (b > hi) { hi = b; }
       }
       drawn += hi - lo;
-      out.containers.push({w: w, h: h, dead: 1 - drawn / o.height});
+      const box = {w: w, h: h, dead: 1 - drawn / o.height};
+      if (gated) out.containers.push(box);
+      if (scaled) out.relative.push(box);
     }
     return out;
   };
@@ -136,7 +141,8 @@ MEASURE_JS = """() => [...document.querySelectorAll('section.slide')].map(s => {
     panels: [...s.querySelectorAll('.visual-panel')].map(el => {
       const kids = [...el.children].map(r), inks = [...el.children].map(ink);
       return {box: r(el), svgs: [...el.querySelectorAll('svg')].map(r),
-              ink: inks.length ? {l: Math.min(...inks.map(k => k.l)), r: Math.max(...inks.map(k => k.r))} : null,
+              ink: inks.length ? {l: Math.min(...inks.map(k => k.l)), r: Math.max(...inks.map(k => k.r)),
+                                  t: Math.min(...inks.map(k => k.t)), b: Math.max(...inks.map(k => k.b))} : null,
               inner: kids.length ? {t: Math.min(...kids.map(k => k.t)), b: Math.max(...kids.map(k => k.b))} : null};
     })};
 })"""
@@ -220,7 +226,7 @@ def _browser_check(deck_path: Path, slide_count: int, geometry: bool = False) ->
             page.on("pageerror", lambda e: problems.append(f"page error: {e}"))
             page.on("request", lambda r: not r.url.startswith(("file:", "data:")) and
                     problems.append(f"network: {r.url}"))
-            page.goto(deck_path.as_uri())
+            page.goto(deck_path.resolve().as_uri())
             counter = page.locator("#slide-counter-label")
             expect_last = f"{slide_count} / {slide_count}"
             for _ in range(slide_count):
@@ -242,7 +248,10 @@ def _browser_check(deck_path: Path, slide_count: int, geometry: bool = False) ->
                 problems.append(f"print-all: {shown} of {slide_count} slides visible")
             if geometry:
                 measured = page.evaluate(MEASURE_JS)
-                problems += _geometry_problems(measured) + r7_problems(measured)
+                problems += (_geometry_problems(measured) + r7_problems(measured)
+                             + r8_problems(measured))
+                for note in layout_notes(measured):
+                    print(f"build_v4: layout {note}", file=sys.stderr)
             browser.close()
     except PlaywrightError as e:
         problems.append(f"playwright: {str(e).splitlines()[0]}")

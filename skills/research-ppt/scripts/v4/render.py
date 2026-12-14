@@ -23,6 +23,9 @@ CSP = ("default-src 'none'; script-src 'sha256-{js_hash}'; style-src 'unsafe-inl
 # the PDF would not match the screen.
 # R4 the panel (not the grid) centres its own content: centring the grid makes the track height
 # indefinite, which drops `svg{height:100%}` back to the viewBox ratio and clips the figure.
+# R8 the canvas zone takes `flex: 0 1 auto` in every layout, so it is sized by the figures it holds
+# instead of stretching to 420px and letterboxing them. split is included on purpose: with the zone
+# stretched, a 320px drawing in a 420px panel left 66-89px of air above the prose on four slides.
 # R6 the section number and name share one 9..50px band, the number centred in the slot the
 # separator closes, so the header reads as one line instead of three loose offsets.
 # R-math keeps MathML on the deck's own font stack and at prose size inline, so an equation in a
@@ -34,10 +37,10 @@ justify-content:center;line-height:1}
 .section-name{left:70px;top:9px;height:41px;display:flex;align-items:center;line-height:1}
 .slide{flex-direction:column;justify-content:center;gap:38px;padding:128px 32px 48px}
 .slide.active,#deck-root.print-all .slide{display:flex}
-.canvas-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:1 1 auto;max-height:420px;
+.canvas-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:0 1 auto;max-height:420px;
 min-height:0;gap:32px;align-items:stretch}
-.canvas-zone[data-layout="stack"]{gap:24px}
-.canvas-zone[data-layout="dense_table"]{flex:0 1 auto}
+.canvas-zone[data-layout="stack"]{gap:24px;grid-template-rows:auto auto}
+.visual-panel svg{height:auto;max-height:100%}
 .visual-panel{display:flex;flex-direction:column;justify-content:center}
 .prose-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:0 0 auto}
 math{font-family:var(--font-sans);font-size:1em}

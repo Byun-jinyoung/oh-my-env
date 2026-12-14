@@ -5,6 +5,7 @@ the bridge writes, not Chromium. They need the vault header template, and skip w
 """
 
 import base64
+import importlib.util
 import json
 import sys
 import tempfile
@@ -420,6 +421,117 @@ class BridgeCase(unittest.TestCase):
 
     def test_the_vault_baseline_template_is_never_written_to(self):
         self.assertEqual(sha256_bytes(DEFAULT_BASELINE_PPTX.read_bytes()), self.template_sha)
+
+
+class GeometryTests(unittest.TestCase):
+    """The canvas allocator alone: no template and no renderer needed."""
+
+    def stack(self, aspects=None, height: float = 400.0) -> list:
+        return v4_to_pptx._panels("stack", ["math", "svg"], 100.0, height, aspects)
+
+    def test_a_stacked_figure_takes_only_the_height_its_aspect_needs(self):
+        rows = self.stack([None, 4.0])
+        self.assertAlmostEqual(rows[0][3], v4_to_pptx.MATH_ROW_H)
+        self.assertAlmostEqual(rows[1][3], v4_to_pptx.BODY_W / 4.0)
+        used = sum(box[3] for box in rows) + v4_to_pptx.STACK_GAP
+        self.assertAlmostEqual(rows[0][1], 100.0 + (400.0 - used) / 2, places=6)
+
+    def test_a_figure_with_no_aspect_still_absorbs_the_slack(self):
+        rows = self.stack()
+        self.assertAlmostEqual(rows[0][3], v4_to_pptx.MATH_ROW_H)
+        self.assertAlmostEqual(rows[1][3], 400.0 - v4_to_pptx.MATH_ROW_H - v4_to_pptx.STACK_GAP)
+        self.assertAlmostEqual(rows[0][1], 100.0)
+
+    def test_a_stack_that_cannot_fit_falls_back_to_equal_rows(self):
+        rows = self.stack([None, 8.0], height=120.0)
+        self.assertAlmostEqual(rows[0][3], rows[1][3])
+        self.assertAlmostEqual(rows[0][1], 100.0)
+
+    def test_the_aspect_comes_from_the_figures_viewbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "fig.svg").write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" '
+                                           b'viewBox="0 0 602 420"></svg>')
+            item = {"kind": "svg", "path": "fig.svg"}
+            self.assertAlmostEqual(v4_to_pptx._svg_aspect(item, base), 602 / 420)
+            self.assertIsNone(v4_to_pptx._svg_aspect({"kind": "table"}, base))
+            self.assertIsNone(v4_to_pptx._svg_aspect({"kind": "svg", "path": "gone.svg"}, base))
+
+
+@unittest.skipUnless(importlib.util.find_spec("PIL"), "pillow not installed")
+class RasterTests(unittest.TestCase):
+    """R9: a figure capture that repeats itself is a tiled fallback, not a drawing."""
+
+    @staticmethod
+    def png(draw) -> bytes:
+        import io
+
+        from PIL import Image
+        image = Image.new("L", (200, 200), 255)
+        draw(image)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    @staticmethod
+    def tiled(image) -> None:
+        """msa s01's own defect: one 100x100 motif pasted into all four quadrants."""
+        from PIL import Image, ImageDraw
+        motif = Image.new("L", (100, 100), 255)
+        pen = ImageDraw.Draw(motif)
+        pen.rectangle((8, 8, 92, 92), outline=0)
+        pen.line((8, 92, 92, 8), fill=0, width=3)
+        pen.text((14, 14), "AB", fill=0)
+        for corner in ((0, 0), (100, 0), (0, 100), (100, 100)):
+            image.paste(motif, corner)
+
+    @staticmethod
+    def grid(image) -> None:
+        """The control: a real repeated grid, eight identical cells holding different bars."""
+        from PIL import ImageDraw
+        pen = ImageDraw.Draw(image)
+        for index in range(8):
+            left, top = (index % 4) * 50, (index // 4) * 100
+            pen.rectangle((left + 2, top + 2, left + 48, top + 98), outline=0)
+            pen.rectangle((left + 10, top + 90 - 10 * (index + 1), left + 40, top + 90), fill=0)
+
+    def test_a_tiled_capture_is_rejected(self):
+        with self.assertRaises(v4_to_pptx.V4PptxError) as caught:
+            v4_to_pptx.check_raster("fig", self.png(self.tiled))
+        self.assertIn("the raster repeats itself", str(caught.exception))
+
+    def test_a_repeated_grid_of_distinct_cells_passes(self):
+        # mrr s06 and msa s02 draw grids of look-alike cells; only their content tells them apart,
+        # which is exactly what a half-to-half comparison must not mistake for a tiled capture.
+        across, down = v4_to_pptx._raster_periodicity(self.png(self.grid))
+        v4_to_pptx.check_raster("fig", self.png(self.grid))
+        self.assertGreater(min(across, down), v4_to_pptx.R9_PERIODIC_FLOOR)
+
+    def test_a_drawn_figure_passes(self):
+        def drawing(image):
+            for x in range(10, 90):
+                for y in range(10, 90):
+                    image.putpixel((x, y), 0)
+        v4_to_pptx.check_raster("fig", self.png(drawing))
+
+    def test_an_image_too_small_to_halve_is_not_called_a_tile(self):
+        v4_to_pptx.check_raster("fig", ONE_PX_PNG)
+
+    def rels(self) -> dict:
+        return {"ppt/slides/_rels/slide1.xml.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId2" Type="{v4_to_pptx.IMAGE_REL_TYPE}" Target="../media/image1.png"/>'
+            '</Relationships>').encode("utf-8")}
+
+    def test_a_tiled_png_in_the_package_fails_the_relationship_scan(self):
+        files = dict(self.rels(), **{"ppt/media/image1.png": self.png(self.tiled)})
+        with self.assertRaises(v4_to_pptx.V4PptxError) as caught:
+            v4_to_pptx.scan_package_rasters(files)
+        self.assertIn("slide1.xml.rels -> image1.png", str(caught.exception))
+
+    def test_the_relationship_scan_passes_a_drawn_package(self):
+        v4_to_pptx.scan_package_rasters(dict(self.rels(), **{"ppt/media/image1.png": self.png(self.grid)}))
 
 
 if __name__ == "__main__":

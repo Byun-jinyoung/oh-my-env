@@ -434,12 +434,14 @@ sync_user_agent_rules() {
 
 # agy and Codex have no rules dir: the Claude rule text goes into GEMINI.md and
 # Codex developer_instructions (cua_rule.py says why). Also re-run after RTK,
-# which rewrites GEMINI.md whole.
+# which rewrites GEMINI.md whole. Each managed rule keeps its own marked block,
+# so adding one here leaves the others byte-identical.
 sync_cua_rule_blocks() {
   local rc=0 out
   command -v python3 >/dev/null 2>&1 || { log_and_print "    [SKIP] computer-use rule (agy/codex) — python3 not found"; return 0; }
   out="$(python3 -B "$SCRIPT_DIR/lib/sync/cua_rule.py" "$SCRIPT_DIR/runtimes/claude/rules/cua-computer-use.md" \
-    "${GEMINI_DIR:-$HOME/.gemini}/GEMINI.md" "${CODEX_DIR:-$HOME/.codex}/config.toml" 2>&1)" || rc=$?
+    "${GEMINI_DIR:-$HOME/.gemini}/GEMINI.md" "${CODEX_DIR:-$HOME/.codex}/config.toml" \
+    "$SCRIPT_DIR/runtimes/claude/rules/orchestration-discipline.md" 2>&1)" || rc=$?
   printf '%s\n' "$out" | while IFS= read -r line; do
     case "$line" in changed\ *|fail\ *|warn\ *) log_and_print "    [cua-rule] $line" ;; *) log "    [cua-rule] $line" ;; esac
   done
