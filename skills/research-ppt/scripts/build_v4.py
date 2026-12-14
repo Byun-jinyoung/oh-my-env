@@ -65,23 +65,37 @@ def _check_approval(path: Path, deck: Deck) -> str:
 
 
 EPS = 0.5  # sub-pixel slack: a flex gap can land a hair under its declared size
+CANVAS_TO_PROSE = 36  # the figure-to-prose gap, the widest in the ladder
+INK_SYMMETRY = 12  # how far the drawn content may sit off-centre between the two slide edges
 HORIZONTAL = ("split", "split_60_40", "algo_grid")
 # Measure every slide at once, in print-all, where v4/2 lays slides out exactly as on screen.
 MEASURE_JS = """() => [...document.querySelectorAll('section.slide')].map(s => {
   const p = s.getBoundingClientRect();
-  const r = e => { const b = e.getBoundingClientRect();
+  const r = e => { const b = e.getBoundingClientRect ? e.getBoundingClientRect() : e;
     return {t: b.top - p.top, b: b.bottom - p.top, l: b.left - p.left, r: b.right - p.left}; };
   const cz = s.querySelector('.canvas-zone');
   const title = s.querySelector('.slide-title'), ul = s.querySelector('.prose-zone ul');
+  // What the eye sees: an SVG's drawn geometry, which its viewBox may inset from the element box.
+  const ink = el => {
+    if (el.tagName.toLowerCase() !== 'svg') return r(el.getBoundingClientRect());
+    try {
+      const bb = el.getBBox(), m = el.getScreenCTM();
+      const at = (x, y) => { const q = el.createSVGPoint(); q.x = x; q.y = y; return q.matrixTransform(m); };
+      const a = at(bb.x, bb.y), c = at(bb.x + bb.width, bb.y + bb.height);
+      return {t: a.y - p.top, b: c.y - p.top, l: a.x - p.left, r: c.x - p.left};
+    } catch (e) { return r(el.getBoundingClientRect()); }
+  };
   return {
     id: s.dataset.slideId, layout: cz.dataset.layout, width: p.width,
     sep: r(s.querySelector('.section-separator')), band: r(s.querySelector('.title-band')),
+    num: r(s.querySelector('.section-number')), name: r(s.querySelector('.section-name')),
     canvas: r(cz), prose: r(s.querySelector('.prose-zone')), ul: ul ? r(ul) : null,
     page: r(s.querySelector('.page-number')),
     titleScroll: title.scrollWidth, titleClient: title.clientWidth,
     panels: [...s.querySelectorAll('.visual-panel')].map(el => {
-      const kids = [...el.children].map(r);
+      const kids = [...el.children].map(r), inks = [...el.children].map(ink);
       return {box: r(el), svgs: [...el.querySelectorAll('svg')].map(r),
+              ink: inks.length ? {l: Math.min(...inks.map(k => k.l)), r: Math.max(...inks.map(k => k.r))} : null,
               inner: kids.length ? {t: Math.min(...kids.map(k => k.t)), b: Math.max(...kids.map(k => k.b))} : null};
     })};
 })"""
@@ -98,8 +112,14 @@ def _geometry_problems(slides: list) -> list[str]:
             bad(f"header seam: separator ends {m['sep']['b']:.1f}, band starts {m['band']['t']:.1f}")
         if top_margin < 24 - EPS:
             bad(f"band to canvas {top_margin:.1f}px (min 24)")
-        if m["prose"]["t"] - m["canvas"]["b"] < 32 - EPS:
-            bad(f"canvas to prose {m['prose']['t'] - m['canvas']['b']:.1f}px (min 32)")
+        if m["prose"]["t"] - m["canvas"]["b"] < CANVAS_TO_PROSE - EPS:
+            bad(f"canvas to prose {m['prose']['t'] - m['canvas']['b']:.1f}px (min {CANVAS_TO_PROSE})")
+        rows = abs((m["num"]["t"] + m["num"]["b"]) / 2 - (m["name"]["t"] + m["name"]["b"]) / 2)
+        if rows > 1.5:
+            bad(f"header number and name centres {rows:.1f}px apart (max 1.5)")
+        slot = abs((m["num"]["l"] + m["num"]["r"]) / 2 - (m["band"]["l"] + m["sep"]["l"]) / 2)
+        if slot > 2:
+            bad(f"header number {slot:.1f}px off the centre of its slot (max 2)")
         side = abs(m["canvas"]["l"] - (m["width"] - m["canvas"]["r"]))
         if side > 2:
             bad(f"outer margins differ by {side:.1f}px (max 2)")
@@ -121,6 +141,12 @@ def _geometry_problems(slides: list) -> list[str]:
             for svg in panel["svgs"]:
                 if svg["b"] > panel["box"]["b"] + EPS:
                     bad(f"panel {i} clips its figure by {svg['b'] - panel['box']['b']:.1f}px")
+        inks = [p["ink"] for p in panels if p["ink"]]
+        if inks:
+            left, right = min(i["l"] for i in inks), m["width"] - max(i["r"] for i in inks)
+            if abs(left - right) > INK_SYMMETRY:
+                bad(f"drawn content sits {left:.1f}px from the left edge and {right:.1f}px from the right "
+                    f"(max {INK_SYMMETRY} apart)")
         if m["ul"] is None:
             bad("no bullet list")
             continue

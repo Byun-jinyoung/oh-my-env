@@ -40,16 +40,19 @@ Write `<out>` under the task workspace (`$TMPDIR`), never inside the vault or un
 | Rule | What it sets |
 |---|---|
 | R1 header seam | `.section-separator` is 2.4 px wide and 45 px tall, so it ends 4 px inside the title band and no white line survives DPR rounding |
-| R2 outer margin | the slide pads `132px 32px 52px`: 28 px under the band, 32 px left and right, and the prose box ends 16 px above the page number |
-| R3 adaptive body | the slide is a flex column with a 32 px gap; the canvas takes the slack (`flex: 1 1 auto`, `max-height: 420px`) and the prose is sized by its own 1-4 bullets, so a slide is never cramped by bullets it does not carry |
+| R2 outer margin | the slide pads `128px 32px 48px`: 24 px under the band, 32 px left and right, and the bullets end at least 18 px above the page number |
+| R3 adaptive body | the slide is a flex column with a 38 px gap; the canvas takes the slack (`flex: 1 1 auto`, `max-height: 420px`) and the prose is sized by its own 1-4 bullets, so a slide is never cramped by bullets it does not carry |
 | R4 balanced panels | the grid keeps `align-items: stretch` and each `.visual-panel` centres its own content. Centring the grid instead makes the track height indefinite, which drops `svg{height:100%}` back to the viewBox ratio and clips the figure (measured: 13.3 px off the top and bottom of a four-bullet slide) |
 | R5 gate | `--browser-check` measures the rendered boxes (see below) |
+| R6 header line | `.section-number` and `.section-name` share the 9..50 px band above the title band, vertically centred on it, and the number is centred in the 8..54 px slot the separator closes |
 
-Gap ladder, smallest to largest: line 6 px < bullet 6 px < panel 24-32 px <= zone 32 px. `stack` uses a 24 px panel gap (two full-width rows), and `dense_table` uses `flex: 0 1 auto` so a short table keeps its 32 px gap to the prose and the leftover height is split evenly above and below instead of stretching the table's panel.
+Gap ladder, smallest to largest: line 6 px < bullet 6 px < panel 24-32 px < zone 38 px. `stack` uses a 24 px panel gap (two full-width rows), and `dense_table` uses `flex: 0 1 auto` so a short table keeps its 32 px gap to the prose and the leftover height is split evenly above and below instead of stretching the table's panel.
 
 Because `#deck-root.print-all .slide` and `@media print .slide` set `display` at a specificity that outranks `.slide.active`, the block repeats `display: flex` for all three; otherwise the exported PDF would silently fall back to the `/1` layout (measured: canvas-to-prose 0 px).
 
-With `--browser-check`, a `/2` deck is also measured in print-all mode, where every slide is laid out exactly as on screen. Each slide must satisfy: separator bottom at or below the band top + 1; band to canvas >= 24 px; canvas to prose >= 32 px; left and right outer margins within 2 px of each other; title not clipped by its band; for `split`, `split_60_40` and `algo_grid` a panel gap >= 28 px and the two panels' content centres within 12 px; for `stack` a panel gap >= 20 px; no figure extending past its panel; bullets ending >= 16 px above the page number; and, when a sparse slide floats (margins above and below summing to 60 px or more), those margins within 24 px of each other. Any failure rejects the build.
+With `--browser-check`, a `/2` deck is also measured in print-all mode, where every slide is laid out exactly as on screen. Each slide must satisfy: separator bottom at or below the band top + 1; band to canvas >= 24 px; canvas to prose >= 36 px; left and right outer margins within 2 px of each other; title not clipped by its band; for `split`, `split_60_40` and `algo_grid` a panel gap >= 28 px and the two panels' content centres within 12 px; for `stack` a panel gap >= 20 px; no figure extending past its panel; the header number and name centred on the same line and the number centred in its slot; bullets ending >= 16 px above the page number; and, when a sparse slide floats (margins above and below summing to 60 px or more), those margins within 24 px of each other. Any failure rejects the build.
+
+The gate also measures **ink**, not just boxes: for an SVG it takes `getBBox()` through the screen CTM, so empty space built into a figure's `viewBox` counts as margin. The leftmost and rightmost drawn content on a slide must sit within 12 px of the same distance from the two slide edges. A figure should therefore draw to its `viewBox` edges; a left gutter inside the figure reads as a wider left margin even though the CSS boxes are exactly symmetric.
 
 ## Gates (all must PASS; recorded in `receipt.checks`)
 

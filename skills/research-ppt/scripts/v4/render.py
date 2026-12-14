@@ -22,9 +22,14 @@ CSP = ("default-src 'none'; script-src 'sha256-{js_hash}'; style-src 'unsafe-inl
 # the PDF would not match the screen.
 # R4 the panel (not the grid) centres its own content: centring the grid makes the track height
 # indefinite, which drops `svg{height:100%}` back to the viewBox ratio and clips the figure.
+# R6 the section number and name share one 9..50px band, the number centred in the slot the
+# separator closes, so the header reads as one line instead of three loose offsets.
 GEOMETRY_V2 = """
 .section-separator{width:2.4px;height:45px}
-.slide{flex-direction:column;justify-content:center;gap:32px;padding:132px 32px 52px}
+.section-number{left:8px;top:9px;width:46px;height:41px;display:flex;align-items:center;
+justify-content:center;line-height:1}
+.section-name{left:70px;top:9px;height:41px;display:flex;align-items:center;line-height:1}
+.slide{flex-direction:column;justify-content:center;gap:38px;padding:128px 32px 48px}
 .slide.active,#deck-root.print-all .slide{display:flex}
 .canvas-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:1 1 auto;max-height:420px;
 min-height:0;gap:32px;align-items:stretch}

@@ -575,18 +575,20 @@ class GeometryTests(V4Case):
     V1_GOLDEN = "b56b0ee4bd45bb62700d0d8de54cb23a3cb247bafca4970529639fd5d3caeadb"
 
     def measurement(self, **over) -> dict:
-        """One slide laid out exactly as Chrome reports a passing split slide."""
-        panel = {"box": {"t": 132.0, "b": 547.8, "l": 32.0, "r": 616.0},
-                 "svgs": [{"t": 132.0, "b": 547.8, "l": 32.0, "r": 616.0}],
-                 "inner": {"t": 132.0, "b": 547.8}}
+        """One slide laid out exactly as Chrome reports a passing 3-bullet split slide."""
+        panel = {"box": {"t": 128.0, "b": 547.8, "l": 32.0, "r": 616.0},
+                 "svgs": [{"t": 128.0, "b": 547.8, "l": 32.0, "r": 616.0}],
+                 "ink": {"l": 32.0, "r": 616.0}, "inner": {"t": 128.0, "b": 547.8}}
         right = copy.deepcopy(panel)
         right["box"]["l"], right["box"]["r"] = 664.0, 1248.0
+        right["ink"] = {"l": 664.0, "r": 1248.0}
         right["svgs"] = []
         m = {"id": "s01", "layout": "split", "width": 1280.0,
              "sep": {"t": 9.0, "b": 54.0, "l": 54.0, "r": 56.4}, "band": {"t": 50.0, "b": 104.0, "l": 8.0, "r": 1272.0},
-             "canvas": {"t": 132.0, "b": 547.8, "l": 32.0, "r": 1248.0},
-             "prose": {"t": 579.8, "b": 668.0, "l": 32.0, "r": 1248.0},
-             "ul": {"t": 579.8, "b": 662.0, "l": 56.0, "r": 1248.0},
+             "num": {"t": 9.0, "b": 50.0, "l": 8.0, "r": 54.0}, "name": {"t": 9.0, "b": 50.0, "l": 70.0, "r": 240.0},
+             "canvas": {"t": 128.0, "b": 547.8, "l": 32.0, "r": 1248.0},
+             "prose": {"t": 585.8, "b": 674.0, "l": 32.0, "r": 1248.0},
+             "ul": {"t": 585.8, "b": 668.0, "l": 56.0, "r": 1248.0},
              "page": {"t": 684.0, "b": 704.2, "l": 1249.7, "r": 1258.0},
              "titleScroll": 600, "titleClient": 1228, "panels": [panel, right]}
         m.update(over)
@@ -613,6 +615,7 @@ class GeometryTests(V4Case):
         self.assertIn("#deck-root.print-all .slide{display:flex}", html)
         self.assertIn("@media print{.slide{display:flex}}", html)
         self.assertIn(".visual-panel{display:flex;flex-direction:column;justify-content:center}", html)
+        self.assertIn(".section-number{left:8px;top:9px;width:46px;height:41px;", html)
         self.assertEqual(verify.lint(html, key_bold=True), [])
 
     def test_gate_passes_a_well_formed_slide(self):
@@ -621,21 +624,25 @@ class GeometryTests(V4Case):
     def test_gate_catches_every_spatial_defect(self):
         short = {"t": 9.0, "b": 43.0, "l": 54.0, "r": 57.0}          # the 7px white seam
         tight = {"t": 112.0, "b": 547.8, "l": 32.0, "r": 1248.0}      # 8px below the band
-        clipped = {"box": {"t": 132.0, "b": 500.0, "l": 32.0, "r": 616.0},
-                   "svgs": [{"t": 119.0, "b": 532.0, "l": 32.0, "r": 616.0}],
-                   "inner": {"t": 119.0, "b": 532.0}}
+        clipped = {"box": {"t": 128.0, "b": 500.0, "l": 32.0, "r": 616.0},
+                   "svgs": [{"t": 115.0, "b": 532.0, "l": 32.0, "r": 616.0}],
+                   "ink": {"l": 32.0, "r": 616.0}, "inner": {"t": 115.0, "b": 532.0}}
         cases = {
             "header seam": {"sep": short},
             "band to canvas": {"canvas": tight},
-            "canvas to prose": {"prose": {"t": 563.8, "b": 668.0, "l": 32.0, "r": 1248.0}},
-            "outer margins": {"canvas": {"t": 132.0, "b": 547.8, "l": 26.0, "r": 1248.0}},
+            "canvas to prose": {"prose": {"t": 575.8, "b": 674.0, "l": 32.0, "r": 1248.0}},
+            "outer margins": {"canvas": {"t": 128.0, "b": 547.8, "l": 26.0, "r": 1248.0}},
             "title clipped": {"titleScroll": 1400},
             "panel gap": {"panels": [self.measurement()["panels"][0]] * 2},
             "panels unbalanced": {"panels": [self.measurement()["panels"][0],
                                              dict(self.measurement()["panels"][1],
                                                   inner={"t": 400.0, "b": 500.0})]},
             "clips its figure": {"panels": [clipped, self.measurement()["panels"][1]]},
-            "prose to page number": {"ul": {"t": 579.8, "b": 676.0, "l": 56.0, "r": 1248.0}},
+            "prose to page number": {"ul": {"t": 585.8, "b": 676.0, "l": 56.0, "r": 1248.0}},
+            "header number and name centres": {"name": {"t": 11.0, "b": 41.0, "l": 70.0, "r": 240.0}},
+            "off the centre of its slot": {"num": {"t": 9.0, "b": 50.0, "l": 14.0, "r": 54.0}},
+            "from the left edge": {"panels": [dict(self.measurement()["panels"][0], ink={"l": 45.8, "r": 534.4}),
+                                              self.measurement()["panels"][1]]},
         }
         for expected, over in cases.items():
             with self.subTest(expected=expected):
@@ -644,15 +651,17 @@ class GeometryTests(V4Case):
 
     def test_gate_checks_stacked_panels_and_sparse_balance(self):
         stacked = self.measurement(layout="stack", panels=[
-            {"box": {"t": 132.0, "b": 340.0, "l": 32.0, "r": 1248.0}, "svgs": [], "inner": {"t": 132.0, "b": 340.0}},
-            {"box": {"t": 350.0, "b": 547.8, "l": 32.0, "r": 1248.0}, "svgs": [], "inner": {"t": 350.0, "b": 547.8}}])
+            {"box": {"t": 128.0, "b": 340.0, "l": 32.0, "r": 1248.0}, "svgs": [],
+             "ink": {"l": 32.0, "r": 1248.0}, "inner": {"t": 128.0, "b": 340.0}},
+            {"box": {"t": 350.0, "b": 547.8, "l": 32.0, "r": 1248.0}, "svgs": [],
+             "ink": {"l": 32.0, "r": 1248.0}, "inner": {"t": 350.0, "b": 547.8}}])
         self.assertTrue(any("stacked panel gap" in p for p in build_v4._geometry_problems([stacked])))
         # A sparse slide may float, but not toward one edge: 150px above against 22px below.
-        lopsided = self.measurement(canvas={"t": 254.0, "b": 547.8, "l": 32.0, "r": 1248.0})
+        lopsided = self.measurement(canvas={"t": 250.0, "b": 547.8, "l": 32.0, "r": 1248.0})
         self.assertTrue(any("lopsided" in p for p in build_v4._geometry_problems([lopsided])))
         # Centred slack of the same size is fine.
-        centred = self.measurement(canvas={"t": 190.0, "b": 547.8, "l": 32.0, "r": 1248.0},
-                                   ul={"t": 579.8, "b": 610.0, "l": 56.0, "r": 1248.0})
+        centred = self.measurement(canvas={"t": 186.0, "b": 547.8, "l": 32.0, "r": 1248.0},
+                                   ul={"t": 585.8, "b": 616.0, "l": 56.0, "r": 1248.0})
         self.assertEqual(build_v4._geometry_problems([centred]), [])
 
     @unittest.skipUnless(importlib.util.find_spec("playwright"), "playwright not installed")
