@@ -23,6 +23,11 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - **oms-panel**(이름이 `oms-panel`로 시작)은 자기 탭이 아니라 main과 같은 탭에서 main의 왼쪽 분할로 둔다. 같은 명령이 이것도 처리하므로 따로 할 일은 없다.
 - 이미 main 탭에 몰린 pane도 같은 명령이 각자의 탭으로 옮긴다. 옮기지 않을 터미널은 `--skip <name>`으로 제외한다.
 
+## Background computer use (never take the user's mouse, keyboard or focus)
+- With the `cua-driver` MCP, use `delivery_mode="background"` (default). On macOS, if background input fails or an isolated canvas is needed, use `agent_display` + `set_window_frame` and remove the display when done.
+- Without explicit user approval this turn, never use `delivery_mode="foreground"`, `bring_to_front`, `osascript ... activate`, a focus-taking headed browser, or built-in foreground `computer_*` tools.
+- If a widget or modal rejects background delivery, stop and ask the user. Full rule: `~/.claude/rules/cua-computer-use.md`.
+
 ## 보고
 - `hc ls --json`으로 각 peer의 `name`·주소·`parent`(= main 주소)를 확인해 보고한다.
 - 원격에서는 탭과 사이드바를 볼 수 없다. 따라서 "탭을 확인했다"고 쓰지 않고, 탭은 사용자 확인 항목으로 남긴다.

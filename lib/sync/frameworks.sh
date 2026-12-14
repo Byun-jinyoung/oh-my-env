@@ -704,6 +704,8 @@ PYEOF
       log_and_print "    [FAIL] RTK init Gemini failed (exit $rc)"
       had_error=1
     fi
+    # rtk rewrites GEMINI.md whole; put the computer-use rule block back.
+    if declare -F sync_cua_rule_blocks >/dev/null; then sync_cua_rule_blocks; fi
   fi
 
   if [ "$had_error" -ne 0 ]; then

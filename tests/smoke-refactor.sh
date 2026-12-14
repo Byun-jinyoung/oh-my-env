@@ -3343,4 +3343,84 @@ runnp41 retract "" >/dev/null || fail "[41] no-parser retract on a provably clea
 f41 noparser-escape; printf '[mcp_servers."cua\\u002Ddriver"]\ncommand = "/x/cua-driver"\n' > "$d41/.codex/config.toml"
 if runnp41 retract "" >/dev/null; then fail "[41] no-parser retract passed with an escaped key present"; fi
 
+echo "[42] background computer-use rule reaches claude/omo/agy/codex without touching OMS links"
+h42="$TMP/t42"; R42="$ROOT/runtimes/claude/rules/cua-computer-use.md"
+mkdir -p "$h42/.claude" "$h42/.omo/agent" "$h42/.gemini" "$h42/.codex" "$h42/oms"
+printf 'OMS RULES\n' > "$h42/oms/global-AGENTS.md"; ln -s "$h42/oms/global-AGENTS.md" "$h42/.codex/AGENTS.md"
+printf '# Command output\n\nrtk text\n' > "$h42/rtk.md"; cp "$h42/rtk.md" "$h42/.gemini/GEMINI.md"; chmod 600 "$h42/.gemini/GEMINI.md"
+printf 'model = "m"\n\n[mcp_servers.x]\ncommand = "x"\n' > "$h42/.codex/config.toml"
+sync42() {
+  ( HOME="$h42"; SCRIPT_DIR="$ROOT"; LOG_FILE="$TMP/t42.log"; ERRORS=0; WARNINGS=0
+    CONFIG_DIR="$h42/.claude"; GEMINI_DIR="$h42/.gemini"; CODEX_DIR="$h42/.codex"; OMO_CODING_AGENT_DIR="$h42/.omo/agent"
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/common.sh" 2>/dev/null || true
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/sync/agent-clis.sh"
+    sync_user_agent_rules >/dev/null
+    echo "$ERRORS" )
+}
+sum42() { cat "$h42/.gemini/GEMINI.md" "$h42/.codex/config.toml" | cksum; }
+haspy42() { python3 -c 'import tomllib' 2>/dev/null || python3 -c 'import tomli' 2>/dev/null; }
+e42="$(sync42)"
+[ "$(readlink "$h42/.claude/rules/cua-computer-use.md")" = "$R42" ] || fail "[42] claude rule not linked"
+grep -q 'delivery_mode="background"' "$h42/.omo/agent/AGENTS.md" || fail "[42] omo AGENTS.md lacks the rule"
+g42="$h42/.gemini/GEMINI.md"
+[ "$(head -c "$(wc -c < "$h42/rtk.md")" "$g42")" = "$(cat "$h42/rtk.md")" ] || fail "[42] GEMINI.md lost its RTK text"
+[ "$(grep -c 'oh-my-env:cua-computer-use begin' "$g42")" = 1 ] || fail "[42] GEMINI.md rule block missing or doubled"
+grep -qF "$(sed -n 1p "$R42")" "$g42" || fail "[42] GEMINI.md block lacks the rule text"
+case "$(ls -l "$g42")" in -rw-------*) ;; *) fail "[42] GEMINI.md mode changed" ;; esac
+[ "$(readlink "$h42/.codex/AGENTS.md")" = "$h42/oms/global-AGENTS.md" ] || fail "[42] codex AGENTS.md link changed"
+[ "$(cat "$h42/oms/global-AGENTS.md")" = "OMS RULES" ] || fail "[42] OMS rules file was written"
+[ ! -e "$h42/.codex/AGENTS.override.md" ] || fail "[42] AGENTS.override.md was created"
+if haspy42; then
+  [ "$e42" = 0 ] || fail "[42] sync reported $e42 errors"
+  python3 - "$h42/.codex/config.toml" "$R42" <<'PY' || fail "[42] codex developer_instructions wrong"
+import sys
+try:
+    import tomllib as t
+except ImportError:
+    import tomli as t
+d = t.loads(open(sys.argv[1], encoding="utf-8").read())
+b, e = "<!-- oh-my-env:cua-computer-use begin -->\n", "<!-- oh-my-env:cua-computer-use end -->\n"
+assert d["developer_instructions"] == b + open(sys.argv[2], encoding="utf-8").read() + e, d.get("developer_instructions")
+assert d["model"] == "m" and d["mcp_servers"]["x"]["command"] == "x", d
+PY
+fi
+s42="$(sum42)"; sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] second sync not byte-identical"
+# RTK rewrites GEMINI.md whole; the next sync must restore the same bytes.
+cp "$h42/rtk.md" "$g42"; sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] block not restored after an RTK rewrite"
+# A stale copy of our rule is replaced in place; a user's own value is left alone.
+if haspy42; then
+  { printf "developer_instructions = '''\n<!-- oh-my-env:cua-computer-use begin -->\nold body\n<!-- oh-my-env:cua-computer-use end -->\n'''\n"; tail -n +"$(($(wc -l < "$R42") + 5))" "$h42/.codex/config.toml"; } > "$h42/c.toml"
+  mv "$h42/c.toml" "$h42/.codex/config.toml"; sync42 >/dev/null; [ "$(sum42)" = "$s42" ] || fail "[42] stale codex rule not refreshed"
+  # The last form reuses our heading without our markers: still the user's.
+  for v42 in '"mine"' "'''
+my own rule
+'''" "'''
+$(sed -n 1p "$R42")
+my body
+'''"; do
+    printf 'developer_instructions = %s\nmodel = "m"\n' "$v42" > "$h42/.codex/config.toml"; k42="$(cksum < "$h42/.codex/config.toml")"
+    [ "$(sync42)" = 1 ] && grep -q "fail codex: developer_instructions is user-owned" "$TMP/t42.log" \
+      || fail "[42] user-owned developer_instructions not reported: $v42"
+    [ "$(cksum < "$h42/.codex/config.toml")" = "$k42" ] || fail "[42] user-owned developer_instructions rewritten: $v42"
+  done
+fi
+# Without tomllib/tomli the Codex rule is only a warning (rc 0) and the file is untouched.
+mkdir -p "$h42/np"; printf 'model = "m"\n' > "$h42/np/config.toml"
+o42="$( cd "$ROOT/lib/sync" && python3 -B -c 'import runpy, sys; sys.modules["tomllib"] = sys.modules["tomli"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
+  cua_rule.py "$R42" "$h42/np/GEMINI.md" "$h42/np/config.toml" )" || fail "[42] no-parser run failed: $o42"
+case "$o42" in *"warn codex: tomllib/tomli unavailable"*) ;; *) fail "[42] no-parser run did not warn: $o42" ;; esac
+[ "$(cat "$h42/np/config.toml")" = 'model = "m"' ] || fail "[42] no-parser run edited codex config"
+# A symlinked GEMINI.md is skipped, not followed or replaced.
+cp "$h42/rtk.md" "$h42/g-target.md"; command rm -f "$g42"; ln -s "$h42/g-target.md" "$g42"
+sync42 >/dev/null; [ -L "$g42" ] && cmp -s "$h42/g-target.md" "$h42/rtk.md" || fail "[42] symlinked GEMINI.md was written"
+for m42 in 'x\n<!-- oh-my-env:cua-computer-use begin -->\n' \
+  'x\n<!-- oh-my-env:cua-computer-use end --><!-- oh-my-env:cua-computer-use begin -->\n' \
+  'x\n<!-- oh-my-env:cua-computer-use end -->\n<!-- oh-my-env:cua-computer-use begin -->\n' \
+  'x <!-- oh-my-env:cua-computer-use begin -->\nr\n<!-- oh-my-env:cua-computer-use end -->\n'; do
+  printf "$m42" > "$h42/g2.md"; command rm -f "$g42"; cp "$h42/g2.md" "$g42"; : > "$TMP/t42.log"
+  [ "$(sync42)" -ge 1 ] && cmp -s "$g42" "$h42/g2.md" && grep -q "fail agy: malformed" "$TMP/t42.log" || fail "[42] malformed block not refused as is: $m42"
+done
+
 echo "smoke-refactor OK"
