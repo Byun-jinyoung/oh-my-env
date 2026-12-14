@@ -8,7 +8,7 @@ import json
 from html import escape
 from pathlib import Path
 
-from .manifest import Deck, Slide
+from .manifest import KEY_CSS, Deck, Slide, key_spans
 
 ASSETS = Path(__file__).resolve().parent
 CSP = ("default-src 'none'; script-src 'sha256-{js_hash}'; style-src 'unsafe-inline'; "
@@ -31,9 +31,16 @@ def _fill_values(fragment: str, deck: Deck) -> str:
     return fragment
 
 
+def _bullet(text: str, key_bold: bool) -> str:
+    """Escape every segment; only /2 decks wrap key spans, in a fixed attribute-free-of-input tag."""
+    if not key_bold:
+        return escape(text)
+    return "".join(f'<strong class="key">{escape(p)}</strong>' if key else escape(p) for p, key in key_spans(text))
+
+
 def _section(slide: Slide, deck: Deck, page: int, active: bool) -> str:
     panels = "".join(f'<div class="visual-panel">{_fill_values(f, deck)}</div>' for f in slide.canvas)
-    bullets = "".join(f"<li>{escape(b)}</li>" for b in slide.bullets)
+    bullets = "".join(f"<li>{_bullet(b, deck.key_bold)}</li>" for b in slide.bullets)
     return (
         f'<section class="slide{" active" if active else ""}" data-slide-id="{slide.id}">'
         f'<div class="section-number">{escape(slide.section_number)}</div>'
@@ -70,6 +77,8 @@ def render_deck(deck: Deck, slides: tuple[Slide, ...]) -> str:
                       for i, s in enumerate(slides))
     sections = "".join(_section(s, deck, i + 1, i == 0) for i, s in enumerate(slides))
     css = (ASSETS / "shell.css").read_text(encoding="utf-8")
+    if deck.key_bold:
+        css += KEY_CSS + "\n"
     js = (ASSETS / "runtime.js").read_text(encoding="utf-8")
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'

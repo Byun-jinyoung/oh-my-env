@@ -8,7 +8,8 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
-from .manifest import MAX_BULLETS, VALUE_HOOK_RE, Deck, active_content
+from .manifest import (KEY_CSS, MAX_BULLETS, MAX_KEY_SPANS_SLIDE, VALUE_HOOK_RE, Deck, active_content,
+                       key_bold_problems)
 
 RULES = ("R-font", "R-header", "R-size", "R-bold", "R-box", "R-face")
 STAGE_RE = re.compile(r'<div id="stage-scaler">(.*)</div></main>', re.S)
@@ -42,7 +43,8 @@ class SlideScan:
     text: list = field(default_factory=list)
     title: list = field(default_factory=list)
     bullets: list = field(default_factory=list)
-    tags: list = field(default_factory=list)  # (tag, attrs dict)
+    tags: list = field(default_factory=list)  # (tag, attrs dict); a /2 key span is tagged "strong.key"
+    keys: list = field(default_factory=list)  # [bullet index, text parts, start, end] per key span
 
 
 class _Scanner(HTMLParser):
@@ -57,14 +59,26 @@ class _Scanner(HTMLParser):
     def _in(self, cls: str) -> bool:
         return any(cls in c for _, c in self.stack)
 
+    def _in_key(self) -> bool:
+        return any(t == "strong" and c == {"key"} for t, c in self.stack)
+
+    def _bullet_len(self) -> int:
+        return len("".join(self.slides[-1].bullets[-1])) if self.slides and self.slides[-1].bullets else 0
+
     def handle_starttag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
         classes = set(a.get("class", "").split())
         new_slide = tag == "section" and "slide" in classes and not self._in("slide")
         if new_slide:
             self.slides.append(SlideScan(a.get("data-slide-id", f"#{len(self.slides) + 1}")))
+        key = (tag == "strong" and a == {"class": "key"} and self.stack and self.stack[-1][0] == "li"
+               and self._in("prose-zone") and bool(self.slides) and bool(self.slides[-1].bullets))
+        # Any tag inside a key span would hide its text from the caps, so it is a violation itself.
+        name = "key-child" if self._in_key() else "strong.key" if key else tag
+        if key:
+            self.slides[-1].keys.append([len(self.slides[-1].bullets) - 1, [], self._bullet_len(), None])
         if self.slides and (new_slide or self._in("slide")):
-            self.slides[-1].tags.append((tag, a))
+            self.slides[-1].tags.append((name, a))
         if tag not in VOID:
             self.stack.append((tag, classes))
         if tag == "li" and self._in("prose-zone") and self.slides:
@@ -73,11 +87,14 @@ class _Scanner(HTMLParser):
     def handle_startendtag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
         if self.slides and self._in("slide"):
-            self.slides[-1].tags.append((tag, a))
+            self.slides[-1].tags.append(("key-child" if self._in_key() else tag, a))
 
     def handle_endtag(self, tag):
         for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i][0] == tag:
+                if self.stack[i] == ("strong", {"key"}) and self.slides and self.slides[-1].keys \
+                        and self.slides[-1].keys[-1][3] is None:
+                    self.slides[-1].keys[-1][3] = self._bullet_len()
                 del self.stack[i:]
                 break
 
@@ -94,6 +111,8 @@ class _Scanner(HTMLParser):
             slide.title.append(data)
         if tags and "li" in tags and self._in("prose-zone") and slide.bullets:
             slide.bullets[-1].append(data)
+            if self._in_key() and slide.keys:
+                slide.keys[-1][1].append(data)
 
 
 def scan(document: str) -> _Scanner:
@@ -117,8 +136,24 @@ def _style_props(style: str) -> dict:
     return out
 
 
-def _css_rules(css: str) -> list[Violation]:
+def _strip_key_css(css: str) -> str:
+    """Remove the one bold rule a /2 deck may carry, only where it starts a rule of its own.
+
+    Preceded by anything but the start or a closing brace, it would be the tail of another
+    selector list (".slide-title," + KEY_CSS) and must stay to be judged.
+    """
+    i = css.find(KEY_CSS)
+    while i != -1:
+        if css[:i].rstrip()[-1:] in ("", "}"):
+            return css[:i] + css[i + len(KEY_CSS):]
+        i = css.find(KEY_CSS, i + 1)
+    return css
+
+
+def _css_rules(css: str, key_bold: bool = False) -> list[Violation]:
     found = []
+    if key_bold:
+        css = _strip_key_css(css)
     stack = re.search(r"--font-sans\s*:\s*([^;]+);", css)
     if not stack or not stack.group(1).strip().startswith(FONT_STACK_HEAD):
         found.append(Violation("R-font", "css", "--font-sans must start with Helvetica Neue"))
@@ -139,7 +174,22 @@ def _css_rules(css: str) -> list[Violation]:
     return found
 
 
-def _slide_rules(s: SlideScan) -> list[Violation]:
+def _key_rules(s: SlideScan, bullets: list[str]) -> list[Violation]:
+    found = []
+    if len(s.keys) > MAX_KEY_SPANS_SLIDE:
+        found.append(Violation("R-bold", s.id, f"{len(s.keys)} key spans (max {MAX_KEY_SPANS_SLIDE})"))
+    for i, b in enumerate(bullets):
+        spans = [len("".join(parts).split()) for j, parts, _, _ in s.keys if j == i]
+        found += [Violation("R-bold", s.id, f"{p}: {b[:40]!r}") for p in key_bold_problems(len(b.split()), spans)] \
+            if spans else []
+    raw = ["".join(b) for b in s.bullets]
+    for (j, _, _, end), (k, _, start, _) in zip(s.keys, s.keys[1:]):
+        if j == k and end is not None and not raw[j][end:start].strip():
+            found.append(Violation("R-bold", s.id, f"adjacent key spans read as one: {raw[j][:40]!r}"))
+    return found
+
+
+def _slide_rules(s: SlideScan, key_bold: bool = False) -> list[Violation]:
     found = []
     title = "".join(s.title).strip()
     if not title:
@@ -159,7 +209,8 @@ def _slide_rules(s: SlideScan) -> list[Violation]:
         if size and (_px(size) is None or _px(size) < MIN_TEXT_PX):
             found.append(Violation("R-size", s.id, f"<{tag}> font-size {size}"))
         weight = (a.get("font-weight") or style.get("font-weight", "")).lower()
-        if tag in ("b", "strong") or weight in ("bold", "bolder") or weight[:1] in "6789" and weight:
+        if tag in ("b", "strong", "key-child") or tag == "strong.key" and not key_bold or \
+                weight in ("bold", "bolder") or weight[:1] in "6789" and weight:
             found.append(Violation("R-bold", s.id, f"bold <{tag}>"))
         classes = set(a.get("class", "").split())
         if classes & BOX_CLASSES:
@@ -169,22 +220,30 @@ def _slide_rules(s: SlideScan) -> list[Violation]:
         if tag == "rect" and a.get("stroke", "none").lower() != "none" and \
                 a.get("fill", "#000").lower() not in LIGHT_FILLS:
             found.append(Violation("R-box", s.id, "filled and outlined <rect> card"))
+    if key_bold:
+        found += _key_rules(s, bullets)
     visible = " ".join(" ".join(s.text).split())
+    # Inline tags split text nodes; a bullet or title read unsplit catches "CR-<strong>1584</strong>".
+    texts = [visible, "".join(s.title)] + ["".join(b) for b in s.bullets]
     for label, pattern in FACE_PATTERNS:
-        m = pattern.search(visible)
+        m = next((m for m in map(pattern.search, texts) if m), None)
         if m:
             found.append(Violation("R-face", s.id, f"visible {label}: {m.group(0).strip()!r}"))
     return found
 
 
-def lint(document: str) -> list[Violation]:
-    """Return every R-* violation; an empty list means all six rules pass."""
+def lint(document: str, key_bold: bool = False) -> list[Violation]:
+    """Return every R-* violation; an empty list means all six rules pass.
+
+    `key_bold` (a /2 deck) admits bounded <strong class="key"> spans in bullets; the default is the
+    strict /1 contract with no bold at all.
+    """
     scanner = scan(document)
-    found = _css_rules("\n".join(scanner.styles))
+    found = _css_rules("\n".join(scanner.styles), key_bold)
     if not scanner.slides:
         found.append(Violation("R-header", "deck", "no slides"))
     for s in scanner.slides:
-        found.extend(_slide_rules(s))
+        found.extend(_slide_rules(s, key_bold))
     return found
 
 
@@ -253,7 +312,7 @@ def parity(document: str, deck: Deck, slides: tuple) -> list[str]:
 
 def check_all(document: str, deck: Deck, slides: tuple) -> tuple[dict, list[str]]:
     """Return per-gate PASS/FAIL and the readable problems behind any FAIL."""
-    violations = lint(document)
+    violations = lint(document, deck.key_bold)
     nets = network_urls(document)
     par = parity(document, deck, slides)
     checks = {rule: "FAIL" if any(v.rule == rule for v in violations) else "PASS" for rule in RULES}

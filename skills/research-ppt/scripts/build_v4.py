@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from v4.manifest import SCHEMA, Deck, ManifestError, load_manifest, sha256_bytes  # noqa: E402
+from v4.manifest import Deck, ManifestError, load_manifest, sha256_bytes  # noqa: E402
 from v4.render import render_deck  # noqa: E402
 from v4.verify import check_all  # noqa: E402
 
@@ -53,7 +53,7 @@ def _check_approval(path: Path, deck: Deck) -> str:
         raise Rejected('approval must contain "approved": true')
     if approval.get("stage") != "a2":
         raise Rejected("approval must be an a2 receipt")
-    current = {"schema": SCHEMA, "deck_id": deck.deck_id, "prototype_slide": deck.prototype,
+    current = {"schema": deck.schema, "deck_id": deck.deck_id, "prototype_slide": deck.prototype,
                "manifest_sha256": deck.manifest_sha256, "sources": deck.sources}
     stale = [k for k in APPROVAL_PINS if approval.get(k) != current[k]]
     if stale:
@@ -167,7 +167,7 @@ def _write(out_dir: Path, document: bytes, receipt: dict, browser: bool, slide_c
 
 def build(args: argparse.Namespace) -> None:
     deck = load_manifest(args.manifest)
-    receipt = {"schema": SCHEMA, "stage": args.stage, "deck_id": deck.deck_id,
+    receipt = {"schema": deck.schema, "stage": args.stage, "deck_id": deck.deck_id,
                "prototype_slide": deck.prototype, "manifest_sha256": deck.manifest_sha256,
                "sources": deck.sources}
     if args.stage == "a2":

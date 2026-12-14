@@ -1,4 +1,4 @@
-"""Load and validate a v4 deck manifest (schema `research-ppt-v4/1`).
+"""Load and validate a v4 deck manifest (schema `research-ppt-v4/1`, or `/2` for key-phrase bold).
 
 The manifest is a trust boundary: paths stay inside the manifest folder, source bytes must
 match their recorded SHA-256, and canvas snippets may not carry scripts, styles or network URLs.
@@ -15,6 +15,11 @@ from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
 SCHEMA = "research-ppt-v4/1"
+# /2 adds **key phrase** bold in bullets; /1 decks render byte-identically and stay bold-free.
+SCHEMA_KEY_BOLD = "research-ppt-v4/2"
+SCHEMAS = (SCHEMA, SCHEMA_KEY_BOLD)
+KEY_CSS = ".prose-zone li strong.key{font-weight:700}"
+MAX_KEY_SPANS_BULLET, MAX_KEY_WORDS, MAX_KEY_SPANS_SLIDE = 2, 6, 4
 LAYOUT_SLOTS = {"wide": 1, "split": 2, "split_60_40": 2, "stack": 2, "dense_table": 1, "algo_grid": 2}
 CANVAS_KINDS = ("svg", "html", "table")
 ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -67,6 +72,11 @@ class Deck:
     values: dict  # key -> Value
     slides: tuple[Slide, ...]
     prototype: str
+    schema: str = SCHEMA
+
+    @property
+    def key_bold(self) -> bool:
+        return self.schema == SCHEMA_KEY_BOLD
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -192,6 +202,33 @@ def _canvas_item(item: object, base: Path, label: str) -> str:
     return _check_snippet(text, label)
 
 
+def key_spans(bullet: str) -> list[tuple[str, bool]]:
+    """Split a /2 bullet into (text, is_key) segments; raise ValueError on a malformed marker."""
+    parts = bullet.split("**")
+    if len(parts) % 2 == 0:
+        raise ValueError("unpaired ** marker")
+    for i in range(1, len(parts), 2):
+        key, before, after = parts[i], parts[i - 1], parts[i + 1]
+        if not key.strip() or key != key.strip() or "*" in key:
+            raise ValueError(f"empty, padded or nested key span {key!r}")
+        if before[-1:].isalnum() or after[:1].isalnum() or "_" in (before[-1:], after[:1]):
+            raise ValueError(f"** marker inside a word around {key!r}")
+        if i + 2 < len(parts) and not after.strip():
+            raise ValueError(f"key span {key!r} touches the next one; join them or put words between")
+    return [(p, i % 2 == 1) for i, p in enumerate(parts) if p]
+
+
+def key_bold_problems(words: int, spans: list[int]) -> list[str]:
+    """Per-bullet caps on key spans, given the bullet's word count and each span's word count."""
+    problems = []
+    if len(spans) > MAX_KEY_SPANS_BULLET:
+        problems.append(f"{len(spans)} key spans in one bullet (max {MAX_KEY_SPANS_BULLET})")
+    problems += [f"key span of {n} words (need 1-{MAX_KEY_WORDS})" for n in spans if not 1 <= n <= MAX_KEY_WORDS]
+    if 2 * sum(spans) >= words:
+        problems.append(f"{sum(spans)} of {words} words bold (must be under half)")
+    return problems
+
+
 def _text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ManifestError(f"{label}: must be a non-empty string")
@@ -205,8 +242,9 @@ def load_manifest(path: Path | str) -> Deck:
         data = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ManifestError(f"cannot read manifest ({e.__class__.__name__})") from None
-    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
-        raise ManifestError(f"manifest schema must be {SCHEMA!r}")
+    if not isinstance(data, dict) or data.get("schema") not in SCHEMAS:
+        raise ManifestError(f"manifest schema must be one of {SCHEMAS}")
+    schema = data["schema"]
     base = path.resolve().parent
     deck_id = _text(data.get("deck_id"), "deck_id")
     if not ID_RE.match(deck_id):
@@ -273,9 +311,24 @@ def load_manifest(path: Path | str) -> Deck:
         bullets = s.get("bullets")
         if not isinstance(bullets, list) or not 1 <= len(bullets) <= MAX_BULLETS:
             raise ManifestError(f"{label}: needs 1-{MAX_BULLETS} bullets")
+        slide_spans = 0
         for b in bullets:
-            if not isinstance(b, str) or not SENTENCE_RE.match(b.strip()) or HANGUL_RE.search(b):
+            plain = b
+            if schema == SCHEMA_KEY_BOLD and isinstance(b, str):
+                try:
+                    segs = key_spans(b.strip())
+                except ValueError as e:
+                    raise ManifestError(f"{label}: {e} in bullet {b!r}") from None
+                plain = "".join(p for p, _ in segs)
+                spans = [len(p.split()) for p, key in segs if key]
+                problems = key_bold_problems(len(plain.split()), spans) if spans else []
+                if problems:
+                    raise ManifestError(f"{label}: {'; '.join(problems)} in bullet {b!r}")
+                slide_spans += len(spans)
+            if not isinstance(b, str) or not SENTENCE_RE.match(plain.strip()) or HANGUL_RE.search(b):
                 raise ManifestError(f"{label}: bullets must be complete English sentences: {b!r}")
+        if slide_spans > MAX_KEY_SPANS_SLIDE:
+            raise ManifestError(f"{label}: {slide_spans} key spans on one slide (max {MAX_KEY_SPANS_SLIDE})")
         notes = _text(s.get("notes_ko"), f"{label}.notes_ko")
         if not HANGUL_RE.search(notes):
             raise ManifestError(f"{label}: notes_ko must be written in Korean")
@@ -289,4 +342,4 @@ def load_manifest(path: Path | str) -> Deck:
     if prototype not in seen:
         raise ManifestError(f"prototype {prototype!r} is not a slide id")
     return Deck(deck_id=deck_id, title=_text(data.get("title"), "title"), manifest_sha256=sha256_bytes(raw),
-                sources=sources, values=values, slides=tuple(slides), prototype=prototype)
+                sources=sources, values=values, slides=tuple(slides), prototype=prototype, schema=schema)

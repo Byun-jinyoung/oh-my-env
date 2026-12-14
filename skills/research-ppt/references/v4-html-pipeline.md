@@ -16,7 +16,7 @@ python3 -B scripts/build_v4.py --manifest <deck>/manifest.json --out-dir <out> -
 
 Write `<out>` under the task workspace (`$TMPDIR`), never inside the vault or under `Research/`.
 
-## Manifest (`schema: research-ppt-v4/1`)
+## Manifest (`schema: research-ppt-v4/1` or `research-ppt-v4/2`)
 
 | Field | Rule |
 |---|---|
@@ -31,6 +31,7 @@ Write `<out>` under the task workspace (`$TMPDIR`), never inside the vault or un
 - A number on a slide is written as `<span data-value="key"></span>` (or a table value cell) and is filled from the source; never type the number into the snippet.
 - Snippets are parsed (entities decoded) and rejected for blocked tags (`script`, `style`, `iframe`, `object`, `embed`, `link`, `meta`, `base`, `form`, `foreignObject`), any `on*` handler or `style` attribute, `javascript:`/`vbscript:`/`data:` values, URL attributes (`href`, `xlink:href`, `src`, ...) that are not a local `#fragment`, `url()` that is not `url(#...)`, plain-text network URLs and `@import`. The same parser check runs on the rendered slides (`inert` gate).
 - `bullets`: 1-4 complete English sentences, shown below the figure in Light weight. `notes_ko`: Korean speaker notes, shown only in the Notes drawer.
+- Key-phrase bold (`research-ppt-v4/2` only): mark a key phrase in a bullet as `**phrase**`. Per bullet at most 2 spans of 1-6 words each, and bold words fewer than half the bullet's words; at most 4 spans per slide. Markers must pair, must not nest, pad or be empty, must not touch a letter, digit or `_` outside the span, and two spans need words between them. Nothing may nest inside a rendered key span, and the token gate also reads each bullet and title without the tag breaks. The span renders as `<strong class="key">` (Helvetica Neue Bold over the Light body); titles, notes and canvas snippets stay bold-free. A `/1` manifest renders `**` literally and its output bytes are unchanged.
 
 ## Gates (all must PASS; recorded in `receipt.checks`)
 
@@ -39,14 +40,14 @@ Write `<out>` under the task workspace (`$TMPDIR`), never inside the vault or un
 | `R-font` | any family other than the `"Helvetica Neue"` stack |
 | `R-header` | missing title; 0 or more than 4 bullets; a bullet that is not a sentence |
 | `R-size` | tokens below body 17.33 px, chart label 14.67 px, dense table 15 px; any text below 14.67 px |
-| `R-bold` | `<b>`, `<strong>`, weight 600+ |
+| `R-bold` | `<b>`, `<strong>`, weight 600+; in a `/2` deck only a `<strong class="key">` directly in a bullet within the caps above, and the one rule `.prose-zone li strong.key{font-weight:700}` |
 | `R-box` | card/callout/box classes, inline borders or backgrounds, filled and outlined SVG rects, box-shadow |
 | `R-face` | paths, commit hashes, ticket ids and code tokens in visible slide text (notes and provenance excluded) |
 | `offline` | any network URL in the output |
 | `inert` | handlers, executable or external URLs, or blocked tags inside the slide stage |
 | `parity` | `#deck-computed-values` or a DOM value that differs from the value recomputed from the SHA-checked source; rendered slide ids or order that differ from the stage's slides; a key or hook count that differs from what those slides expect, including a value missing from both |
 
-Slide CSS comes only from `scripts/v4/shell.css`; there is no per-slide CSS. The CSP allows only the shipped runtime by hash (`script-src 'sha256-...'`, no `unsafe-inline`), so an injected handler or `javascript:` URL is blocked by the browser even if a gate missed it. The `#deck-provenance` island records the manifest SHA, every source path and SHA, and which sources each slide uses.
+Slide CSS comes only from `scripts/v4/shell.css` (plus that one key-span rule, appended for `/2` decks so `/1` output stays byte-identical); there is no per-slide CSS. The CSP allows only the shipped runtime by hash (`script-src 'sha256-...'`, no `unsafe-inline`), so an injected handler or `javascript:` URL is blocked by the browser even if a gate missed it. The `#deck-provenance` island records the manifest SHA, every source path and SHA, and which sources each slide uses.
 
 ## Approval binding
 

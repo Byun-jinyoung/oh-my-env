@@ -15,7 +15,7 @@ sys.path.insert(0, str(SCRIPTS))
 import build_v4  # noqa: E402
 import copy  # noqa: E402
 from v4 import verify  # noqa: E402
-from v4.manifest import LAYOUT_SLOTS, ManifestError, load_manifest  # noqa: E402
+from v4.manifest import KEY_CSS, LAYOUT_SLOTS, ManifestError, load_manifest  # noqa: E402
 from v4.render import render_deck  # noqa: E402
 
 SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" class="condition-chart">'
@@ -429,6 +429,141 @@ class StageTests(V4Case):
             self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(out), "--stage", "a2"), 0)
             hashes.append((sha(out / "deck.html"), sha(out / "receipt.json")))
         self.assertEqual(hashes[0], hashes[1])
+
+
+
+class KeyBoldTests(V4Case):
+    """research-ppt-v4/2: bounded **key phrase** bold in bullets; /1 stays bold-free."""
+
+    TWO_SPANS = "The **mean RMSD** rises as **repulsion grows** across all six replicas."
+
+    def v2(self, bullets) -> Fixture:
+        fx = self.fixture(bullets=bullets)
+        fx.manifest["schema"] = "research-ppt-v4/2"
+        fx.write()
+        return fx
+
+    def v2_html(self, bullets=None):
+        deck = load_manifest(self.v2(bullets or [self.TWO_SPANS, "A **wider ensemble** follows from it here."]).write())
+        return deck, render_deck(deck, deck.slides)
+
+    def test_v1_keeps_markers_literal_and_strict(self):
+        deck = load_manifest(self.fixture(bullets=["The **key** term stays literal here."]).write())
+        html = render_deck(deck, deck.slides)
+        self.assertIn("<li>The **key** term stays literal here.</li>", html)
+        self.assertNotIn("<strong", html)
+        self.assertNotIn(KEY_CSS, html)
+        self.assertEqual(verify.lint(html), [])
+        self.assertEqual(deck.schema, "research-ppt-v4/1")
+
+    def test_v2_bounded_spans_pass_every_gate(self):
+        deck, html = self.v2_html()
+        self.assertEqual(html.count('<strong class="key">'), 3)
+        self.assertEqual(html.count(KEY_CSS), 1)
+        self.assertIn('<strong class="key">mean RMSD</strong>', html)
+        checks, problems = verify.check_all(html, deck, deck.slides)
+        self.assertEqual(problems, [])
+        self.assertTrue(all(v == "PASS" for v in checks.values()), checks)
+        # The strict /1 contract refuses both halves: the key span itself and its bold CSS rule.
+        no_css = html.replace(KEY_CSS, "")
+        no_span = html.replace('<strong class="key">', "<span>").replace("</strong>", "</span>")
+        for doc in (no_css, no_span):
+            self.assertEqual([v.rule for v in verify.lint(doc)], ["R-bold"] * (3 if doc is no_css else 1))
+            self.assertEqual(verify.lint(doc, key_bold=True), [])
+        # 4 spans on a slide, a 6-word span, and markers next to punctuation are inside the caps
+        load_manifest(self.v2([self.TWO_SPANS, "Then (**the wider ensemble of sampled states**) persists for every seed we ran today.",
+                               "A **second** check and a third check agree on this point."]).write())
+
+    def test_v2_escapes_span_text(self):
+        _, html = self.v2_html(["The **<i>tag</i>** text stays inert in this bullet."])
+        self.assertIn('<strong class="key">&lt;i&gt;tag&lt;/i&gt;</strong>', html)
+
+    def test_v2_manifest_rejects_malformed_or_excess_bold(self):
+        for bad in (
+            ["The **mean RMSD rises with repulsion."],                       # unpaired
+            ["The **mean **RMSD** rises** with repulsion today."],           # nested
+            ["The **** mean RMSD rises with repulsion."],                     # empty
+            ["The ** mean** RMSD rises with repulsion."],                     # padded
+            ["The mean**RMSD** rises with repulsion here."],                  # in a word
+            ["Across many seeds and every condition we ran this month, the **one two three four five six seven** "
+             "words stayed stable."],                                         # 7 words
+            ["**Mean RMSD** rises here."],                                    # half the words
+            ["**The whole sentence is bold.**"],                              # whole sentence
+            ["A **b** c **d** e **f** g h i j k l m n."],                     # 3 spans in a bullet
+            [self.TWO_SPANS, self.TWO_SPANS, "A **wider ensemble** follows from it here."],  # 5 per slide
+            ["**lower** case start after stripping markers."],               # not a sentence
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ManifestError):
+                load_manifest(self.v2(bad).write())
+
+    def test_v2_verify_rejects_bold_outside_bounded_bullet_spans(self):
+        deck, html = self.v2_html()
+        key = '<strong class="key">'
+        tampered = {
+            "title": re.sub(r'(<h1 class="slide-title">)', r"\1" + key + "Bold</strong> ", html, count=1),
+            "canvas": html.replace('<div class="visual-panel">', '<div class="visual-panel">' + key + "x</strong>", 1),
+            "notes": html.replace('<aside class="speaker-notes">', '<aside class="speaker-notes">' + key + "x</strong>", 1),
+            "b": html.replace(key + "mean RMSD", "<b>mean RMSD", 1),
+            "extra class": html.replace(key + "mean RMSD", '<strong class="key x">mean RMSD', 1),
+            "bare strong": html.replace(key + "mean RMSD", "<strong>mean RMSD", 1),
+            "inline weight": html.replace("<li>A ", '<li><span style="font-weight:600">A</span> ', 1),
+            "nested": html.replace(key + "mean RMSD", key + "<strong>mean</strong> RMSD", 1),
+            "extra css": html.replace(KEY_CSS, KEY_CSS + ".slide-title{font-weight:700}", 1),
+            "second css copy": html.replace(KEY_CSS, KEY_CSS + KEY_CSS, 1),
+            "7-word span": html.replace("</ul></section>", "<li>Across many independent seeds and every condition we ran "
+                                        "this month, the " + key + "one two three four five six seven</strong> words "
+                                        "stayed stable.</li></ul></section>", 1),
+            "half bold": html.replace("follows from it here.", "</li>", 1).replace("</li></li>", "</li>", 1),
+            "5 per slide": html.replace("</ul></section>", "<li>A " + key + "b</strong> c " + key + "d</strong> e f g h.</li>"
+                                        "</ul></section>", 1),
+        }
+        for name, doc in tampered.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(doc, html)
+                self.assertIn("R-bold", {v.rule for v in verify.lint(doc, key_bold=True)})
+        detail = [v.detail for v in verify.lint(tampered["7-word span"], key_bold=True) if v.rule == "R-bold"]
+        self.assertEqual(detail, ["key span of 7 words (need 1-6): 'Across many independent seeds and every '"])
+
+    def test_v2_review_bypasses_stay_closed(self):
+        """Regressions for the three bypasses found in review (nested tag, split token, CSS piggyback)."""
+        deck, html = self.v2_html()
+        key = '<strong class="key">'
+        li = '<li>A ' + key + "wider ensemble</strong> follows from it here.</li>"
+        self.assertIn(li, html)
+        cases = {
+            "tag inside a key span": html.replace(li, "<li>" + key + "The <span>entire bullet sentence is visually bold "
+                                                  "inside this span today.</span></strong></li>"),
+            "void tag inside a key span": html.replace(li, '<li>A ' + key + "wider<br>ensemble</strong> follows from it here.</li>"),
+            "glued key spans": html.replace(li, '<li>A ' + key + "wider</strong>" + key + "ensemble</strong> follows from it.</li>"),
+            "space-glued key spans": html.replace(li, '<li>A ' + key + "wider</strong> " + key + "ensemble</strong> follows on.</li>"),
+            "selector piggyback": html.replace(KEY_CSS, ".slide-title," + KEY_CSS, 1),
+            "selector piggyback across a newline": html.replace(KEY_CSS, ".slide-title,\n" + KEY_CSS, 1),
+        }
+        for name, doc in cases.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(doc, html)
+                self.assertIn("R-bold", {v.rule for v in verify.lint(doc, key_bold=True)})
+        # Text under the nested tag still counts toward the caps (fail-closed both ways).
+        self.assertIn("11 of 11 words bold", " ".join(v.detail for v in verify.lint(cases["tag inside a key span"], True)))
+        for name, doc in {"ticket": html.replace(li, "<li>Ticket CR-" + key + "1584</strong> tracks this change here.</li>"),
+                          "code token": html.replace(li, "<li>The foo_" + key + "bar</strong> flag tracks this here.</li>")}.items():
+            with self.subTest(name=name):
+                self.assertIn("R-face", {v.rule for v in verify.lint(doc, key_bold=True)})
+        # The manifest refuses the same constructs before rendering.
+        for bad in (["The foo_**bar** flag tracks this change here."], ["The **bar**_x flag tracks this change here."],
+                    ["The **a****b** signal tracks this change here today."],
+                    ["The **wider** **ensemble** follows from the repulsion here."]):
+            with self.subTest(bad=bad), self.assertRaises(ManifestError):
+                load_manifest(self.v2(bad).write())
+        # A hyphen next to a marker is ordinary prose; the token gate still sees the rendered ticket.
+        deck = load_manifest(self.v2(["Ticket CR-**1584** tracks this change in the queue."]).write())
+        checks, _ = verify.check_all(render_deck(deck, deck.slides), deck, deck.slides)
+        self.assertEqual(checks["R-face"], "FAIL")
+
+    def test_v2_receipt_records_schema(self):
+        manifest = self.v2([self.TWO_SPANS]).write()
+        self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2"), 0)
+        self.assertEqual(json.loads((self.out / "receipt.json").read_text())["schema"], "research-ppt-v4/2")
 
 
 if __name__ == "__main__":
