@@ -1,6 +1,7 @@
 """Tests for the v4 HTML/SVG deck pipeline (stdlib only)."""
 
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -16,7 +17,7 @@ import build_v4  # noqa: E402
 import copy  # noqa: E402
 from v4 import verify  # noqa: E402
 from v4.manifest import KEY_CSS, LAYOUT_SLOTS, ManifestError, load_manifest  # noqa: E402
-from v4.render import render_deck  # noqa: E402
+from v4.render import GEOMETRY_V2, render_deck  # noqa: E402
 
 SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" class="condition-chart">'
        '<line x1="0" y1="190" x2="400" y2="190" class="grid"/>'
@@ -564,6 +565,112 @@ class KeyBoldTests(V4Case):
         manifest = self.v2([self.TWO_SPANS]).write()
         self.assertEqual(self.cli("--manifest", str(manifest), "--out-dir", str(self.out), "--stage", "a2"), 0)
         self.assertEqual(json.loads((self.out / "receipt.json").read_text())["schema"], "research-ppt-v4/2")
+
+
+class GeometryTests(V4Case):
+    """research-ppt-v4/2 R1-R5: the adaptive spatial-harmony CSS and the rendered-box gate."""
+
+    # A /1 deck must render to these exact bytes forever; shell.css is shared, so an edit meant for
+    # /2 that lands there changes every published /1 receipt. Update only with that consequence in hand.
+    V1_GOLDEN = "b56b0ee4bd45bb62700d0d8de54cb23a3cb247bafca4970529639fd5d3caeadb"
+
+    def measurement(self, **over) -> dict:
+        """One slide laid out exactly as Chrome reports a passing split slide."""
+        panel = {"box": {"t": 132.0, "b": 547.8, "l": 32.0, "r": 616.0},
+                 "svgs": [{"t": 132.0, "b": 547.8, "l": 32.0, "r": 616.0}],
+                 "inner": {"t": 132.0, "b": 547.8}}
+        right = copy.deepcopy(panel)
+        right["box"]["l"], right["box"]["r"] = 664.0, 1248.0
+        right["svgs"] = []
+        m = {"id": "s01", "layout": "split", "width": 1280.0,
+             "sep": {"t": 9.0, "b": 54.0, "l": 54.0, "r": 56.4}, "band": {"t": 50.0, "b": 104.0, "l": 8.0, "r": 1272.0},
+             "canvas": {"t": 132.0, "b": 547.8, "l": 32.0, "r": 1248.0},
+             "prose": {"t": 579.8, "b": 668.0, "l": 32.0, "r": 1248.0},
+             "ul": {"t": 579.8, "b": 662.0, "l": 56.0, "r": 1248.0},
+             "page": {"t": 684.0, "b": 704.2, "l": 1249.7, "r": 1258.0},
+             "titleScroll": 600, "titleClient": 1228, "panels": [panel, right]}
+        m.update(over)
+        return m
+
+    def test_v1_renders_to_the_stored_golden_bytes(self):
+        deck = load_manifest(self.fixture().write())
+        html = render_deck(deck, deck.slides)
+        self.assertEqual(hashlib.sha256(html.encode("utf-8")).hexdigest(), self.V1_GOLDEN,
+                         "v4/1 output changed: shell.css or the /1 render path was edited")
+
+    def test_geometry_css_is_v2_only(self):
+        deck = load_manifest(self.fixture().write())
+        self.assertNotIn("GEOMETRY", render_deck(deck, deck.slides))
+        self.assertNotIn(".canvas-zone[data-layout=\"dense_table\"]{flex", render_deck(deck, deck.slides))
+        fx = self.fixture()
+        fx.manifest["schema"] = "research-ppt-v4/2"
+        v2 = load_manifest(fx.write())
+        html = render_deck(v2, v2.slides)
+        self.assertIn(GEOMETRY_V2, html)
+        self.assertEqual(html.count(GEOMETRY_V2), 1)
+        # R1 overlap, R3 print parity and R4 panel-level centring are the three load-bearing rules.
+        self.assertIn(".section-separator{width:2.4px;height:45px}", html)
+        self.assertIn("#deck-root.print-all .slide{display:flex}", html)
+        self.assertIn("@media print{.slide{display:flex}}", html)
+        self.assertIn(".visual-panel{display:flex;flex-direction:column;justify-content:center}", html)
+        self.assertEqual(verify.lint(html, key_bold=True), [])
+
+    def test_gate_passes_a_well_formed_slide(self):
+        self.assertEqual(build_v4._geometry_problems([self.measurement()]), [])
+
+    def test_gate_catches_every_spatial_defect(self):
+        short = {"t": 9.0, "b": 43.0, "l": 54.0, "r": 57.0}          # the 7px white seam
+        tight = {"t": 112.0, "b": 547.8, "l": 32.0, "r": 1248.0}      # 8px below the band
+        clipped = {"box": {"t": 132.0, "b": 500.0, "l": 32.0, "r": 616.0},
+                   "svgs": [{"t": 119.0, "b": 532.0, "l": 32.0, "r": 616.0}],
+                   "inner": {"t": 119.0, "b": 532.0}}
+        cases = {
+            "header seam": {"sep": short},
+            "band to canvas": {"canvas": tight},
+            "canvas to prose": {"prose": {"t": 563.8, "b": 668.0, "l": 32.0, "r": 1248.0}},
+            "outer margins": {"canvas": {"t": 132.0, "b": 547.8, "l": 26.0, "r": 1248.0}},
+            "title clipped": {"titleScroll": 1400},
+            "panel gap": {"panels": [self.measurement()["panels"][0]] * 2},
+            "panels unbalanced": {"panels": [self.measurement()["panels"][0],
+                                             dict(self.measurement()["panels"][1],
+                                                  inner={"t": 400.0, "b": 500.0})]},
+            "clips its figure": {"panels": [clipped, self.measurement()["panels"][1]]},
+            "prose to page number": {"ul": {"t": 579.8, "b": 676.0, "l": 56.0, "r": 1248.0}},
+        }
+        for expected, over in cases.items():
+            with self.subTest(expected=expected):
+                problems = build_v4._geometry_problems([self.measurement(**over)])
+                self.assertTrue(any(expected in p for p in problems), problems)
+
+    def test_gate_checks_stacked_panels_and_sparse_balance(self):
+        stacked = self.measurement(layout="stack", panels=[
+            {"box": {"t": 132.0, "b": 340.0, "l": 32.0, "r": 1248.0}, "svgs": [], "inner": {"t": 132.0, "b": 340.0}},
+            {"box": {"t": 350.0, "b": 547.8, "l": 32.0, "r": 1248.0}, "svgs": [], "inner": {"t": 350.0, "b": 547.8}}])
+        self.assertTrue(any("stacked panel gap" in p for p in build_v4._geometry_problems([stacked])))
+        # A sparse slide may float, but not toward one edge: 150px above against 22px below.
+        lopsided = self.measurement(canvas={"t": 254.0, "b": 547.8, "l": 32.0, "r": 1248.0})
+        self.assertTrue(any("lopsided" in p for p in build_v4._geometry_problems([lopsided])))
+        # Centred slack of the same size is fine.
+        centred = self.measurement(canvas={"t": 190.0, "b": 547.8, "l": 32.0, "r": 1248.0},
+                                   ul={"t": 579.8, "b": 610.0, "l": 56.0, "r": 1248.0})
+        self.assertEqual(build_v4._geometry_problems([centred]), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "playwright not installed")
+    def test_real_browser_check_passes_every_layout_and_bullet_count(self):
+        """Render split, stack, dense_table and wide with 1-4 bullets and gate the real boxes."""
+        fx = self.fixture(("split", "stack", "dense_table", "wide"))
+        fx.manifest["schema"] = "research-ppt-v4/2"
+        counts = (["Only one bullet carries this slide today."],
+                  ["First point lands here.", "Second point lands here.", "Third point lands here."],
+                  ["One point here now.", "Two points here now.", "Three here now.", "Four here now."],
+                  ["Two points only here.", "And the second one here."])
+        for slide, bullets in zip(fx.manifest["slides"], counts):
+            slide["bullets"] = bullets
+        fx.manifest["slides"][0]["bullets"] = ["The **mean RMSD** rises as repulsion grows across replicas."]
+        deck = load_manifest(fx.write())
+        path = self.root / "deck.html"
+        path.write_text(render_deck(deck, deck.slides), encoding="utf-8")
+        build_v4._browser_check(path, len(deck.slides), geometry=True)  # raises Rejected on any gap
 
 
 if __name__ == "__main__":

@@ -14,6 +14,27 @@ ASSETS = Path(__file__).resolve().parent
 CSP = ("default-src 'none'; script-src 'sha256-{js_hash}'; style-src 'unsafe-inline'; "
        "img-src data:; font-src 'none'; connect-src 'none'")
 
+# research-ppt-v4/2 only (appended after shell.css, never seen by /1): R1-R5 adaptive spatial harmony.
+# R1 the section bar overlaps the title band, so no white seam survives DPR rounding.
+# R2/R3 the slide becomes a flex column with balanced four-side padding, so the zones adapt to how
+# much prose a slide carries instead of sitting at fixed offsets. The display rules are repeated at
+# the specificity shell.css uses for print, or `#deck-root.print-all .slide` would keep winning and
+# the PDF would not match the screen.
+# R4 the panel (not the grid) centres its own content: centring the grid makes the track height
+# indefinite, which drops `svg{height:100%}` back to the viewBox ratio and clips the figure.
+GEOMETRY_V2 = """
+.section-separator{width:2.4px;height:45px}
+.slide{flex-direction:column;justify-content:center;gap:32px;padding:132px 32px 52px}
+.slide.active,#deck-root.print-all .slide{display:flex}
+.canvas-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:1 1 auto;max-height:420px;
+min-height:0;gap:32px;align-items:stretch}
+.canvas-zone[data-layout="stack"]{gap:24px}
+.canvas-zone[data-layout="dense_table"]{flex:0 1 auto}
+.visual-panel{display:flex;flex-direction:column;justify-content:center}
+.prose-zone{position:static;left:auto;top:auto;width:100%;height:auto;flex:0 0 auto}
+@media print{.slide{display:flex}}
+"""
+
 
 def csp_for(js: str) -> str:
     """Allow only the shipped runtime: inline handlers and javascript: URLs stay blocked."""
@@ -78,7 +99,7 @@ def render_deck(deck: Deck, slides: tuple[Slide, ...]) -> str:
     sections = "".join(_section(s, deck, i + 1, i == 0) for i, s in enumerate(slides))
     css = (ASSETS / "shell.css").read_text(encoding="utf-8")
     if deck.key_bold:
-        css += KEY_CSS + "\n"
+        css += KEY_CSS + "\n" + GEOMETRY_V2
     js = (ASSETS / "runtime.js").read_text(encoding="utf-8")
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'

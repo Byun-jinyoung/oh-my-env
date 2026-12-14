@@ -64,8 +64,79 @@ def _check_approval(path: Path, deck: Deck) -> str:
     return sha256_bytes(raw)
 
 
-def _browser_check(deck_path: Path, slide_count: int) -> None:
-    """Click every control in a real Chromium; any failure raises Rejected."""
+EPS = 0.5  # sub-pixel slack: a flex gap can land a hair under its declared size
+HORIZONTAL = ("split", "split_60_40", "algo_grid")
+# Measure every slide at once, in print-all, where v4/2 lays slides out exactly as on screen.
+MEASURE_JS = """() => [...document.querySelectorAll('section.slide')].map(s => {
+  const p = s.getBoundingClientRect();
+  const r = e => { const b = e.getBoundingClientRect();
+    return {t: b.top - p.top, b: b.bottom - p.top, l: b.left - p.left, r: b.right - p.left}; };
+  const cz = s.querySelector('.canvas-zone');
+  const title = s.querySelector('.slide-title'), ul = s.querySelector('.prose-zone ul');
+  return {
+    id: s.dataset.slideId, layout: cz.dataset.layout, width: p.width,
+    sep: r(s.querySelector('.section-separator')), band: r(s.querySelector('.title-band')),
+    canvas: r(cz), prose: r(s.querySelector('.prose-zone')), ul: ul ? r(ul) : null,
+    page: r(s.querySelector('.page-number')),
+    titleScroll: title.scrollWidth, titleClient: title.clientWidth,
+    panels: [...s.querySelectorAll('.visual-panel')].map(el => {
+      const kids = [...el.children].map(r);
+      return {box: r(el), svgs: [...el.querySelectorAll('svg')].map(r),
+              inner: kids.length ? {t: Math.min(...kids.map(k => k.t)), b: Math.max(...kids.map(k => k.b))} : null};
+    })};
+})"""
+
+
+def _geometry_problems(slides: list) -> list[str]:
+    """R1-R5 spatial harmony, asserted on real rendered boxes (v4/2 only)."""
+    found = []
+    for m in slides:
+        def bad(detail: str, _id=m["id"]) -> None:
+            found.append(f"{_id}: {detail}")
+        top_margin = m["canvas"]["t"] - m["band"]["b"]
+        if m["sep"]["b"] < m["band"]["t"] + 1:
+            bad(f"header seam: separator ends {m['sep']['b']:.1f}, band starts {m['band']['t']:.1f}")
+        if top_margin < 24 - EPS:
+            bad(f"band to canvas {top_margin:.1f}px (min 24)")
+        if m["prose"]["t"] - m["canvas"]["b"] < 32 - EPS:
+            bad(f"canvas to prose {m['prose']['t'] - m['canvas']['b']:.1f}px (min 32)")
+        side = abs(m["canvas"]["l"] - (m["width"] - m["canvas"]["r"]))
+        if side > 2:
+            bad(f"outer margins differ by {side:.1f}px (max 2)")
+        if m["titleScroll"] > m["titleClient"] + 1:
+            bad(f"title clipped: {m['titleScroll']}px of text in {m['titleClient']}px")
+        panels = m["panels"]
+        if len(panels) == 2 and m["layout"] in HORIZONTAL:
+            gap = panels[1]["box"]["l"] - panels[0]["box"]["r"]
+            if gap < 28 - EPS:
+                bad(f"panel gap {gap:.1f}px (min 28)")
+            mids = [(p["inner"]["t"] + p["inner"]["b"]) / 2 for p in panels if p["inner"]]
+            if len(mids) == 2 and abs(mids[0] - mids[1]) > 12:
+                bad(f"panels unbalanced: content centres {abs(mids[0] - mids[1]):.1f}px apart (max 12)")
+        if len(panels) == 2 and m["layout"] == "stack":
+            gap = panels[1]["box"]["t"] - panels[0]["box"]["b"]
+            if gap < 20 - EPS:
+                bad(f"stacked panel gap {gap:.1f}px (min 20)")
+        for i, panel in enumerate(panels):
+            for svg in panel["svgs"]:
+                if svg["b"] > panel["box"]["b"] + EPS:
+                    bad(f"panel {i} clips its figure by {svg['b'] - panel['box']['b']:.1f}px")
+        if m["ul"] is None:
+            bad("no bullet list")
+            continue
+        bottom_margin = m["page"]["t"] - m["ul"]["b"]
+        if bottom_margin < 16 - EPS:
+            bad(f"prose to page number {bottom_margin:.1f}px (min 16)")
+        if top_margin + bottom_margin >= 60 and abs(top_margin - bottom_margin) > 24:
+            bad(f"sparse slide lopsided: {top_margin:.1f}px above, {bottom_margin:.1f}px below (max 24 apart)")
+    return found
+
+
+def _browser_check(deck_path: Path, slide_count: int, geometry: bool = False) -> None:
+    """Click every control in a real Chromium; any failure raises Rejected.
+
+    `geometry` adds the v4/2 spatial-harmony assertions on the real boxes.
+    """
     try:
         from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError:
@@ -102,6 +173,8 @@ def _browser_check(deck_path: Path, slide_count: int) -> None:
             shown = page.locator("#stage-scaler > .slide:visible").count()
             if shown != slide_count:
                 problems.append(f"print-all: {shown} of {slide_count} slides visible")
+            if geometry:
+                problems += _geometry_problems(page.evaluate(MEASURE_JS))
             browser.close()
     except PlaywrightError as e:
         problems.append(f"playwright: {str(e).splitlines()[0]}")
@@ -138,7 +211,8 @@ def _publish(stage: Path, out_dir: Path) -> None:
         raise
 
 
-def _write(out_dir: Path, document: bytes, receipt: dict, browser: bool, slide_count: int) -> None:
+def _write(out_dir: Path, document: bytes, receipt: dict, browser: bool, slide_count: int,
+           geometry: bool = False) -> None:
     """Build both files in a private scratch dir inside out_dir, then publish them together."""
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -149,7 +223,7 @@ def _write(out_dir: Path, document: bytes, receipt: dict, browser: bool, slide_c
     try:
         (stage / "deck.html").write_bytes(document)  # real suffix: browsers render file:// pages by it
         if browser:
-            _browser_check(stage / "deck.html", slide_count)
+            _browser_check(stage / "deck.html", slide_count, geometry)
             receipt["checks"]["browser"] = "PASS"
         text = json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
         (stage / "receipt.json").write_text(text, encoding="utf-8")
@@ -181,7 +255,7 @@ def build(args: argparse.Namespace) -> None:
         slides = deck.slides
     document, checks = _render_checked(deck, slides)
     receipt.update(slides=[s.id for s in slides], output_sha256=sha256_bytes(document), checks=checks)
-    _write(args.out_dir, document, receipt, args.browser_check, len(slides))
+    _write(args.out_dir, document, receipt, args.browser_check, len(slides), deck.key_bold)
 
 
 def main(argv: list[str] | None = None) -> int:
