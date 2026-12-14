@@ -55,6 +55,19 @@ def _slot(root: etree._Element, name: str) -> etree._Element:
     return matches[0]
 
 
+def _alignment(svg_root: etree._Element) -> tuple[float, float]:
+    """Where the fitted picture sits in its slot, from the SVG's own preserveAspectRatio.
+
+    Stage-1 figures that rely on `xMinYMid` are laid out against their left edge; centring them
+    (the default) would move the ink and lose the Stage-1 symmetry those figures were checked for.
+    """
+    align = (svg_root.get("preserveAspectRatio") or "xMidYMid").split()[0]
+    if align.lower() == "none":
+        return 0.5, 0.5
+    shares = {"Min": 0.0, "Mid": 0.5, "Max": 1.0}
+    return shares.get(align[1:4], 0.5), shares.get(align[5:8], 0.5)
+
+
 def _fitted_transform(transform: etree._Element, svg_bytes: bytes) -> etree._Element:
     fitted = copy.deepcopy(transform)
     offset = fitted.find(f"{{{A}}}off")
@@ -62,6 +75,7 @@ def _fitted_transform(transform: etree._Element, svg_bytes: bytes) -> etree._Ele
     if offset is None or extent is None:
         raise SvgEquationError("equation slot transform has no offset or extent")
     svg_root = etree.fromstring(svg_bytes)
+    share_x, share_y = _alignment(svg_root)
     view_box = svg_root.get("viewBox", "").split()
     if len(view_box) != 4:
         raise SvgEquationError("equation SVG has no four-value viewBox")
@@ -77,8 +91,8 @@ def _fitted_transform(transform: etree._Element, svg_bytes: bytes) -> etree._Ele
     scale = min(box_width / svg_width, box_height / svg_height)
     fitted_width = round(svg_width * scale)
     fitted_height = round(svg_height * scale)
-    offset.set("x", str(int(offset.get("x", "0")) + (box_width - fitted_width) // 2))
-    offset.set("y", str(int(offset.get("y", "0")) + (box_height - fitted_height) // 2))
+    offset.set("x", str(int(offset.get("x", "0")) + int((box_width - fitted_width) * share_x)))
+    offset.set("y", str(int(offset.get("y", "0")) + int((box_height - fitted_height) * share_y)))
     extent.set("cx", str(fitted_width))
     extent.set("cy", str(fitted_height))
     return fitted
@@ -90,6 +104,9 @@ def _picture(
     svg_relationship_id: str,
     equation_id: str,
     svg_bytes: bytes,
+    *,
+    name: str | None = None,
+    descr: str | None = None,
 ) -> etree._Element:
     identity = slot.find(f"{{{P}}}nvSpPr/{{{P}}}cNvPr")
     transform = slot.find(f"{{{P}}}spPr/{{{A}}}xfrm")
@@ -104,8 +121,8 @@ def _picture(
         nonvisual,
         f"{{{P}}}cNvPr",
         id=identity.get("id", "1"),
-        name=f"LaTeX SVG Equation::{equation_id}",
-        descr=f"Equation {equation_id}; exact LaTeX source is recorded in speaker notes",
+        name=name or f"LaTeX SVG Equation::{equation_id}",
+        descr=descr or f"Equation {equation_id}; exact LaTeX source is recorded in speaker notes",
     )
     picture_properties = etree.SubElement(nonvisual, f"{{{P}}}cNvPicPr")
     etree.SubElement(picture_properties, f"{{{A}}}picLocks", noChangeAspect="1")
@@ -147,36 +164,26 @@ def _ensure_content_type(files: dict[str, bytes], extension: str, content_type: 
         files["[Content_Types].xml"] = _xml(root)
 
 
-def replace_equations(
-    input_path: Path, manifest_path: Path, svg_dir: Path, output_path: Path
-) -> int:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    equations = manifest.get("equations")
-    if not isinstance(equations, list) or not equations:
-        raise SvgEquationError("manifest must contain a non-empty equations list")
+def insert_pictures(files: dict[str, bytes], items: list[dict[str, object]]) -> None:
+    """Replace each named slot with one SVG+PNG picture, in place, in an unpacked package.
 
-    with ZipFile(input_path) as archive:
-        files = {name: archive.read(name) for name in archive.namelist()}
-
+    An item is {id, slide, slot, svg_bytes, png_bytes, media_stem} plus optional {name, descr}.
+    This is the only place that writes picture XML, relationships and media parts; both the
+    equation CLI and the v4 Stage-2 bridge go through it.
+    """
     slide_roots: dict[str, etree._Element] = {}
     relationship_roots: dict[str, etree._Element] = {}
-    for equation in equations:
-        equation_id = equation["id"]
-        if not isinstance(equation_id, str) or not ID_PATTERN.fullmatch(equation_id):
-            raise SvgEquationError(f"invalid equation id: {equation_id!r}")
-        slide_number = int(equation["slide"])
-        slot_name = equation.get("slot", f"Equation Slot::{equation_id}")
+    for item in items:
+        item_id = item["id"]
+        if not isinstance(item_id, str) or not ID_PATTERN.fullmatch(item_id):
+            raise SvgEquationError(f"invalid picture id: {item_id!r}")
+        slot_name = item["slot"]
         if not isinstance(slot_name, str) or not slot_name:
-            raise SvgEquationError(f"equation {equation_id!r} has an invalid slot name")
-        svg_path = svg_dir / f"{equation_id}.svg"
-        png_path = svg_dir / f"{equation_id}.png"
-        if not svg_path.is_file():
-            raise FileNotFoundError(svg_path)
-        if not png_path.is_file():
-            raise FileNotFoundError(png_path)
-        svg_bytes = svg_path.read_bytes()
+            raise SvgEquationError(f"picture {item_id!r} has an invalid slot name")
+        svg_bytes = item["svg_bytes"]
+        media_stem = str(item["media_stem"])
 
-        slide_part = resolve_slide_part_path(files, slide_number)
+        slide_part = resolve_slide_part_path(files, int(item["slide"]))
         relationship_part = relationship_part_path(slide_part)
         if slide_part not in slide_roots:
             slide_roots[slide_part] = etree.fromstring(files[slide_part])
@@ -189,10 +196,10 @@ def replace_equations(
         slot = _slot(slide_root, slot_name)
         parent = slot.getparent()
         if parent is None:
-            raise SvgEquationError(f"equation slot {equation_id!r} has no parent")
+            raise SvgEquationError(f"picture slot {item_id!r} has no parent")
 
         fallback_relationship_id = _next_relationship_id(relationship_root)
-        fallback_media_name = f"research-ppt-equation-{equation_id}.png"
+        fallback_media_name = f"{media_stem}.png"
         etree.SubElement(
             relationship_root,
             f"{{{REL}}}Relationship",
@@ -201,7 +208,7 @@ def replace_equations(
             Target=posixpath.relpath(f"ppt/media/{fallback_media_name}", posixpath.dirname(slide_part)),
         )
         svg_relationship_id = _next_relationship_id(relationship_root)
-        svg_media_name = f"research-ppt-equation-{equation_id}.svg"
+        svg_media_name = f"{media_stem}.svg"
         etree.SubElement(
             relationship_root,
             f"{{{REL}}}Relationship",
@@ -215,20 +222,55 @@ def replace_equations(
                 slot,
                 fallback_relationship_id,
                 svg_relationship_id,
-                equation_id,
+                item_id,
                 svg_bytes,
+                name=item.get("name"),
+                descr=item.get("descr"),
             ),
         )
-        files[f"ppt/media/{fallback_media_name}"] = png_path.read_bytes()
+        files[f"ppt/media/{fallback_media_name}"] = item["png_bytes"]
         files[f"ppt/media/{svg_media_name}"] = svg_bytes
 
     for slide_part, root in slide_roots.items():
         files[slide_part] = _xml(root)
-        files[relationship_part_path(slide_part)] = _xml(
-            relationship_roots[slide_part]
-        )
+        files[relationship_part_path(slide_part)] = _xml(relationship_roots[slide_part])
     _ensure_content_type(files, "svg", "image/svg+xml")
     _ensure_content_type(files, "png", "image/png")
+
+
+def replace_equations(
+    input_path: Path, manifest_path: Path, svg_dir: Path, output_path: Path
+) -> int:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    equations = manifest.get("equations")
+    if not isinstance(equations, list) or not equations:
+        raise SvgEquationError("manifest must contain a non-empty equations list")
+
+    with ZipFile(input_path) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+
+    items: list[dict[str, object]] = []
+    for equation in equations:
+        equation_id = equation["id"]
+        if not isinstance(equation_id, str) or not ID_PATTERN.fullmatch(equation_id):
+            raise SvgEquationError(f"invalid equation id: {equation_id!r}")
+        svg_path = svg_dir / f"{equation_id}.svg"
+        png_path = svg_dir / f"{equation_id}.png"
+        if not svg_path.is_file():
+            raise FileNotFoundError(svg_path)
+        if not png_path.is_file():
+            raise FileNotFoundError(png_path)
+        items.append(
+            {
+                "id": equation_id,
+                "slide": int(equation["slide"]),
+                "slot": equation.get("slot", f"Equation Slot::{equation_id}"),
+                "svg_bytes": svg_path.read_bytes(),
+                "png_bytes": png_path.read_bytes(),
+                "media_stem": f"research-ppt-equation-{equation_id}",
+            }
+        )
+    insert_pictures(files, items)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=output_path.parent, suffix=".pptx", delete=False) as temporary:

@@ -88,7 +88,19 @@ def resolve_slide_part_path(files: Mapping[str, bytes], logical_slide: int) -> s
     return resolve_part_target("ppt", target)
 
 
-def _drawing_run_properties() -> etree._Element:
+def _set_run_colour(run_properties: etree._Element, colour: str) -> None:
+    """Give a math run an explicit fill, so an equation on a dark cell is not left near-black."""
+    for existing in run_properties.findall(f"{{{DRAWING_NS}}}solidFill"):
+        run_properties.remove(existing)
+    fill = etree.Element(f"{{{DRAWING_NS}}}solidFill")
+    etree.SubElement(fill, f"{{{DRAWING_NS}}}srgbClr", val=colour)
+    latin = run_properties.find(f"{{{DRAWING_NS}}}latin")  # a:solidFill precedes a:latin
+    run_properties.insert(list(run_properties).index(latin) if latin is not None
+                          else len(run_properties), fill)
+
+
+def _drawing_run_properties(sz: int | None = None,
+                            colour: str | None = None) -> etree._Element:
     run_properties = etree.Element(
         f"{{{DRAWING_NS}}}rPr",
         kumimoji="1",
@@ -98,6 +110,10 @@ def _drawing_run_properties() -> etree._Element:
         i="1",
         smtClean="0",
     )
+    if sz is not None:
+        run_properties.set("sz", str(sz))
+    if colour is not None:
+        _set_run_colour(run_properties, colour)
     etree.SubElement(
         run_properties,
         f"{{{DRAWING_NS}}}latin",
@@ -109,18 +125,39 @@ def _drawing_run_properties() -> etree._Element:
     return run_properties
 
 
-def adapt_omml_for_powerpoint(omath: etree._Element) -> etree._Element:
+def adapt_omml_for_powerpoint(
+    omath: etree._Element, *, sz: int | None = None, colour: str | None = None
+) -> etree._Element:
+    """Give every math run the DrawingML properties PowerPoint needs to keep the maths editable.
+
+    `sz` (hundredths of a point) sizes the equation to the run it sits in; without it PowerPoint
+    inherits the shape default, which is what the display-equation slot path wants. Adapting an
+    already-adapted equation is allowed: a given `sz` is applied to the properties that exist.
+    """
     for run in omath.findall(f".//{{{MATH_NS}}}r"):
-        if run.find(f"{{{DRAWING_NS}}}rPr") is None:
+        existing = run.find(f"{{{DRAWING_NS}}}rPr")
+        if existing is None:
             math_run_properties = run.find(f"{{{MATH_NS}}}rPr")
             position = 1 if math_run_properties is not None else 0
-            run.insert(position, _drawing_run_properties())
+            run.insert(position, _drawing_run_properties(sz, colour))
+        else:
+            if sz is not None:
+                existing.set("sz", str(sz))
+            if colour is not None:
+                _set_run_colour(existing, colour)
 
     for property_name in CONTROL_PROPERTIES:
         for control_property in omath.findall(f".//{{{MATH_NS}}}{property_name}"):
-            if control_property.find(f"{{{MATH_NS}}}ctrlPr") is None:
+            control = control_property.find(f"{{{MATH_NS}}}ctrlPr")
+            if control is None:
                 control = etree.SubElement(control_property, f"{{{MATH_NS}}}ctrlPr")
-                control.append(_drawing_run_properties())
+                control.append(_drawing_run_properties(sz, colour))
+            else:
+                for run_properties in control.findall(f"{{{DRAWING_NS}}}rPr"):
+                    if sz is not None:
+                        run_properties.set("sz", str(sz))
+                    if colour is not None:
+                        _set_run_colour(run_properties, colour)
     return omath
 
 

@@ -5,6 +5,10 @@ from __future__ import annotations
 import copy
 
 from lxml import etree
+from powerpoint_math import MARKUP_COMPATIBILITY_NS as MC_NS
+from powerpoint_math import MATH_NS as M_NS
+
+A14_NS = "http://schemas.microsoft.com/office/drawing/2010/main"
 
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -112,6 +116,7 @@ def _set_shape_text(
     bold: bool | None = None,
     color: str | None = None,
     font: str | None = None,
+    width: int | None = None,
 ) -> None:
     matches = slide_root.xpath(".//p:sp[p:nvSpPr/p:cNvPr[@name=$name]]", namespaces=NS, name=name)
     if not matches:
@@ -120,7 +125,7 @@ def _set_shape_text(
     if name == "section-name":
         ext = sp.find(f"{{{P_NS}}}spPr/{{{A_NS}}}xfrm/{{{A_NS}}}ext")
         if ext is not None:
-            ext.set("cx", "5600000")
+            ext.set("cx", str(width) if width is not None else "5600000")
     tx = sp.find(f"{{{P_NS}}}txBody")
     if tx is None:
         return
@@ -205,9 +210,47 @@ def _add_rect(
     return sid
 
 
+def _inline_math_run(text: str, opts: dict[str, object]) -> etree._Element:
+    """One `$...$` span as editable Office Math, with the readable text as the mc:Fallback.
+
+    `a14:m` wraps `m:oMath` with no `m:oMathPara`: an Office Math *paragraph* would break the
+    sentence onto its own line, which is what the display-equation slot path is for.
+    Renderers that do not understand the a14 extension (LibreOffice, the PDF contact sheet)
+    draw the fallback run instead, so the slide still reads.
+    """
+    alternate = etree.Element(f"{{{MC_NS}}}AlternateContent", nsmap={"mc": MC_NS})
+    choice = etree.SubElement(
+        alternate, f"{{{MC_NS}}}Choice", {"Requires": "a14"}, nsmap={"a14": A14_NS}
+    )
+    wrapper = etree.SubElement(choice, f"{{{A14_NS}}}m", nsmap={"a14": A14_NS, "m": M_NS})
+    wrapper.append(copy.deepcopy(opts["omml"]))
+    fallback = _sub(alternate, MC_NS, "Fallback")
+    plain = dict(opts)
+    plain.pop("omml", None)
+    fallback.append(_text_run(text, plain))
+    return alternate
+
+
+def _text_run(text: str, opts: dict[str, object]) -> etree._Element:
+    sz = str(opts.get("sz", "2000"))
+    bold = str(opts.get("b", "0"))
+    color = str(opts.get("color", INK))
+    font = str(opts.get("font", FONT_LIGHT if bold == "0" and int(sz) >= 2000 else FONT_MAIN))
+    r = etree.Element(f"{{{A_NS}}}r")
+    rpr = _sub(r, A_NS, "rPr", lang="en-US", altLang="ko-KR", sz=sz, b=bold, dirty="0")
+    sf = _sub(rpr, A_NS, "solidFill")
+    _sub(sf, A_NS, "srgbClr", val=color)
+    _sub(rpr, A_NS, "latin", typeface=font)
+    _sub(rpr, A_NS, "ea", typeface=font)
+    _sub(rpr, A_NS, "cs", typeface=font)
+    t = _sub(r, A_NS, "t")
+    t.text = text
+    return r
+
+
 def _append_paragraph(
     tx_body: etree._Element,
-    runs: list[tuple[str, dict[str, str]]],
+    runs: list[tuple[str, dict[str, object]]],
     *,
     align: str = "l",
     space_after_pt: int = 4,
@@ -225,20 +268,8 @@ def _append_paragraph(
         _sub(ppr, A_NS, "buChar", char="•")
     last_sz = "2000"
     for text, opts in runs:
-        sz = opts.get("sz", "2000")
-        last_sz = sz
-        bold = opts.get("b", "0")
-        color = opts.get("color", INK)
-        font = opts.get("font", FONT_LIGHT if bold == "0" and int(sz) >= 2000 else FONT_MAIN)
-        r = _sub(p, A_NS, "r")
-        rpr = _sub(r, A_NS, "rPr", lang="en-US", altLang="ko-KR", sz=sz, b=bold, dirty="0")
-        sf = _sub(rpr, A_NS, "solidFill")
-        _sub(sf, A_NS, "srgbClr", val=color)
-        _sub(rpr, A_NS, "latin", typeface=font)
-        _sub(rpr, A_NS, "ea", typeface=font)
-        _sub(rpr, A_NS, "cs", typeface=font)
-        t = _sub(r, A_NS, "t")
-        t.text = text
+        last_sz = str(opts.get("sz", "2000"))
+        p.append(_inline_math_run(text, opts) if opts.get("omml") is not None else _text_run(text, opts))
     _sub(p, A_NS, "endParaRPr", lang="ko-KR", sz=last_sz, dirty="0")
 
 
@@ -373,10 +404,19 @@ def _add_table(
     y: int,
     w: int,
     h: int,
-    headers: list[str],
-    rows: list[list[str]],
+    headers: list[object],
+    rows: list[list[object]],
     col_widths: list[int] | None = None,
+    *,
+    sz: str = "2000",
+    row_heights: list[int] | None = None,
+    pad_tb: int = 68580,
 ) -> int:
+    """Build a native table. A cell is a string, or a run list so a cell can carry inline maths.
+
+    PowerPoint treats a row height as a minimum and grows a row its text overflows, so a caller
+    that must keep the frame inside a panel passes `row_heights` measured from the wrapped text.
+    """
     sp_tree = slide_root.find(f"{{{P_NS}}}cSld/{{{P_NS}}}spTree")
     assert sp_tree is not None
     sid = _next_shape_id(slide_root)
@@ -385,6 +425,8 @@ def _add_table(
         each = w // ncols
         col_widths = [each] * (ncols - 1) + [w - each * (ncols - 1)]
     all_rows = [headers, *rows]
+    if row_heights is not None and len(row_heights) != len(all_rows):
+        raise InitDeckError(f"row_heights has {len(row_heights)} entries for {len(all_rows)} rows")
     row_h = h // len(all_rows)
 
     gf = _sub(sp_tree, P_NS, "graphicFrame")
@@ -407,7 +449,7 @@ def _add_table(
         _sub(grid, A_NS, "gridCol", w=str(cw))
 
     for r_idx, row_vals in enumerate(all_rows):
-        tr = _sub(tbl, A_NS, "tr", h=str(row_h))
+        tr = _sub(tbl, A_NS, "tr", h=str(row_heights[r_idx] if row_heights else row_h))
         is_hdr = r_idx == 0
         bg = NAVY if is_hdr else (FILL_CARD if r_idx % 2 == 1 else WHITE)
         fg = WHITE if is_hdr else INK
@@ -416,13 +458,16 @@ def _add_table(
             tx = _sub(tc, A_NS, "txBody")
             _sub(tx, A_NS, "bodyPr")
             _sub(tx, A_NS, "lstStyle")
-            _append_paragraph(
-                tx,
-                [(cell_txt, {"sz": "2000", "b": "1" if is_hdr else "0", "color": fg, "font": FONT_MAIN if is_hdr else FONT_LIGHT})],
-                align="l",
-                space_after_pt=0,
+            base = {"sz": sz, "b": "1" if is_hdr else "0", "color": fg,
+                    "font": FONT_MAIN if is_hdr else FONT_LIGHT}
+            cell_runs = (
+                [(text, {**base, **opts}) for text, opts in cell_txt]
+                if isinstance(cell_txt, list)
+                else [(cell_txt, base)]
             )
-            tc_pr = _sub(tc, A_NS, "tcPr", marL="109728", marR="109728", marT="68580", marB="68580", anchor="ctr")
+            _append_paragraph(tx, cell_runs, align="l", space_after_pt=0)
+            tc_pr = _sub(tc, A_NS, "tcPr", marL="109728", marR="109728",
+                         marT=str(pad_tb), marB=str(pad_tb), anchor="ctr")
             for edge in ("lnL", "lnR", "lnT", "lnB"):
                 ln = _sub(tc_pr, A_NS, edge, w="9525", cap="flat", cmpd="sng", algn="ctr")
                 lsf = _sub(ln, A_NS, "solidFill")
