@@ -27,4 +27,37 @@ For each evidence slide, choose one primary exhibit and write one conclusion sen
 
 Record author/title/year or stable source ID, the exact figure/table/page or result artifact, and reproduced/adapted/original status. Put a concise citation next to borrowed evidence when readers need it, with full source and reuse/attribution limits in notes and a References slide when useful. Do not treat a repository license as permission to reuse the paper figures it links. Unverified rights or source claims stay explicit.
 
+## Whitespace discipline and layout-aspect fit
+
+### Purposeful versus dead whitespace
+
+Whitespace is purposeful when it does one of three jobs: separate groups so the eye can count them, frame the one exhibit the claim rests on, or hold the baseline grid that aligns panels across slides. Air that does none of these is dead, and it reads as an unfinished slide. Three classes are defects, each with the measurement that settles it:
+
+| Class | What it looks like | Mechanical test |
+|---|---|---|
+| stretched hollow container | a box drawn to fill its slot, with one label or two floating in it | drawn content occupies less than 55 percent of the container's height (more than 45 percent dead vertical air), measured over the union of the inner marks, not their outer extent |
+| padded viewBox or oversized node | a figure that sits small inside its own frame, or a node drawn far larger than the text it holds | ink width below 0.78 of the `viewBox` width, or ink height below 0.72 of its height, from `getBBox()` |
+| layout-orientation mismatch | a wide process diagram squeezed into a half panel, or a square chart stretched across a full row | the matrix below |
+
+The repair is always to shrink the container to its content, never to stretch the content to the container: reduce a stage box to the text plus its padding, crop the `viewBox` to the ink, or re-author the figure for the orientation its panel offers. Adding filler marks to a hollow box is not a repair.
+
+### Layout matrix by natural aspect ratio
+
+Read the figure's natural `W/H` from its `viewBox` before choosing the slide layout.
+
+| Natural `W/H` | Layout | Note |
+|---|---|---|
+| `>= 2.2`, or four or more horizontal stages | `wide` or `stack` | never a split family: a half panel scales it down by roughly half, crushing every label |
+| `1.8-2.2` | `wide`, or a split family only after re-authoring to a taller form | borderline; check the rendered label floor before accepting a split |
+| `0.8-1.8` | `split` or `split_60_40` | the chart shape the split family is built for |
+| `< 0.8` | `split` with the figure in the narrow panel, or `algo_grid` | a tall figure wastes a wide row |
+
+A horizontal stage count overrides the ratio: five 200-unit stages in a row cannot be read at half width whatever the viewBox says.
+
+### Rendered label legibility floor
+
+Aspect fit is not satisfied until the labels are measured in the rendered deck, because the panel, not the figure, sets the scale. Every `<text>` in a figure must render at **12.5 px or more** on the 1280 px v4 stage, which is about 13 pt at the 960 pt PPTX size: multiply the computed `font-size` by the screen CTM scale, and take the smallest run in the figure. A 602x420 chart in a split panel renders its 15 px labels at about 14.4 px and passes; the same 15 px labels inside a 1228x420 pipeline dropped into a 60 percent panel render at about 8.5 px and fail. Raising the authored `font-size` to compensate is a workaround, not a fix: the figure is in the wrong layout.
+
+For a `research-ppt-v4/2` HTML deck these three rules are machine-checked as R7-a (aspect), R7-b (label floor) and R7-c (ink fill and hollow containers) by `--browser-check`; see `v4-html-pipeline.md`.
+
 Provenance: these independently written rules draw on [academic-pptx-skill](https://github.com/Gabberflast/academic-pptx-skill); MIT LICENSE versus SKILL YAML claiming Proprietary terms in LICENSE.txt is unresolved upstream, so no text/assets/code or PptxGenJS route is imported.

@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from v4.manifest import Deck, ManifestError, load_manifest, sha256_bytes  # noqa: E402
 from v4.render import render_deck  # noqa: E402
-from v4.verify import check_all  # noqa: E402
+from v4.verify import check_all, r7_problems  # noqa: E402
 
 APPROVAL_PINS = ("schema", "deck_id", "prototype_slide", "manifest_sha256", "sources")
 
@@ -85,8 +85,49 @@ MEASURE_JS = """() => [...document.querySelectorAll('section.slide')].map(s => {
       return {t: a.y - p.top, b: c.y - p.top, l: a.x - p.left, r: c.x - p.left};
     } catch (e) { return r(el.getBoundingClientRect()); }
   };
+  // R7: what a figure actually shows - its natural aspect, its smallest rendered label, how much of
+  // its viewBox carries ink, and how much vertical air each hollow container leaves inside itself.
+  const MARKS = 'text, rect, circle, ellipse, path, line, polyline, polygon, image';
+  const figure = el => {
+    const vb = el.viewBox.baseVal, out = {vbW: vb ? vb.width : 0, vbH: vb ? vb.height : 0};
+    try { const bb = el.getBBox(); out.inkW = bb.width; out.inkH = bb.height; } catch (e) { out.inkW = null; }
+    let min = null;
+    for (const t of el.querySelectorAll('text')) {
+      const m = t.getScreenCTM();
+      if (!t.textContent.trim() || !m) continue;
+      const k = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
+      const size = parseFloat(getComputedStyle(t).fontSize) * k;
+      if (size && (min === null || size < min)) min = size;
+    }
+    out.minLabelPx = min;
+    const marks = [...el.querySelectorAll(MARKS)];
+    out.containers = [];
+    for (const rect of el.querySelectorAll('rect')) {
+      const w = rect.width.baseVal.value, h = rect.height.baseVal.value;
+      if (w < 90 || h < 90) continue;  // smaller than this holds nothing; chart bars stay out
+      const o = rect.getBoundingClientRect(), rows = [];
+      for (const k of marks) {
+        const b = k.getBoundingClientRect();
+        if (k === rect || !b.height) continue;
+        if (b.height >= o.height - 0.5 && b.width >= o.width - 0.5) continue;  // the container's own twin
+        if (b.left < o.left - 0.5 || b.right > o.right + 0.5) continue;
+        if (b.top < o.top - 0.5 || b.bottom > o.bottom + 0.5) continue;
+        rows.push([b.top, b.bottom]);
+      }
+      if (!rows.length) continue;  // a solid block is ink, not a hollow container
+      rows.sort((a, b) => a[0] - b[0]);
+      let drawn = 0, lo = rows[0][0], hi = rows[0][1];
+      for (const [t, b] of rows.slice(1)) {
+        if (t > hi) { drawn += hi - lo; lo = t; hi = b; } else if (b > hi) { hi = b; }
+      }
+      drawn += hi - lo;
+      out.containers.push({w: w, h: h, dead: 1 - drawn / o.height});
+    }
+    return out;
+  };
   return {
     id: s.dataset.slideId, layout: cz.dataset.layout, width: p.width,
+    svgs: [...cz.querySelectorAll('svg')].map(figure),
     sep: r(s.querySelector('.section-separator')), band: r(s.querySelector('.title-band')),
     num: r(s.querySelector('.section-number')), name: r(s.querySelector('.section-name')),
     canvas: r(cz), prose: r(s.querySelector('.prose-zone')), ul: ul ? r(ul) : null,
@@ -200,7 +241,8 @@ def _browser_check(deck_path: Path, slide_count: int, geometry: bool = False) ->
             if shown != slide_count:
                 problems.append(f"print-all: {shown} of {slide_count} slides visible")
             if geometry:
-                problems += _geometry_problems(page.evaluate(MEASURE_JS))
+                measured = page.evaluate(MEASURE_JS)
+                problems += _geometry_problems(measured) + r7_problems(measured)
             browser.close()
     except PlaywrightError as e:
         problems.append(f"playwright: {str(e).splitlines()[0]}")

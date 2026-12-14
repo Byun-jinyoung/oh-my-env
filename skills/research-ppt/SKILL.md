@@ -151,6 +151,8 @@ The PPTX route, its template and its 20 pt prose floor are unchanged; the v4 gat
 - Keep notation local and stable. Define symbols before use, match notation across comparison slides, and state the verbal consequence of every displayed equation.
 - Assign each displayed equation a visual role before sizing it. Keep equations with the same role at a consistent rendered glyph scale, within roughly 10 percent across the deck. Use a restrained 28–32 pt equivalent for a primary equation and 24–28 pt for a supporting equation; preserve aspect ratio and recompose the slide instead of enlarging an equation to fill an available box.
 - Use one main equation per slide by default. Use two only for a direct before-to-after derivation; otherwise split the explanation instead of shrinking equations or 20-pt prose.
+- Keep whitespace purposeful and make every container hug its content. Purposeful whitespace separates groups, frames a focal exhibit, or carries the baseline grid; dead whitespace is air inside a box that nothing uses. Three classes are defects: a stretched hollow container whose drawn content leaves more than 45 percent of its height empty, a padded `viewBox` or oversized node whose ink covers less than 0.78 of the figure width or 0.72 of its height, and an orientation mismatch between the figure and its panel. Shrink the container to its content instead of stretching the content to the container.
+- Choose the layout from the figure's aspect ratio, not from the slide's habit. A figure whose natural `W/H` is 2.2 or more, or that shows four or more horizontal stages, belongs in `wide` or `stack` and never in `split`, `split_60_40` or `algo_grid`; `0.8-1.8` belongs in a split family. Check the rendered label floor after placing it: every figure label must still render at 12.5 px or more on the 1280 px stage (about 13 pt at 960 pt), so re-author a wide pipeline rather than scaling it into a half panel.
 - Avoid dashboard-card layouts, decorative gradients, generic AI wording, unsupported citations, and image-only slides.
 - The reference template's restrained navy-to-slate title band is permitted. Do not add other decorative gradients.
 - Add on-slide citations only when the audience needs them; keep complete provenance in speaker notes.
@@ -161,7 +163,7 @@ Before delivery:
 
 1. Render every slide.
 2. Inspect every rendered slide at full size.
-3. Repair unintended overlap, clipping, wrapping, unresolved placeholders, distorted figures, broken connectors, and chart/data mismatches.
+3. Repair unintended overlap, clipping, wrapping, unresolved placeholders, distorted figures, broken connectors, and chart/data mismatches. Repair dead whitespace and aspect mismatch in the same pass: hollow containers with more than 45 percent empty height, padded `viewBox`es, figures whose natural `W/H` is 2.2 or more sitting in a split-family panel, and labels that render below the 12.5 px floor. For a v4/2 HTML deck `--browser-check` asserts these four as R7-a/b/c.
 4. Open the saved PPTX in Microsoft PowerPoint and inspect slides containing dense text, justified text, and large result figures. Repair native wrapping or alignment differences, then save the deck in PowerPoint when native formatting was changed.
 5. Run OpenAI `slides_test.py`, the installed Anthropic structural validator, and any template-specific fidelity check after the final save. Pass the selected template as the validator baseline when supported.
 6. Produce a contact sheet after repairs for user review.

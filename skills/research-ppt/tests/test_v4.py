@@ -683,6 +683,65 @@ class GeometryTests(V4Case):
         build_v4._browser_check(path, len(deck.slides), geometry=True)  # raises Rejected on any gap
 
 
+# A wide pipeline figure with a hollow stage box: crushed into a split panel it fails R7-a and R7-b.
+WIDE_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 420">'
+            '<line x1="0" y1="414" x2="1228" y2="414" class="grid"/>'
+            '<rect x="10" y="10" width="300" height="200" fill="none" stroke="#1f3a5f"/>'
+            '<text x="20" y="40" font-size="15">Denoise</text></svg>')
+
+
+class R7Tests(V4Case):
+    """research-ppt-v4/2 R7: whitespace discipline and layout-aspect fit, on measured figures."""
+
+    def figure(self, layout: str = "split", **over) -> dict:
+        """One slide whose figure is a crisp 602x420 chart: every R7 gate passes."""
+        svg = {"vbW": 602.0, "vbH": 420.0, "inkW": 580.0, "inkH": 400.0, "minLabelPx": 14.4,
+               "containers": [{"w": 560.0, "h": 300.0, "dead": 0.12}]}
+        svg.update(over)
+        return {"id": "s01", "layout": layout, "svgs": [svg]}
+
+    def test_gate_passes_a_crisp_chart(self):
+        self.assertEqual(verify.r7_problems([self.figure()]), [])
+
+    def test_gate_catches_every_whitespace_and_aspect_defect(self):
+        cases = {
+            "R7-a": self.figure(vbW=1228.0, vbH=420.0, inkW=1200.0),    # 2.92 in a split panel
+            "R7-b": self.figure(minLabelPx=8.5),                        # the crushed pipeline labels
+            "ink fills": self.figure(inkW=430.0),                       # 0.71 of the viewBox width
+            "hollow container": self.figure(containers=[{"w": 200.0, "h": 120.0, "dead": 0.73}]),
+        }
+        for expected, slide in cases.items():
+            with self.subTest(expected=expected):
+                problems = verify.r7_problems([slide])
+                self.assertTrue(any(expected in p for p in problems), problems)
+
+    def test_a_wide_figure_is_only_wrong_in_a_horizontal_layout(self):
+        wide = {"vbW": 1228.0, "vbH": 420.0, "inkW": 1200.0, "inkH": 400.0}
+        self.assertEqual(verify.r7_problems([self.figure("wide", **wide)]), [])
+        self.assertEqual(verify.r7_problems([self.figure("stack", **wide)]), [])
+        for layout in verify.R7_HORIZONTAL:
+            self.assertTrue(any("R7-a" in p for p in verify.r7_problems([self.figure(layout, **wide)])))
+
+    def test_one_hollow_row_is_reported_once_with_its_worst_box(self):
+        row = [{"w": 200.0, "h": 120.0, "dead": 0.73}] * 4 + [{"w": 560.0, "h": 300.0, "dead": 0.12}]
+        problems = verify.r7_problems([self.figure(containers=row)])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("4 hollow container(s), worst 200x120 at 73%", problems[0])
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "playwright not installed")
+    def test_real_browser_check_rejects_a_wide_figure_crushed_into_a_split_panel(self):
+        fx = self.fixture(("split_60_40",))
+        fx.manifest["schema"] = "research-ppt-v4/2"
+        (self.deck_dir / "fig.svg").write_text(WIDE_SVG)
+        deck = load_manifest(fx.write())
+        path = self.root / "deck.html"
+        path.write_text(render_deck(deck, deck.slides), encoding="utf-8")
+        with self.assertRaises(build_v4.Rejected) as caught:
+            build_v4._browser_check(path, len(deck.slides), geometry=True)
+        self.assertIn("R7-a", str(caught.exception))
+        self.assertIn("R7-b", str(caught.exception))
+
+
 class MathTests(V4Case):
     """research-ppt-v4/2 R-math: offline TeX to MathML, and no math left as plain text."""
 

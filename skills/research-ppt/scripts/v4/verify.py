@@ -315,6 +315,46 @@ def lint(document: str, key_bold: bool = False) -> list[Violation]:
     return found
 
 
+# R7 whitespace discipline and layout-aspect fit, judged on measured figures (v4/2 --browser-check
+# only, so a /1 deck is untouched). The thresholds are calibrated on the W2 decks: a 602x420 chart in
+# a split panel renders its 15 px labels at ~15 px and fills its viewBox, while a 1228x420 pipeline
+# squeezed into the same panel drops them to ~8 px.
+R7_WIDE_ASPECT = 2.2        # natural W/H a split-family panel cannot show without crushing it
+R7_MIN_LABEL_PX = 12.5      # rendered <text> floor in screen pixels, after the SVG's own scale
+R7_INK_FILL_W = 0.78        # drawn width / viewBox width: anything less is a padded viewBox
+R7_INK_FILL_H = 0.72
+R7_DEAD_VERTICAL = 0.45     # share of a hollow container's height with nothing drawn in it
+R7_HORIZONTAL = ("split", "split_60_40", "algo_grid")
+
+
+def r7_problems(slides: list) -> list[str]:
+    """R7-a/b/c on the measured SVG geometry: one line per flagged figure."""
+    found = []
+    for m in slides:
+        for i, svg in enumerate(m.get("svgs") or []):
+            where = f"{m['id']} figure {i}"
+            vb_w, vb_h = svg.get("vbW") or 0.0, svg.get("vbH") or 0.0
+            aspect = vb_w / vb_h if vb_w and vb_h else 0.0
+            if aspect >= R7_WIDE_ASPECT and m.get("layout") in R7_HORIZONTAL:
+                found.append(f"R7-a {where}: natural {vb_w:.0f}x{vb_h:.0f} (W/H {aspect:.2f}) in "
+                             f"{m['layout']}, max {R7_WIDE_ASPECT} - author it as wide or stack")
+            label = svg.get("minLabelPx")
+            if label is not None and label < R7_MIN_LABEL_PX:
+                found.append(f"R7-b {where}: smallest rendered label {label:.1f}px (min {R7_MIN_LABEL_PX})")
+            if vb_w and vb_h and svg.get("inkW") is not None:
+                fill_w, fill_h = svg["inkW"] / vb_w, svg["inkH"] / vb_h
+                if fill_w < R7_INK_FILL_W or fill_h < R7_INK_FILL_H:
+                    found.append(f"R7-c {where}: ink fills {fill_w:.2f} of the viewBox width and {fill_h:.2f} "
+                                 f"of its height (min {R7_INK_FILL_W}/{R7_INK_FILL_H})")
+            hollow = [b for b in svg.get("containers") or [] if b["dead"] > R7_DEAD_VERTICAL]
+            if hollow:  # one line per figure: the same empty box is usually repeated across a row
+                worst = max(hollow, key=lambda b: b["dead"])
+                found.append(f"R7-c {where}: {len(hollow)} hollow container(s), worst {worst['w']:.0f}x"
+                             f"{worst['h']:.0f} at {worst['dead'] * 100:.0f}% dead vertical air "
+                             f"(max {R7_DEAD_VERTICAL * 100:.0f}%)")
+    return found
+
+
 def network_urls(document: str) -> list[str]:
     return [m.group(0) for m in NETWORK_RE.finditer(document)]
 
