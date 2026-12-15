@@ -76,6 +76,33 @@ mcp_cmdline_drift() {
   [ "$MCP_DRIFT_HAVE" != "$MCP_DRIFT_WANT" ]
 }
 
+# Top-level rather than nested inside sync_plugins_mcp so tests can call it directly.
+sync_ponytail_codex() {
+  local cdir="${CODEX_DIR:-$HOME/.codex}"
+  local cache="$cdir/plugins/cache/ponytail/ponytail/5.4.0"
+  local cfg="$cdir/config.toml"
+
+  if ! command -v codex >/dev/null 2>&1; then
+    log_and_print "    [SKIP] codex ponytail — codex not found"
+    return 0
+  fi
+  if [ -d "$cache" ] && [ -f "$cfg" ] && grep -qF '[plugins."ponytail@ponytail"]' "$cfg"; then
+    log_and_print "    [OK] [codex:ponytail] already installed (5.4.0)"
+    return 0
+  fi
+
+  log_and_print "    [codex:ponytail] marketplace add + plugin add..."
+  maybe_timeout 60 codex plugin marketplace add DietrichGebert/ponytail < /dev/null >/dev/null 2>&1 || true
+  maybe_timeout 60 codex plugin add ponytail@ponytail < /dev/null >/dev/null 2>&1 || true
+
+  if [ -d "$cache" ] && [ -f "$cfg" ] && grep -qF '[plugins."ponytail@ponytail"]' "$cfg"; then
+    log_and_print "    [OK] [codex:ponytail] installed (5.4.0)"
+  else
+    log_and_print "    [WARN] [codex:ponytail] install incomplete or offline"
+    WARNINGS=$((WARNINGS+1))
+  fi
+}
+
 # [8][9] Claude Code plugins + MCP servers (incl. local helpers install_plugin/add_mcp/migrate)
 sync_plugins_mcp() {
   # [8] Claude Code plugins
@@ -136,6 +163,7 @@ sync_plugins_mcp() {
   else
     log_and_print "    [SKIP] Claude Code not found"
   fi
+  sync_ponytail_codex
 
   # [9] MCP servers
   log_and_print "[9] MCP servers"

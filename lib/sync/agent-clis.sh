@@ -710,6 +710,62 @@ sync_cua_driver_mcp() {
   return 0
 }
 
+sync_ponytail_agy() {
+  local src="$SCRIPT_DIR/runtimes/antigravity/plugins/ponytail"
+  local gdir="${GEMINI_DIR:-$HOME/.gemini}"
+  local dst="$gdir/config/plugins/ponytail"
+  local cfg="$gdir/config/config.json"
+
+  if ! command -v agy >/dev/null 2>&1; then
+    log_and_print "    [SKIP] agy ponytail — agy not found"
+    return 0
+  fi
+  if [ ! -d "$src" ]; then
+    log_and_print "    [WARN] agy ponytail source missing: $src"
+    WARNINGS=$((WARNINGS+1))
+    return 0
+  fi
+
+  local enabled=0
+  if [ -f "$cfg" ] && python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    sys.exit(0 if ((d.get("plugins") or {}).get("ponytail") or {}).get("enabled") is True else 1)
+except Exception:
+    sys.exit(1)
+' "$cfg" 2>/dev/null; then
+    enabled=1
+  fi
+
+  if [ -d "$dst" ] && diff -rq "$src" "$dst" >/dev/null 2>&1 && [ "$enabled" -eq 1 ]; then
+    log_and_print "    [OK] agy ponytail 5.4.0 already current"
+    return 0
+  fi
+
+  if [ -d "$dst" ] && ! diff -rq "$src" "$dst" >/dev/null 2>&1; then
+    agy plugin uninstall ponytail </dev/null >/dev/null 2>&1 || true
+  fi
+  if [ ! -d "$dst" ] || ! diff -rq "$src" "$dst" >/dev/null 2>&1; then
+    if ! agy plugin install "$src" </dev/null >/dev/null 2>&1; then
+      agy plugin uninstall ponytail </dev/null >/dev/null 2>&1 || true
+      if ! agy plugin install "$src" </dev/null >/dev/null 2>&1; then
+        log_and_print "    [WARN] agy ponytail install failed"
+        WARNINGS=$((WARNINGS+1))
+        return 0
+      fi
+    fi
+  fi
+  agy plugin enable ponytail </dev/null >/dev/null 2>&1 || true
+
+  if agy plugin validate "$dst" --strict </dev/null >/dev/null 2>&1; then
+    log_and_print "    [OK] agy ponytail 5.4.0 installed and validated"
+  else
+    log_and_print "    [WARN] agy ponytail installed but strict validation reported issues"
+    WARNINGS=$((WARNINGS+1))
+  fi
+}
+
 sync_agent_cli_configs() {
   local gjc_dir="${GJC_CODING_AGENT_DIR:-$HOME/.gjc/agent}"
   local omo_dir="${OMO_CODING_AGENT_DIR:-$HOME/.omo/agent}"
@@ -747,6 +803,7 @@ $rc_line" || { log_and_print "    [FAIL] shell block merge: $rc_file"; ERRORS=$(
   retract_gjc_graft_mcp
   sync_graft_hooks
   sync_graphify_hooks
+  sync_ponytail_agy
 
   if command -v herdr >/dev/null 2>&1; then
     herdr config check >/dev/null 2>&1 || { log_and_print "    [WARN] Herdr rejected managed config"; WARNINGS=$((WARNINGS+1)); }
@@ -835,4 +892,5 @@ sync_agent_cli_install() {
   retract_gjc_graft_mcp
   sync_graft_hooks
   sync_graphify_hooks
+  sync_ponytail_agy
 }
