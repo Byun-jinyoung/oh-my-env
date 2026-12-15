@@ -2245,26 +2245,71 @@ out34="$(HOME="$h34" PATH="$h34/sysbin" "$BASH" --norc --noprofile -c ". '$ROOT/
 test ! -e "$h34/.local/bin/herdr-keep-missing" \
   || fail "[34] herdr-keep-missing linked without herdr-app"
 test ! -e "$h34/.config/herdr-app" || fail "[34] herdr-app mod installed without herdr-app"
+test "$(readlink "$h34/.local/bin/herdr-view")" = "$ROOT/runtimes/herdr-app/bin/herdr-view" \
+  || fail "[34] missing remote herdr-view"
+for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d; do
+  test ! -L "$h34/.local/bin/$cmd34" || fail "[34] $cmd34 linked without herdr-app"
+done
 h34_app="$t34/home-herdr-app"; b34_app="$t34/bin-herdr-app"
 mkdir -p "$h34_app" "$b34_app"
 printf '#!/bin/sh\nexit 0\n' > "$b34_app/herdr-app"
 chmod +x "$b34_app/herdr-app"
-HOME="$h34_app" PATH="$b34_app:$b34:/usr/bin:/bin" \
-bash -c "
-  SCRIPT_DIR='$ROOT'
-  LOG_FILE='$t34/herdr-app.log'
-  WARNINGS=0
-  ERRORS=0
-  source '$ROOT/lib/common.sh'
-  source '$ROOT/lib/sync/agent-clis.sh'
-  sync_herdr_app
-  test \"\$ERRORS\" -eq 0
-" >/dev/null || fail "[34] sync_herdr_app failed with herdr-app present"
-test -L "$h34_app/.local/bin/herdr-keep-missing" \
-  || fail "[34] herdr-keep-missing not linked with herdr-app present"
-for f34 in mods/my-agents/main.js mods/my-agents/stand.js mods/my-agents/mod.json layouts/my-layout.json; do
-  cmp -s "$ROOT/runtimes/herdr-app/$f34" "$h34_app/.config/herdr-app/$f34" \
-    || fail "[34] herdr-app file missing or different after sync: $f34"
+sync34_app() {
+  HOME="$h34_app" PATH="$b34_app:$b34:/usr/bin:/bin" \
+    SCRIPT_DIR="$ROOT" LOG_FILE="$t34/herdr-app.log" bash -c '
+      WARNINGS=0 ERRORS=0
+      source "$SCRIPT_DIR/lib/common.sh"
+      source "$SCRIPT_DIR/lib/sync/agent-clis.sh"
+      sync_herdr_app
+      test "$ERRORS" -eq "$1"
+    ' bash "$1" >/dev/null
+}
+app34="$h34_app/.config/herdr-app"
+for pass34 in 1 2; do
+  sync34_app 0 || fail "[34] herdr-app sync $pass34 failed"
+  for cmd34 in herdr-keep-missing herdr-view viewer-fetch pymol-render viewer-image viewer-3d; do
+    test "$(readlink "$h34_app/.local/bin/$cmd34")" = "$ROOT/runtimes/herdr-app/bin/$cmd34" \
+      && test -x "$h34_app/.local/bin/$cmd34" || fail "[34] bad $cmd34 link"
+  done
+  for f34 in mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json} \
+    mods/viewer-3d/{main.js,link.js,mod.json} layouts/my-layout.json; do
+    cmp -s "$ROOT/runtimes/herdr-app/$f34" "$app34/$f34" || fail "[34] sync $pass34 changed $f34"
+  done
+  python3 - "$app34" <<'PY'
+import json, stat, sys
+from pathlib import Path
+app = Path(sys.argv[1])
+assert json.loads((app / "layouts/my-layout.json").read_text())["link_handlers"] == ["viewer-image", "viewer-3d"]
+for path in [app / "layouts/my-layout.json", *app.glob("mods/*/*")]:
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644, path
+PY
+  if [ "$pass34" = 1 ]; then
+    # Earlier installs kept mktemp's mode even when the bytes were current.
+    chmod 0600 "$app34/mods/viewer-image/main.js" "$app34/layouts/my-layout.json"
+  fi
+done
+python3 - "$t34/pixel.png" <<'PY'
+import base64, pathlib, sys
+pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+PY
+HOME="$h34_app" HERDR_APP_HOME="$app34" "$h34_app/.local/bin/viewer-fetch" "$t34/pixel.png" \
+  | python3 -c 'import json,sys,pathlib; r=json.load(sys.stdin); assert r["ok"] and r["kind"]=="image" and pathlib.Path(r["file"]).read_bytes()==pathlib.Path(sys.argv[1]).read_bytes()' "$t34/pixel.png" \
+  || fail "[34] installed viewer-fetch failed PNG round trip"
+mkdir "$t34/outside"
+echo keep > "$t34/outside/link.js"
+for f34 in mods/viewer-image mods/viewer-image/link.js mods/viewer-3d mods/viewer-3d/link.js layouts/my-layout.json; do
+  mv "$app34/$f34" "$app34/$f34.orig"
+  if [ -d "$app34/$f34.orig" ]; then
+    ln -s "$t34/outside" "$app34/$f34"
+  else
+    ln -s "$t34/outside/link.js" "$app34/$f34"
+  fi
+  sync34_app 1 || fail "[34] expected refusal for linked $f34"
+  test -L "$app34/$f34" && test "$(cat "$t34/outside/link.js")" = keep && test ! -e "$t34/outside/main.js" \
+    || fail "[34] wrote through linked $f34"
+  unlink "$app34/$f34"
+  mv "$app34/$f34.orig" "$app34/$f34"
 done
 for skill_root in \
   "$h34/.gjc/agent/skills" \

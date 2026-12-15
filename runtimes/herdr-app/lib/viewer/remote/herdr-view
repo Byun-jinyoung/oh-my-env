@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Print clickable links to result files, from a terminal on a remote machine.
+
+    herdr-view model.pdb plots/*.png     then Cmd-click a line in Herdr
+
+Only prints: it opens no connection and sends nothing. Herdr on the Mac copies the file when you click.
+"""
+import os
+import sys
+from urllib.parse import quote
+
+KINDS = (".pdb", ".cif", ".mmcif", ".html", ".htm", ".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif")
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+    sys.exit(__doc__)
+bad = 0
+for name in sys.argv[1:]:
+    path = os.path.realpath(name)
+    if not os.path.isfile(path) or not path.lower().endswith(KINDS):
+        print("herdr-view: not a file the viewer shows: " + ascii(name), file=sys.stderr)
+        bad = 1
+        continue
+    shown = "".join(c if c.isprintable() else "?" for c in path)
+    print("\033]8;;file://%s\033\\%s\033]8;;\033\\" % (quote(os.fsencode(path)), shown))
+sys.exit(bad)

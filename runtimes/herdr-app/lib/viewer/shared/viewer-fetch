@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// The frozen viewer-fetch command; see fetch.mjs.
+import("./fetch.mjs").then((m) => m.main(process.argv.slice(2)));

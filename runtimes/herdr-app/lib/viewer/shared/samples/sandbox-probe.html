@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sandbox probe</title>
+<style>body{font:16px system-ui;margin:24px}li.ok{color:#137333}li.bad{color:#b00020}#pad{width:200px;height:80px;background:#e8f0fe;display:grid;place-items:center}</style>
+<h1>Sandbox probe</h1>
+<p>Inline script and style run. Everything that could leave the sandbox must be blocked.</p>
+<ul id="out"></ul>
+<div id="pad" tabindex="0">click or scroll here</div>
+<script>
+  const out = document.getElementById("out"), result = {};
+  const note = (name, ok) => { result[name] = ok; const li = document.createElement("li"); li.className = ok ? "ok" : "bad"; li.textContent = (ok ? "PASS " : "FAIL ") + name; out.append(li); parent.postMessage(result, "*"); };
+  note("inline script runs", true);
+  note("origin is opaque", self.origin === "null");
+  try { localStorage.x = 1; note("storage blocked", false); } catch { note("storage blocked", true); }
+  try { parent.document.title; note("parent page unreachable", false); } catch { note("parent page unreachable", true); }
+  fetch("https://example.com/").then(() => note("network blocked", false), () => note("network blocked", true));
+  const img = new Image(); img.onload = () => note("remote image blocked", false); img.onerror = () => note("remote image blocked", true); img.src = "https://example.com/x.png";
+  let n = 0; pad.onclick = () => pad.textContent = `clicked ${++n}`;
+</script>

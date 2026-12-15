@@ -1,5 +1,6 @@
 {
   "id": "root",
+  "link_handlers": ["viewer-image", "viewer-3d"],
   "cloned_from": {
     "name": "main",
     "version": "0.1.13"

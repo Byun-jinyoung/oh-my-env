@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// Headless PyMOL presets; see render.mjs.
+import("./render.mjs").then((m) => m.main(process.argv.slice(2)));

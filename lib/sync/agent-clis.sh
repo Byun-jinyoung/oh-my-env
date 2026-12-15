@@ -224,6 +224,58 @@ sync_herdr_skill() {
   done
 }
 
+# Validate the whole install before changing any files. Herdr watches these
+# directories, so leave unchanged files alone and publish changed files by rename.
+install_herdr_files() {
+  local src="$1" app="$2" bin="$HOME/.local/bin" name dst rel tmp
+  local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view)
+  local -a dirs=("$HOME/.local" "$bin") files=()
+  if command -v herdr-app >/dev/null 2>&1; then
+    commands+=(herdr-keep-missing viewer-fetch pymol-render viewer-image viewer-3d)
+    dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-3d" "$app/layouts")
+    files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json}
+            mods/viewer-3d/{main.js,link.js,mod.json} layouts/my-layout.json)
+  fi
+  for dst in "${dirs[@]}"; do
+    if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -d "$dst" ]; }; then
+      log_and_print "    [FAIL] unsafe Herdr directory: $dst"
+      return 1
+    fi
+  done
+  for name in "${commands[@]}"; do
+    dst="$bin/$name"
+    if [ ! -x "$src/bin/$name" ] || { [ -L "$dst" ] && [ "$(readlink "$dst")" != "$src/bin/$name" ]; }; then
+      log_and_print "    [FAIL] missing executable or conflicting link: $name"
+      return 1
+    fi
+  done
+  for rel in ${files[@]+"${files[@]}"}; do
+    dst="$app/$rel"
+    if [ ! -f "$src/$rel" ] || [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+      log_and_print "    [FAIL] missing source or unsafe Herdr destination: $rel"
+      return 1
+    fi
+  done
+  mkdir -p "${dirs[@]}" || return 1
+  for name in "${commands[@]}"; do
+    dst="$bin/$name"
+    [ -L "$dst" ] || make_link "$src/bin/$name" "$dst"
+    [ "$(readlink "$dst")" = "$src/bin/$name" ] || return 1
+  done
+  for rel in ${files[@]+"${files[@]}"}; do
+    dst="$app/$rel"
+    # Repair older 0600 installs by replacement, without chmod on a possible hard link.
+    if cmp -s "$src/$rel" "$dst" && [ -n "$(find "$dst" -prune -perm 0644 -print)" ]; then
+      continue
+    fi
+    tmp="$(mktemp "$dst.XXXXXX")" || return 1
+    if ! cp "$src/$rel" "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$dst"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  done
+}
+
 sync_herdr_app() {
   # herdr-app (Mac GUI + `hc` on every machine) status helpers from runtimes/herdr-app:
   #   bin         -> ~/.local/bin links (repo stays the single source)
@@ -232,19 +284,10 @@ sync_herdr_app() {
   #   mod, layout -> ~/.config/herdr-app, Mac only, copied: herdr-app writes next to them
   local src="$SCRIPT_DIR/runtimes/herdr-app" app_dir="$HOME/.config/herdr-app"
   [ -d "$src" ] || return 0
-  mkdir -p "$HOME/.local/bin"
-  make_link "$src/bin/agy-app-herdr" "$HOME/.local/bin/agy-app-herdr"
-  make_link "$src/bin/herdr-tmux-osc" "$HOME/.local/bin/herdr-tmux-osc"
-  if command -v herdr-app >/dev/null 2>&1; then
-    make_link "$src/bin/herdr-keep-missing" "$HOME/.local/bin/herdr-keep-missing"
-    if mkdir -p "$app_dir/mods/my-agents" "$app_dir/layouts" \
-      && cp -f "$src/mods/my-agents/main.js" "$src/mods/my-agents/stand.js" "$src/mods/my-agents/mod.json" "$app_dir/mods/my-agents/" \
-      && cp -f "$src/layouts/my-layout.json" "$app_dir/layouts/"; then
-      log_and_print "    [OK] herdr-app my-agents mod + my-layout installed -> $app_dir"
-    else
-      log_and_print "    [FAIL] herdr-app mod/layout install"
-      ERRORS=$((ERRORS+1))
-    fi
+  if ! install_herdr_files "$src" "$app_dir"; then
+    log_and_print "    [FAIL] herdr-app command/mod/layout install"
+    ERRORS=$((ERRORS+1))
+    return 0
   fi
 
   if [ -d "$HOME/.gemini" ]; then

@@ -1,0 +1,27 @@
+{
+  "place": "none",
+  "title": "Image Viewer",
+  "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "(?i)\\.(png|jpe?g|svg|webp|bmp|tiff?|heic)$"
+    }
+  ],
+  "palette": [
+    {
+      "title": "Viewer: Open Image",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "viewer-image"
+      },
+      "words": "image viewer png jpg svg webp picture photo"
+    },
+    {
+      "title": "Viewer: Reload Image",
+      "command": "viewer-image.reload",
+      "words": "image reload refresh"
+    }
+  ]
+}

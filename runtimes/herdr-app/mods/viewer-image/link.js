@@ -1,0 +1,19 @@
+// Cmd-click handler for image paths (local and remote terminals) -> opens/reuses right viewer-image pane.
+import { panes, run, setShared } from "herdr";
+import { resolveLinkClick } from "./state.js";
+
+export async function handleLink(click) {
+  const target = resolveLinkClick(click);
+  if (!target) return "pass";
+
+  const payload = { ...target, cacheSubdir: "image", nonce: Date.now() };
+  setShared("viewer.image.target", payload);
+
+  const existing = panes().find((p) => p.mod === "viewer-image");
+  if (existing?.pane) {
+    run("pane.focus", { pane: existing.pane });
+  } else {
+    run("pane.split", { direction: "right", mod: "viewer-image", props: payload });
+  }
+  return "handled";
+}
