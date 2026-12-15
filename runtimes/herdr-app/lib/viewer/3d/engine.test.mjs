@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,7 @@ import { fakeHc } from "../shared/test-helpers.mjs";
 
 const path = (p) => fileURLToPath(new URL(p, import.meta.url));
 const modSource = existsSync(path("mod")) ? path("mod") : path("../../../mods/viewer-3d"); // vault, or oh-my-env
-const home = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-"));
+const home = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-viewer-test-"));
 const info = join(home, "viewer-cache/3d/engine.json");
 const until = async (check, what, ms = 20000) => {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) { const v = await check(); if (v) return v; }
@@ -192,8 +193,8 @@ test("without a vault launcher, a click runs ~/.local/bin/viewer-3d (what setup.
 
 test("the guard: the real Herdr's mod changes only with --allow-live, and nothing is written through a link", async () => {
   const { refusal } = await import("./open.mjs");
-  const live = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-")); // stands in for ~/.config/herdr-app
-  const other = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-"));
+  const live = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-viewer-test-")); // stands in for ~/.config/herdr-app
+  const other = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-viewer-test-"));
   try {
     assert.match(refusal(false, true, live, live), /would change the mod in the Herdr you use/); // not installed yet
     assert.equal(refusal(false, false, live, live), null); // installed by sync: used as it is
@@ -201,12 +202,13 @@ test("the guard: the real Herdr's mod changes only with --allow-live, and nothin
     assert.equal(refusal(false, true, other, live), null); // a throwaway Herdr
     symlinkSync(live, join(other, "mods"));
     assert.match(refusal(false, false, other, live), /mods in HERDR_APP_HOME is a link/);
+    assert.match(refusal(true, true, other, live), /mods in HERDR_APP_HOME is a link/); // --allow-live never skips link checks
   } finally { rmSync(live, { recursive: true, force: true }); rmSync(other, { recursive: true, force: true }); }
 });
 
 test("a new pane waits out Herdr finding a new mod; any other refusal is shown as Herdr said it", async () => {
   const { split } = await import("./open.mjs");
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-")), was = process.env.PATH;
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-viewer-test-")), was = process.env.PATH;
   writeFileSync(join(dir, "herdr-app"), `#!/bin/sh
 n=$(cat "${dir}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "${dir}/n"
 [ "$FAIL" = other ] && { echo '{"error":"layout is locked"}'; exit 1; }
@@ -226,7 +228,7 @@ echo '{}'
 
 test("the oh-my-env copy uses only a complete synced mod: it never installs, rewrites or removes one", async () => {
   // The same open.mjs without a mod beside it, as in runtimes/herdr-app/lib/viewer/3d.
-  const tree = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-")), app = join(tree, "app");
+  const tree = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-viewer-test-")), app = join(tree, "app");
   mkdirSync(join(tree, "viewer/3d"), { recursive: true });
   cpSync(path("open.mjs"), join(tree, "viewer/3d/open.mjs"));
   symlinkSync(path("../shared"), join(tree, "viewer/shared"));
@@ -255,7 +257,7 @@ test("the oh-my-env copy uses only a complete synced mod: it never installs, rew
 
 test("sweepOrphanProfiles removes dead-owner and stale profiles while keeping active ones", async () => {
   const { PROFILE_PREFIX, sweepOrphanProfiles } = await import("../shared/cdp.mjs");
-  const base = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-prof-sweep-"));
+  const base = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-prof-sweep-"));
   try {
     const dead = join(base, `${PROFILE_PREFIX}dead`);
     const live = join(base, `${PROFILE_PREFIX}live`);
@@ -269,4 +271,47 @@ test("sweepOrphanProfiles removes dead-owner and stale profiles while keeping ac
     assert.equal(existsSync(live), true);
     assert.equal(existsSync(other), true);
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("pidAlive rejects EPERM, stale engine.json with reused PID + dead port does not block startup, and atomic lock prevents cold double-start", async () => {
+  const { pidAlive } = await import("../shared/cdp.mjs");
+  if (process.getuid() !== 0) assert.equal(pidAlive(1), false); // PID 1 throws EPERM for non-root
+
+  const h1 = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-stale-pid-"));
+  const h2 = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-race-lock-"));
+  const procs = [];
+  try {
+    // 1. Stale engine.json with LIVE reused PID (our own PID) + DEAD port 1 must NOT block startup.
+    const d1 = join(h1, "viewer-cache/3d");
+    mkdirSync(d1, { recursive: true, mode: 0o700 });
+    writeFileSync(join(d1, "engine.json"), JSON.stringify({ port: 1, token: "stale", pid: process.pid }), { mode: 0o600 });
+    const p1 = spawn(process.execPath, [path("engine.mjs")], { env: { ...process.env, HERDR_APP_HOME: h1 }, stdio: "pipe" });
+    procs.push(p1);
+    const liveInfo = await until(() => {
+      if (p1.exitCode !== null) return { failed: p1.exitCode };
+      try {
+        const j = JSON.parse(readFileSync(join(d1, "engine.json"), "utf8"));
+        return j.pid === p1.pid && j.port !== 1 ? j : null;
+      } catch { return null; }
+    }, "engine startup after stale PID reuse", 8000);
+    assert.equal(liveInfo.failed, undefined, "engine should replace stale engine.json instead of aborting");
+    assert.equal(liveInfo.pid, p1.pid);
+
+    // 2. Concurrent cold start: only one wins the atomic startup lock; loser exits cleanly without breaking winner.
+    const a = spawn(process.execPath, [path("engine.mjs")], { env: { ...process.env, HERDR_APP_HOME: h2 }, stdio: "pipe" });
+    const b = spawn(process.execPath, [path("engine.mjs")], { env: { ...process.env, HERDR_APP_HOME: h2 }, stdio: "pipe" });
+    procs.push(a, b);
+    await until(() => (a.exitCode !== null) !== (b.exitCode !== null) && existsSync(join(h2, "viewer-cache/3d/engine.json")), "single lock winner", 8000);
+    const winner = a.exitCode === null ? a : b;
+    const loser = a.exitCode === null ? b : a;
+    assert.notEqual(loser.exitCode, null);
+    const j2 = JSON.parse(readFileSync(join(h2, "viewer-cache/3d/engine.json"), "utf8"));
+    assert.equal(j2.pid, winner.pid);
+  } finally {
+    for (const p of procs) {
+      if (p.exitCode === null) { p.kill(); await new Promise((ok) => p.once("exit", ok)); }
+    }
+    rmSync(h1, { recursive: true, force: true });
+    rmSync(h2, { recursive: true, force: true });
+  }
 });

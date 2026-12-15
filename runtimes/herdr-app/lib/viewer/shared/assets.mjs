@@ -2,7 +2,7 @@
 // page links to. Linked files must sit in the page's folder or below, be of a known type, and not be symlinks.
 // Each approved file is read into memory then and there, so what is served later cannot be swapped underneath.
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { locate, remote } from "./remote.mjs";
 
 export const ASSET_TYPES = [".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif", ".css", ".js", ".json"];
@@ -56,6 +56,7 @@ export async function prepare(target, { assets = false } = {}) {
   const { refs, refused } = refsIn(big ? "" : readFileSync(file, "utf8"));
   if (big) refused.push({ ref: "(this page)", why: "over 16 MiB, so its linked files were not read" });
   const base = target.machine ? dirname(located.source) : dirname(realpathSync(file));
+  const keepRels = target.machine ? [`copies/${basename(file)}`] : null;
   const found = new Map();
   let bytes = 0;
   for (const rel of refs) {
@@ -63,7 +64,7 @@ export async function prepare(target, { assets = false } = {}) {
     if (found.size === MAX_ASSETS) { refuse(`more than ${MAX_ASSETS} files`); continue; }
     try {
       const local = target.machine // our own copy, so only appHome's own link (if any) is resolved away
-        ? realpathSync((await locate(remote(target.machine, `${base}/${rel}`), { extensions: ASSET_TYPES, exact: true, maxBytes: MAX_ASSET_BYTES - bytes })).file)
+        ? realpathSync((await locate(remote(target.machine, `${base}/${rel}`), { extensions: ASSET_TYPES, exact: true, maxBytes: MAX_ASSET_BYTES - bytes, keepRels })).file)
         : join(base, rel);
       const content = snapshot(local, MAX_ASSET_BYTES - bytes);
       bytes += content.length;

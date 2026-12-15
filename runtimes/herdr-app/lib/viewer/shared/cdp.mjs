@@ -10,7 +10,7 @@ export const ORPHAN_PROFILE_MS = 30 * 60 * 1000;
 
 export function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
 // Sweep abandoned herdr-viewer-b-* Chrome profiles (dead owning engine PID, or unowned >30m old).

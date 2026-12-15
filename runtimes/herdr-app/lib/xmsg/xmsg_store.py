@@ -1,4 +1,5 @@
-"""Storage, M2 repo guards, policy normalization, and registry helpers for herdr-xmsg."""
+"""Storage, M2 repo guards, policy normalization, room log reader, and registry helpers for herdr-xmsg."""
+import json
 import os
 from pathlib import Path
 import re
@@ -344,3 +345,38 @@ def resolve_project_folder(args, *, create=False):
             return flat, None
 
     raise ValueError("initialize project first")
+
+
+def read_room_log(folder, room_id, *, offset=0, min_size=0, strict=False):
+    """Read JSONL turns from <folder>/.oms/threads/<room_id>.jsonl via O_NOFOLLOW; returns (turns, new_offset)."""
+    if not isinstance(room_id, str) or not re.fullmatch(r"room-[a-z0-9_-]+", room_id):
+        raise ValueError("invalid room id")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(folder, flags)
+    try:
+        for part in (".oms", "threads"):
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if os.fstat(fd).st_uid != os.getuid():
+                raise ValueError("unsafe room directory")
+        file_fd = os.open(f"{room_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as stream:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError("unsafe room log")
+        if max(offset, min_size) > info.st_size:
+            raise ValueError("room log truncated")
+        stream.seek(offset)
+        chunk = stream.read()
+    if strict:
+        turns = [json.loads(line) for line in chunk.decode("utf-8", errors="strict").splitlines() if line.strip()]
+        return turns, offset + len(chunk)
+    last_nl = chunk.rfind(b"\n")
+    if last_nl < 0:
+        return [], offset
+    complete = chunk[: last_nl + 1]
+    turns = [json.loads(line) for line in complete.decode("utf-8").splitlines() if line.strip()]
+    return turns, offset + len(complete)

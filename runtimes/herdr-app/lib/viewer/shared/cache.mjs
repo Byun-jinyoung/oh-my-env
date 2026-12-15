@@ -84,21 +84,25 @@ export function pixels(file, timeout = 15000) {
   }
 }
 
-// Oldest entries go first once the folder exceeds byte/file/age caps; `keep` always stays.
+function toKeepSet(keep) {
+  if (!keep) return new Set();
+  return typeof keep === "string" ? new Set([keep]) : new Set(keep);
+}
+
+// Oldest entries go first once the folder exceeds byte/file caps; `keep` (name or iterable) always stays.
 // Only our own plain non-symlink files (plus stale dot-temps >10m) are ever removed.
 export function prune(dir, keep = null, capOrOpts = MAX_CACHE) {
   const opts = typeof capOrOpts === "number" ? { maxBytes: capOrOpts } : (capOrOpts ?? {});
   const maxBytes = opts.maxBytes ?? MAX_CACHE;
   const maxFiles = opts.maxFiles ?? MAX_FILES_PER_DIR;
-  const maxAgeMs = opts.maxAgeMs ?? null;
   const sweepStaleTmp = opts.sweepStaleTmp !== false;
   const now = opts.now ?? Date.now();
+  const keepSet = toKeepSet(keep);
 
   let evicted = 0, freedBytes = 0;
-  const names = readdirSync(dir);
   const files = [];
 
-  for (const n of names) {
+  for (const n of readdirSync(dir)) {
     const full = join(dir, n);
     if (sweepStaleTmp && STALE_TMP.test(n)) {
       const s = safeOwnStat(full);
@@ -115,64 +119,71 @@ export function prune(dir, keep = null, capOrOpts = MAX_CACHE) {
   }
 
   files.sort((a, b) => b.at - a.at);
-  const kept = files.find((f) => f.n === keep);
-  let remainingBytes = kept?.bytes ?? 0;
-  let remainingFiles = kept ? 1 : 0;
+  let remainingBytes = 0, remainingFiles = 0;
+  const entries = [];
+  for (const f of files) {
+    if (keepSet.has(f.n)) {
+      remainingBytes += f.bytes;
+      remainingFiles += 1;
+      entries.push(f);
+    }
+  }
 
   for (const f of files) {
-    if (f.n === keep) continue;
-    const expired = maxAgeMs !== null && now - f.at > maxAgeMs;
-    const overBytes = remainingBytes + f.bytes > maxBytes;
-    const overFiles = remainingFiles + 1 > maxFiles;
-    if (expired || overBytes || overFiles) {
+    if (keepSet.has(f.n)) continue;
+    if (remainingBytes + f.bytes > maxBytes || remainingFiles + 1 > maxFiles) {
       rmSync(f.full, { force: true });
       evicted += 1;
       freedBytes += f.bytes;
     } else {
       remainingBytes += f.bytes;
       remainingFiles += 1;
+      entries.push(f);
     }
   }
-  return { evicted, freedBytes, remainingFiles, remainingBytes };
+  return { evicted, freedBytes, remainingFiles, remainingBytes, entries };
 }
 
-// Enforce per-subdir AND global cross-subdir LRU caps across CACHE_SUBDIRS only.
+// Enforce per-subdir AND global cross-subdir LRU caps across CACHE_SUBDIRS in one stat pass.
 // Strictly ignores viewer-cache/3d/ (engine.json, active frames), target.json, and symlinks.
 export function pruneAll({
   home = HOME,
   keepRel = null,
+  keepRels = null,
   maxTotalBytes = MAX_TOTAL_BYTES,
   maxSubdirBytes = MAX_CACHE,
   maxFiles = MAX_FILES_PER_DIR,
-  maxAgeMs = null,
   now = Date.now(),
 } = {}) {
+  const keepSet = toKeepSet(keepRels);
+  if (keepRel) keepSet.add(keepRel);
+
   let evicted = 0, freedBytes = 0;
   const pooled = [];
 
   for (const subdir of CACHE_SUBDIRS) {
     const dir = existingSafeSubdir(home, subdir);
     if (!dir) continue;
-    const keepName = keepRel && keepRel.startsWith(`${subdir}/`) ? keepRel.slice(subdir.length + 1) : null;
-    const subRes = prune(dir, keepName, { maxBytes: maxSubdirBytes, maxFiles, maxAgeMs, sweepStaleTmp: true, now });
+    const prefix = `${subdir}/`;
+    const subKeep = new Set();
+    for (const rel of keepSet) if (rel.startsWith(prefix)) subKeep.add(rel.slice(prefix.length));
+    const subRes = prune(dir, subKeep, { maxBytes: maxSubdirBytes, maxFiles, sweepStaleTmp: true, now });
     evicted += subRes.evicted;
     freedBytes += subRes.freedBytes;
-
-    for (const n of readdirSync(dir)) {
-      if (!OURS.test(n)) continue;
-      const full = join(dir, n);
-      const s = safeOwnStat(full);
-      if (s) pooled.push({ rel: `${subdir}/${n}`, full, bytes: s.size, at: s.mtimeMs });
-    }
+    for (const e of subRes.entries) pooled.push({ rel: `${prefix}${e.n}`, full: e.full, bytes: e.bytes, at: e.at });
   }
 
   pooled.sort((a, b) => b.at - a.at);
-  const kept = keepRel ? pooled.find((f) => f.rel === keepRel) : null;
-  let remainingBytes = kept?.bytes ?? 0;
-  let remainingFiles = kept ? 1 : 0;
+  let remainingBytes = 0, remainingFiles = 0;
+  for (const f of pooled) {
+    if (keepSet.has(f.rel)) {
+      remainingBytes += f.bytes;
+      remainingFiles += 1;
+    }
+  }
 
   for (const f of pooled) {
-    if (keepRel && f.rel === keepRel) continue;
+    if (keepSet.has(f.rel)) continue;
     if (remainingBytes + f.bytes > maxTotalBytes) {
       rmSync(f.full, { force: true });
       evicted += 1;
@@ -183,24 +194,4 @@ export function pruneAll({
     }
   }
   return { evicted, freedBytes, remainingFiles, remainingBytes };
-}
-
-export function cacheStats(home = HOME) {
-  let totalBytes = 0, totalFiles = 0;
-  const subdirs = {};
-  for (const subdir of CACHE_SUBDIRS) {
-    const dir = existingSafeSubdir(home, subdir);
-    let bytes = 0, files = 0;
-    if (dir) {
-      for (const n of readdirSync(dir)) {
-        if (!OURS.test(n)) continue;
-        const s = safeOwnStat(join(dir, n));
-        if (s) { bytes += s.size; files += 1; }
-      }
-    }
-    subdirs[subdir] = { bytes, files };
-    totalBytes += bytes;
-    totalFiles += files;
-  }
-  return { totalBytes, totalFiles, subdirs };
 }

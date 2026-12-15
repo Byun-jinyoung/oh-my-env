@@ -8,7 +8,15 @@ import { cpSync, existsSync, lstatSync, readFileSync, rmSync, writeFileSync } fr
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonicalPath, resolveAppHome, splitPaneWithRetry } from "../../shared/launcher.mjs";
+import {
+  assertCompleteInstalledMod,
+  assertNoSymlinkChildren,
+  assertSafeChain,
+  canonicalPath,
+  guardAppHome,
+  resolveAppHome,
+  splitPaneWithRetry,
+} from "../../shared/launcher.mjs";
 import { fromLink, parseTarget } from "../shared/remote.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -16,22 +24,37 @@ const { appHome: HOME, liveHome: LIVE } = resolveAppHome();
 // Only a vault checkout has the mod beside this file. Without it, this is the oh-my-env copy.
 const SOURCE = existsSync(join(HERE, "mod/main.js")) ? join(HERE, "mod") : null;
 const MOD = join(HOME, "mods/viewer-3d"), INFO = join(HOME, "viewer-cache/3d/engine.json");
+const MOD_FILES = ["mod.json", "main.js", "link.js"];
+const SAFE_CHAINS = [
+  ...["link.js", "main.js", "mod.json", "launcher.json"].map((f) => ["mods", "viewer-3d", f]),
+  ["viewer-cache", "3d", "engine.json"],
+];
 const herdr = (...args) => execFileSync("herdr-app", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// Everything this launcher and the engine write below the app home.
-const WRITES = ["mods", "mods/viewer-3d", ...["link.js", "main.js", "mod.json", "launcher.json"].map((f) => `mods/viewer-3d/${f}`),
-  "viewer-cache", "viewer-cache/3d", "viewer-cache/3d/engine.json"];
 const isFile = (p) => { try { return lstatSync(p).isFile(); } catch { return false; } };
 export const installed = (home = HOME) => isFile(join(home, "mods/viewer-3d/mod.json"));
-const complete = () => ["mod.json", "main.js", "link.js"].every((f) => isFile(join(MOD, f)));
+const complete = () => { try { assertCompleteInstalledMod(HOME, "viewer-3d", MOD_FILES); return true; } catch { return false; } };
 
 export function refusal(allowLive, touchesMod = !!SOURCE && !installed(), home = HOME, live = LIVE) {
-  if (allowLive) return null;
-  const linked = WRITES.find((rel) => { try { return lstatSync(join(home, rel)).isSymbolicLink(); } catch { return false; } });
-  if (linked) return `viewer-3d refused: ${linked} in HERDR_APP_HOME is a link, so it could write outside it; add --allow-live to accept`;
-  if (touchesMod && canonicalPath(home) === canonicalPath(live))
-    return "viewer-3d would change the mod in the Herdr you use; run setup.sh sync or ./isolated-herdr.sh run ..., or add --allow-live";
+  try {
+    for (const segs of SAFE_CHAINS) assertSafeChain(home, segs, { expectFile: true });
+    assertNoSymlinkChildren(join(home, "mods/viewer-3d"), "mods/viewer-3d");
+  } catch (e) {
+    const m = /^Refusing symlinked descendant inside HERDR_APP_HOME: (.+)$/.exec(e?.message ?? "");
+    if (m) return `viewer-3d refused: ${m[1]} in HERDR_APP_HOME is a link, so it could write outside it; add --allow-live to accept`;
+    return `viewer-3d refused: ${e?.message ?? e}`;
+  }
+  if (touchesMod) {
+    try {
+      guardAppHome(
+        { isLive: canonicalPath(home) === canonicalPath(live) },
+        allowLive,
+        "viewer-3d would change the mod in the Herdr you use; run setup.sh sync or ./isolated-herdr.sh run ..., or add --allow-live",
+      );
+    } catch (e) {
+      return e.message;
+    }
+  }
   return null;
 }
 

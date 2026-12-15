@@ -1,7 +1,7 @@
 // viewer-3d engine: headless Chrome -> JPEG files in <appHome>/viewer-cache/3d -> the Herdr mod, and pointer input back.
 // Started by open.mjs. Quits, and deletes its folder, GRACE ms after the last pane disconnects.
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { homedir } from "node:os";
@@ -19,21 +19,59 @@ const KEEP = 8, GRACE = 15000, STILL = 250, MAX_LINE = 64 * 1024, MAX_STATS = 20
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
 const pushStat = (arr, v) => { arr.push(v); if (arr.length > MAX_STATS) arr.splice(0, arr.length - MAX_STATS); };
 
-// Symlink-safe setup of viewer-cache/3d + stale dead-PID engine.json & orphan Chrome profile cleanup.
+// Symlink-safe setup of viewer-cache/3d + atomic startup lock + port liveness check + orphan profile sweep.
 const DIR = cacheDir("3d", HOME);
 const INFO_PATH = join(DIR, "engine.json");
-if (existsSync(INFO_PATH)) {
+const LOCK_PATH = join(DIR, ".engine.lock");
+
+function portAlive(port) {
+  if (!Number.isInteger(port) || port <= 0) return Promise.resolve(false);
+  return new Promise((done) => {
+    const s = net.connect(port, "127.0.0.1");
+    const finish = (ok) => { s.destroy(); done(ok); };
+    s.setTimeout(200, () => finish(false));
+    s.once("connect", () => finish(true));
+    s.once("error", () => finish(false));
+  });
+}
+
+function readPrevPort() {
   try {
     const st = lstatSync(INFO_PATH);
-    if (st.isFile() && !st.isSymbolicLink()) {
-      const prev = JSON.parse(readFileSync(INFO_PATH, "utf8"));
-      if (prev?.pid && prev.pid !== process.pid && pidAlive(Number(prev.pid))) {
-        throw new Error(`another viewer-3d engine (pid ${prev.pid}) is already running`);
+    if (st.isFile() && !st.isSymbolicLink()) return Number(JSON.parse(readFileSync(INFO_PATH, "utf8"))?.port) || 0;
+  } catch {}
+  return 0;
+}
+
+async function claimEngineLock() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(LOCK_PATH, "wx", 0o600);
+      try { writeSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
+      return;
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+      let lockSt = null, lockPid = 0;
+      try {
+        lockSt = lstatSync(LOCK_PATH);
+        if (lockSt.isFile() && !lockSt.isSymbolicLink()) lockPid = Number(readFileSync(LOCK_PATH, "utf8").trim());
+      } catch {}
+      const prevPort = readPrevPort();
+      if (await portAlive(prevPort)) throw new Error(`another viewer-3d engine is already running on port ${prevPort}`);
+      if (lockPid && lockPid !== process.pid && pidAlive(lockPid) && lockSt && Date.now() - lockSt.mtimeMs < 5000) {
+        throw new Error(`another viewer-3d engine (pid ${lockPid}) is already starting`);
       }
+      rmSync(LOCK_PATH, { force: true });
     }
-  } catch (e) {
-    if (e?.message?.includes("already running")) throw e;
   }
+  throw new Error("could not acquire viewer-3d engine startup lock");
+}
+
+await claimEngineLock();
+const prevPort = readPrevPort();
+if (await portAlive(prevPort)) {
+  rmSync(LOCK_PATH, { force: true });
+  throw new Error(`another viewer-3d engine is already running on port ${prevPort}`);
 }
 for (const name of readdirSync(DIR)) {
   const full = join(DIR, name);

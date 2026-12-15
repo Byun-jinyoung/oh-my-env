@@ -1,9 +1,7 @@
 """Read-only diagnostics for herdr-xmsg (`herdr-xmsg doctor`)."""
 from concurrent.futures import ThreadPoolExecutor
-import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -16,6 +14,7 @@ from xmsg_store import (
     default_root,
     inspect_xmsg_repo,
     list_projects,
+    read_room_log,
     registry_read,
 )
 
@@ -109,42 +108,25 @@ def _check_skills():
 
 
 def _check_room_log(folder, room_id, view):
-    if not isinstance(room_id, str) or not re.fullmatch(r"room-[a-z0-9_-]+", room_id):
-        return False, "invalid room id"
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    min_size = int(view.get("offset", 0)) if isinstance(view, dict) else 0
     try:
-        fd = os.open(folder, flags)
-    except OSError as exc:
-        return False, f"cannot open project folder: {exc.strerror or exc}"
-    try:
-        for part in (".oms", "threads"):
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            if os.fstat(fd).st_uid != os.getuid():
-                return False, "unsafe room directory"
-        file_fd = os.open(f"{room_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        read_room_log(folder, room_id, offset=0, min_size=min_size, strict=True)
     except OSError as exc:
         return False, f"missing or unsafe room log: {exc.strerror or exc}"
-    finally:
-        os.close(fd)
-    try:
-        with os.fdopen(file_fd, "rb") as stream:
-            st = os.fstat(file_fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
-                return False, "unsafe room log"
-            if isinstance(view, dict) and int(view.get("offset", 0)) > st.st_size:
-                return False, "room log truncated"
-            for line in stream.read().decode("utf-8", errors="strict").splitlines():
-                if line.strip():
-                    json.loads(line)
-    except (OSError, ValueError) as exc:
-        return False, f"corrupt room log: {exc}"
+    except ValueError as exc:
+        return False, str(exc)
     return True, None
 
 
 def _probe_remote_member(slug, name, route, invoke_fn, deadline):
-    host = route["host"]
+    host = route.get("host") if isinstance(route, dict) else None
+    box = route.get("box") if isinstance(route, dict) else None
+    if not isinstance(host, str) or not host or not isinstance(box, str) or not box:
+        return {
+            "name": name, "host": host if isinstance(host, str) else "", "reachable": False,
+            "peer_cli": False, "box_ok": False, "latency_ms": 0,
+            "error": "invalid route (missing host or box)",
+        }
     t0 = time.monotonic()
     remaining = deadline - t0
     if remaining <= 0:
@@ -154,7 +136,7 @@ def _probe_remote_member(slug, name, route, invoke_fn, deadline):
             "error": "command deadline exceeded",
         }
     cmd = ["hc", "exec", "--on", host, "--timeout", "4", "--",
-           "sh", "-c", REMOTE_PROBE_SH, "_", slug, route["box"]]
+           "sh", "-c", REMOTE_PROBE_SH, "_", slug, box]
     try:
         raw = invoke_fn(cmd, limit=min(6, remaining)).decode("utf-8", errors="replace").strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
@@ -240,13 +222,24 @@ def _check_project(slug, folder, repo, *, expected_slug=None, local_only, invoke
 
     members = []
     routes = state.get("routes", {}) if isinstance(state, dict) else {}
+    if not isinstance(routes, dict):
+        issues.append("invalid routes in project.json")
+        routes = {}
     cursors = state.get("cursor", {}) if isinstance(state, dict) else {}
     remote_targets = []
     for name, route in sorted(routes.items()):
-        host = route.get("host", "")
-        box_name = route.get("box", "")
+        if not isinstance(route, dict):
+            err = "invalid route (expected object)"
+            issues.append(f"member {name}: {err}")
+            members.append({
+                "name": name, "host": "", "reachable": False,
+                "peer_cli": False, "box_ok": False, "latency_ms": 0, "error": err,
+            })
+            continue
+        host = route.get("host")
+        box_name = route.get("box")
         if host == "local":
-            box_dir = (folder / box_name) if (folder is not None and box_name) else None
+            box_dir = (folder / box_name) if (folder is not None and isinstance(box_name, str) and box_name) else None
             box_ok = False
             err = None
             if box_dir is not None and (box_dir.exists() or box_dir.is_symlink()):
@@ -259,6 +252,13 @@ def _check_project(slug, folder, repo, *, expected_slug=None, local_only, invoke
             members.append({
                 "name": name, "host": "local", "reachable": True,
                 "peer_cli": True, "box_ok": box_ok, "latency_ms": 0, "error": err,
+            })
+        elif not isinstance(host, str) or not host or not isinstance(box_name, str) or not box_name:
+            err = "invalid route (missing host or box)"
+            issues.append(f"member {name}: {err}")
+            members.append({
+                "name": name, "host": host if isinstance(host, str) else "", "reachable": False,
+                "peer_cli": False, "box_ok": False, "latency_ms": 0, "error": err,
             })
         elif local_only or status == "archived":
             reason = "skipped (--local-only)" if local_only else "skipped (archived)"

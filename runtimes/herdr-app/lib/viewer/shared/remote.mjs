@@ -108,7 +108,7 @@ export function fromLink({ link, source }) {
 // -> { file, name, source } for serve(). Local files pass straight through. `source` is the real path over there.
 // `timeout` is per hc call and `deadline` (ms since epoch) for the whole copy; `extensions`, `exact` and `maxBytes`
 // narrow what the remote side agrees to send.
-export async function locate(target, { timeout = 60000, deadline = Infinity, extensions = EXTENSIONS, exact = false, maxBytes = MAX_FILE } = {}) {
+export async function locate(target, { timeout = 60000, deadline = Infinity, extensions = EXTENSIONS, exact = false, maxBytes = MAX_FILE, keepRels = null } = {}) {
   if (!target.machine) return { file: target.file };
   const { machine, path, cwd } = target;
   const CACHE = cacheDir("copies"), how = { timeout, deadline, extensions, exact, maxBytes };
@@ -141,7 +141,7 @@ export async function locate(target, { timeout = 60000, deadline = Infinity, ext
     const entry = `${key}-${sha}${first.path.slice(first.path.lastIndexOf(".")).toLowerCase()}`;
     renameSync(tmp, join(CACHE, entry));
     if (previous && previous !== entry) rmSync(join(CACHE, previous), { force: true });
-    pruneAll({ keepRel: `copies/${entry}` });
+    pruneAll({ keepRel: `copies/${entry}`, keepRels });
     return { file: join(CACHE, entry), name, cached: false, source: first.path };
   } finally {
     if (fd !== null) closeSync(fd);

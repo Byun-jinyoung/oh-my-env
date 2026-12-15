@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { STALE_TMP_MS, cacheDir, cacheStats, prune, pruneAll } from "./cache.mjs";
+import * as cacheMod from "./cache.mjs";
+const { STALE_TMP_MS, cacheDir, prune, pruneAll } = cacheMod;
 
 const hex = (ch, len = 64) => ch.repeat(len);
 
@@ -14,7 +15,7 @@ function writeAged(file, bytes, mtimeMs) {
   fs.utimesSync(file, t, t);
 }
 
-test("prune enforces per-dir byte cap, file cap, maxAgeMs, and stale dot-temp sweep without touching non-cache files or symlinks", () => {
+test("prune enforces per-dir byte cap, file cap, and stale dot-temp sweep without touching non-cache files or symlinks", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-cache-test-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-cache-out-"));
   try {
@@ -73,13 +74,12 @@ test("pruneAll enforces cross-subdir global LRU cap and strictly never touches v
     fs.writeFileSync(path.join(d3, "engine.json"), '{"pid":1}\n');
     fs.writeFileSync(path.join(d3, "f1.jpg"), Buffer.alloc(500, 0xff));
 
-    const before = cacheStats(home);
-    assert.equal(before.totalBytes, 300);
-    assert.equal(before.totalFiles, 3);
+    assert.equal("cacheStats" in cacheMod, false, "unused cacheStats export must be removed");
 
     const res = pruneAll({ home, keepRel: `image/${i1}`, maxTotalBytes: 200, maxSubdirBytes: 500, now });
     assert.equal(res.evicted, 1);
     assert.equal(res.remainingBytes, 200);
+    assert.equal(res.remainingFiles, 2);
     assert.equal(fs.existsSync(path.join(remoteDir, r1)), false);
     assert.equal(fs.existsSync(path.join(pymolDir, p1)), true);
     assert.equal(fs.existsSync(path.join(imageDir, i1)), true);
@@ -88,11 +88,25 @@ test("pruneAll enforces cross-subdir global LRU cap and strictly never touches v
     assert.equal(fs.existsSync(path.join(d3, "engine.json")), true);
     assert.equal(fs.existsSync(path.join(d3, "f1.jpg")), true);
 
-    const after = cacheStats(home);
-    assert.equal(after.totalBytes, 200);
-    assert.equal(after.subdirs.remote.files, 0);
-    assert.equal(after.subdirs.pymol.files, 1);
-    assert.equal(after.subdirs.image.files, 1);
+    // keepRels protects an older parent entry alongside a newly added entry under a tight cap
+    const copiesDir = cacheDir("copies", home);
+    const parentHtml = `${hex("0", 16)}-${hex("d")}.html`;
+    const newerAsset = `${hex("1", 16)}-${hex("e")}.js`;
+    writeAged(path.join(copiesDir, parentHtml), 100, now - 50_000); // oldest of all!
+    writeAged(path.join(copiesDir, newerAsset), 100, now - 1_000);
+    const res2 = pruneAll({
+      home,
+      keepRel: `copies/${newerAsset}`,
+      keepRels: [`copies/${parentHtml}`],
+      maxTotalBytes: 200,
+      maxSubdirBytes: 200,
+      now,
+    });
+    assert.equal(res2.remainingBytes, 200);
+    assert.equal(fs.existsSync(path.join(copiesDir, parentHtml)), true);
+    assert.equal(fs.existsSync(path.join(copiesDir, newerAsset)), true);
+    assert.equal(fs.existsSync(path.join(pymolDir, p1)), false);
+    assert.equal(fs.existsSync(path.join(imageDir, i1)), false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

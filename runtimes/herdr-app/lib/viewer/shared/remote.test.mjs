@@ -5,12 +5,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fakeHc } from "./test-helpers.mjs";
 
-const home = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-")));
+const home = realpathSync(mkdtempSync(join(process.env.TMPDIR || tmpdir(), "herdr-viewer-test-")));
 after(() => rmSync(home, { recursive: true, force: true }));
 process.env.HERDR_APP_HOME = home;
 const { MAX_FILE, fromLink, locate, parseTarget, remote } = await import("./remote.mjs");

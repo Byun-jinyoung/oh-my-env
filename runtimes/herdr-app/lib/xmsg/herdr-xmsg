@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -27,6 +26,7 @@ from xmsg_store import (
     list_projects,
     merge_policy,
     open_lock,
+    read_room_log,
     registry_prune,
     registry_read,
     registry_upsert,
@@ -116,36 +116,8 @@ class Project:
 
     def _read_room_turns(self, view):
         """Read new complete turns from <self.folder>/.oms/threads/<room>.jsonl (read-only, O_NOFOLLOW)."""
-        room_id = self.state["room"]
-        if not re.fullmatch(r"room-[a-z0-9_-]+", room_id):
-            raise ValueError("invalid room id")
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open(self.folder, flags)
-        try:
-            for part in (".oms", "threads"):
-                child = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = child
-                if os.fstat(fd).st_uid != os.getuid():
-                    raise ValueError("unsafe room directory")
-            file_fd = os.open(f"{room_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        finally:
-            os.close(fd)
-        with os.fdopen(file_fd, "rb") as stream:
-            info = os.fstat(file_fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-                raise ValueError("unsafe room log")
-            offset = int(view.get("offset", 0))
-            if offset > info.st_size:
-                raise ValueError("room log truncated")
-            stream.seek(offset)
-            chunk = stream.read()
-        last_nl = chunk.rfind(b"\n")
-        if last_nl < 0:
-            return []
-        complete = chunk[: last_nl + 1]
-        turns = [json.loads(line) for line in complete.decode("utf-8").splitlines() if line.strip()]
-        view["offset"] = offset + len(complete)
+        turns, new_offset = read_room_log(self.folder, self.state["room"], offset=int(view.get("offset", 0)))
+        view["offset"] = new_offset
         return turns
 
     def history(self):

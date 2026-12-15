@@ -751,6 +751,34 @@ time.sleep(60)
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual(probe.stdout.strip(), "1 1")
 
+    def test_doctor_corrupt_route_returns_json(self):
+        home = (self.root / "doc-corrupt-home").resolve()
+        home.mkdir()
+        repo = (self.root / "doc-corrupt-repo").resolve()
+        repo.mkdir()
+        self.run_cli("--repo", str(repo), "--project", "badroute", "init", "--expect", "w1", home=home)
+        pjson = repo / ".xmsg/project.json"
+        st = json.loads(pjson.read_text())
+        st["routes"]["missing-box"] = {"host": "lcdd-test"}
+        st["routes"]["bad-shape"] = "not-a-dict"
+        pjson.write_text(json.dumps(st))
+        pjson.chmod(0o600)
+
+        res = subprocess.run(
+            [CLI, "doctor", "--repo", str(repo)],
+            text=True, capture_output=True, timeout=25,
+            env=dict(os.environ, HOME=str(home)),
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertNotIn("Traceback", res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertFalse(rep["ok"])
+        by_name = {m["name"]: m for m in rep["projects"][0]["members"]}
+        self.assertEqual(set(by_name), {"missing-box", "bad-shape"})
+        self.assertFalse(by_name["missing-box"]["reachable"])
+        self.assertIn("invalid route", by_name["missing-box"]["error"])
+        self.assertFalse(by_name["bad-shape"]["reachable"])
+
 
 if __name__ == "__main__":
     unittest.main()

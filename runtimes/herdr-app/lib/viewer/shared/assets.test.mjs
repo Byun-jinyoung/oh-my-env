@@ -1,12 +1,14 @@
 // node --test shared/assets.test.mjs     Opt-in copying of the files an HTML page links to.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { headless } from "./cdp.mjs";
 import { fakeHc } from "./test-helpers.mjs";
 
-const home = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-")));
+const home = realpathSync(mkdtempSync(join(process.env.TMPDIR || tmpdir(), "herdr-viewer-test-")));
 after(() => rmSync(home, { recursive: true, force: true }));
 Object.assign(process.env, { HERDR_APP_HOME: home, VIEWER_HC: fakeHc(home) });
 const { checkRef, refsIn, prepare, MAX_ASSETS } = await import("./assets.mjs");
@@ -107,4 +109,33 @@ test("what is served is what was checked: later swaps on disk change nothing", a
   // and a page prepared after the swap refuses both
   const after = await prepare({ file: join(dir, "i.html") }, { assets: true });
   assert.deepEqual([after.assets.size, after.refused.map((r) => r.why)], [0, ["linked files are not copied", "linked files are not copied"]]);
+});
+
+test("remote HTML --assets under a tight cache cap never evicts its own HTML before serve()", () => {
+  const tightHome = realpathSync(mkdtempSync(join(process.env.TMPDIR || tmpdir(), "herdr-viewer-tight-")));
+  try {
+    const script = `
+      const { prepare } = await import("./viewer/shared/assets.mjs");
+      const { serve } = await import("./viewer/shared/server.mjs");
+      const target = { machine: "lab", path: ${JSON.stringify(join(page, "index.html"))}, cwd: null };
+      const prepared = await prepare(target, { assets: true });
+      const server = await serve(prepared.file, prepared);
+      try {
+        const info = await (await fetch(new URL("info.json", server.url))).json();
+        const doc = await (await fetch(info.htmlUrl)).text();
+        const js = await (await fetch(info.htmlUrl.replace(/doc$/, "app.js"))).text();
+        console.log(JSON.stringify({ ok: doc.includes("img/dot.svg") && js.includes("dataset.ran"), assets: prepared.assets.size }));
+      } finally {
+        server.close();
+      }
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: join(import.meta.dirname, "../.."),
+      env: { ...process.env, HERDR_APP_HOME: tightHome, VIEWER_HC: fakeHc(tightHome), VIEWER_CACHE_MAX_MB: "0.0004" },
+      encoding: "utf8",
+    });
+    assert.deepEqual(JSON.parse(out.trim()), { ok: true, assets: 3 });
+  } finally {
+    rmSync(tightHome, { recursive: true, force: true });
+  }
 });
