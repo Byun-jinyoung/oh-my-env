@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -9,7 +10,7 @@ import { headless, settled } from "./cdp.mjs";
 import { serve } from "./server.mjs";
 
 const sample = (name) => fileURLToPath(new URL(`samples/${name}`, import.meta.url));
-const tmp = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-"));
+const tmp = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "herdr-viewer-test-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 const status = (url, headers = {}, method = "GET") => new Promise((ok, fail) =>
@@ -57,5 +58,75 @@ test("a corrupt structure and a corrupt image show an error, not a blank page", 
       assert.match(state.error, why);
       assert.match(await page.evaluate("document.getElementById('error').innerText"), /Cannot show this file/);
     });
+  }
+});
+
+test("HTML serve supports hash on htmlUrl, CORS + new MIME types, wasm-unsafe-eval, iframe focus, non-blocking refused toast, and --allow-net https: CSP", async () => {
+  const htmlPath = join(tmp, "deck.html");
+  writeFileSync(htmlPath, "<!doctype html><h1>Deck</h1>");
+  const assets = new Map([
+    ["data.csv", Buffer.from("a,b\n1,2\n")],
+    ["fonts/f.woff2", Buffer.from("w2")],
+    ["pkg/m.wasm", Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])],
+  ]);
+  const s1 = await serve(htmlPath, {
+    assets,
+    refused: [{ ref: "../outside.css", why: "leaves the folder" }],
+    allowNet: false,
+    hash: "#slide-4",
+  });
+  try {
+    const info = await (await fetch(`${s1.url}info.json`)).json();
+    assert.ok(info.htmlUrl.endsWith("/doc#slide-4"), info.htmlUrl);
+    const docRes = await fetch(info.htmlUrl.split("#")[0]);
+    const csp = docRes.headers.get("content-security-policy") ?? "";
+    const htmlOrigin = new URL(info.htmlUrl).origin;
+    assert.match(csp, /sandbox allow-scripts/);
+    assert.ok(csp.includes(`font-src data: ${htmlOrigin}`), csp);
+    assert.ok(csp.includes(`connect-src ${htmlOrigin}`), csp);
+    assert.ok(csp.includes("'wasm-unsafe-eval'"), csp);
+    assert.equal(csp.includes("https:"), false, csp);
+
+    const csvRes = await fetch(info.htmlUrl.replace(/doc#slide-4$/, "data.csv"));
+    assert.equal(csvRes.status, 200);
+    assert.equal(csvRes.headers.get("access-control-allow-origin"), "*");
+    assert.match(csvRes.headers.get("content-type") ?? "", /text\/csv/);
+
+    const woffRes = await fetch(info.htmlUrl.replace(/doc#slide-4$/, "fonts/f.woff2"));
+    assert.equal(woffRes.headers.get("content-type"), "font/woff2");
+    const wasmRes = await fetch(info.htmlUrl.replace(/doc#slide-4$/, "pkg/m.wasm"));
+    assert.equal(wasmRes.headers.get("content-type"), "application/wasm");
+
+    // Viewer page focuses iframe on load and keeps #error hidden despite refused assets
+    const page = await headless(s1.url);
+    try {
+      const state = await settled(page, s1.url);
+      assert.equal(state.status, "ready");
+      const ui = await page.evaluate(`({
+        activeTag: document.activeElement?.tagName,
+        errorHidden: document.getElementById("error").hidden,
+        frameHash: document.querySelector("iframe")?.getAttribute("src")?.endsWith("#slide-4"),
+      })`);
+      assert.deepEqual(ui, { activeTag: "IFRAME", errorHidden: true, frameHash: true });
+    } finally {
+      await page.close();
+    }
+  } finally {
+    s1.close();
+  }
+
+  // Invalid hash is dropped and --allow-net enables https: only while preserving opaque sandbox
+  const s2 = await serve(sample("sandbox-probe.html"), { allowNet: true, hash: "javascript:bad" });
+  try {
+    const info2 = await (await fetch(`${s2.url}info.json`)).json();
+    assert.ok(info2.htmlUrl.endsWith("/doc"), info2.htmlUrl);
+    const csp2 = (await fetch(info2.htmlUrl)).headers.get("content-security-policy") ?? "";
+    assert.match(csp2, /sandbox allow-scripts/);
+    assert.match(csp2, /script-src 'unsafe-inline' https:/);
+    assert.match(csp2, /connect-src https:/);
+    assert.match(csp2, /worker-src blob:/);
+    assert.equal(/\bhttp:(?!\/\/)/.test(csp2), false, "plain http: scheme must never be opened");
+  } finally {
+    s2.close();
   }
 });

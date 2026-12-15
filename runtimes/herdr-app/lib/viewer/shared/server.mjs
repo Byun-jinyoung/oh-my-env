@@ -9,9 +9,14 @@ import { fileURLToPath } from "node:url";
 import { KINDS } from "./kinds.mjs";
 
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "public");
-const TYPES = { ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".html": "text/html; charset=utf-8",
+const TYPES = {
+  ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json",
+  ".csv": "text/csv; charset=utf-8", ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml",
-  ".webp": "image/webp", ".gif": "image/gif" };
+  ".webp": "image/webp", ".gif": "image/gif", ".ico": "image/x-icon",
+  ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf", ".wasm": "application/wasm",
+};
 // Only these are served from public/, so a request path never reaches the filesystem.
 const ASSETS = new Set(["viewer.html", "viewer.js", "vendor/molstar.js", "vendor/molstar.css"]);
 const MAX_BYTES = 200 * 1024 * 1024;
@@ -22,14 +27,22 @@ const PAGE_CSP = (htmlOrigin, kind) => ["default-src 'none'",
   `script-src 'self'${kind === "pdb" || kind === "mmcif" ? " 'unsafe-eval'" : ""}`, "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:", "font-src 'self' data:", "connect-src 'self' data:", "worker-src blob:",
   `frame-src ${htmlOrigin}`, "base-uri 'none'", "form-action 'none'"].join("; ");
-// Untrusted HTML: inline script runs, but in an opaque origin with no network and no navigation. With copied linked
-// files, it may also load those from its own server (`own`), which serves nothing else.
-const HTML_CSP = (pageOrigin, own = "") => ["sandbox allow-scripts", "default-src 'none'", `script-src 'unsafe-inline' ${own}`,
-  `style-src 'unsafe-inline' ${own}`, `img-src data: blob: ${own}`, "font-src data:", "connect-src 'none'",
-  "base-uri 'none'", "form-action 'none'", `frame-ancestors ${pageOrigin}`].join("; ");
+// Untrusted HTML: inline script runs, but in an opaque origin with no network (unless `allowNet` opts into https:)
+// and no navigation. With copied linked files, it may also load/fetch those from its own server (`own`).
+const HTML_CSP = (pageOrigin, { own = "", allowNet = false, hasWasm = false } = {}) => {
+  const src = [own, allowNet ? "https:" : ""].filter(Boolean).join(" ");
+  const tail = src ? ` ${src}` : "";
+  return [
+    "sandbox allow-scripts", "default-src 'none'",
+    `script-src 'unsafe-inline'${hasWasm ? " 'wasm-unsafe-eval'" : ""}${tail}`,
+    `style-src 'unsafe-inline'${tail}`, `img-src data: blob:${tail}`, `font-src data:${tail}`,
+    `connect-src ${src || "'none'"}`, ...(allowNet ? ["worker-src blob:"] : []),
+    "base-uri 'none'", "form-action 'none'", `frame-ancestors ${pageOrigin}`,
+  ].join("; ");
+};
 
 // `assets`: linked files of an HTML page, Map<relative path, Buffer> from assets.mjs; `refused`: what was left out.
-export async function serve(file, { name = basename(file), assets = null, refused = [] } = {}) {
+export async function serve(file, { name = basename(file), assets = null, refused = [], allowNet = false, hash = "" } = {}) {
   const path = realpathSync(file);
   const ext = extname(path).toLowerCase();
   const kind = KINDS[ext];
@@ -40,11 +53,13 @@ export async function serve(file, { name = basename(file), assets = null, refuse
 
   const token = randomBytes(16).toString("hex");
   const prefix = `/${token}/`;
+  const cleanHash = typeof hash === "string" && /^#[A-Za-z0-9._~:@!$&'()*+,;=%/-]*$/.test(hash) ? hash : "";
+  const hasWasm = Boolean(assets && [...assets.keys()].some((k) => k.toLowerCase().endsWith(".wasm")));
   let pageOrigin, htmlOrigin;
 
-  const send = (res, code, type, body, csp) => {
+  const send = (res, code, type, body, csp, extra = null) => {
     res.writeHead(code, { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer", ...(csp && { "content-security-policy": csp }) });
+      "referrer-policy": "no-referrer", ...(csp && { "content-security-policy": csp }), ...extra });
     if (typeof body === "string" || Buffer.isBuffer(body)) res.end(body);
     else body.on("error", () => res.destroy()).pipe(res);
   };
@@ -57,7 +72,7 @@ export async function serve(file, { name = basename(file), assets = null, refuse
 
   const page = http.createServer(guarded(() => pageOrigin, (asked, res) => {
     if (asked === "info.json") return send(res, 200, "application/json", JSON.stringify(
-      { kind, name, bytes: stat.size, htmlUrl: kind === "html" ? `${htmlOrigin}${prefix}doc` : null, refused }));
+      { kind, name, bytes: stat.size, htmlUrl: kind === "html" ? `${htmlOrigin}${prefix}doc${cleanHash}` : null, refused }));
     if (asked === "file" && kind !== "html")
       return send(res, 200, TYPES[ext] ?? "text/plain; charset=utf-8", createReadStream(path), "default-src 'none'; style-src 'unsafe-inline'; sandbox");
     const asset = asked === "" ? "viewer.html" : asked;
@@ -66,12 +81,14 @@ export async function serve(file, { name = basename(file), assets = null, refuse
   }));
   const html = http.createServer(guarded(() => htmlOrigin, (asked, res) => {
     if (kind !== "html") return send(res, 404, "text/plain", "not found");
-    if (asked === "doc") return send(res, 200, TYPES[".html"], createReadStream(path), HTML_CSP(pageOrigin, assets?.size ? htmlOrigin : ""));
+    if (asked === "doc") return send(res, 200, TYPES[".html"], createReadStream(path),
+      HTML_CSP(pageOrigin, { own: assets?.size ? htmlOrigin : "", allowNet, hasWasm }));
     let rel;
     try { rel = decodeURIComponent(asked); } catch {}
     const bytes = assets?.get(rel); // only what assets.mjs approved and read; a request path never reaches the filesystem
     if (!bytes) return send(res, 404, "text/plain", "not found");
-    send(res, 200, TYPES[extname(rel).toLowerCase()] ?? "application/octet-stream", bytes, "default-src 'none'; sandbox");
+    send(res, 200, TYPES[extname(rel).toLowerCase()] ?? "application/octet-stream", bytes,
+      "default-src 'none'; sandbox", { "access-control-allow-origin": "*" });
   }));
 
   const listen = (server) => new Promise((ok, fail) => server.once("error", fail)

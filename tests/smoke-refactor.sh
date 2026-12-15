@@ -2251,7 +2251,7 @@ test "$(readlink "$h34/.local/bin/herdr-xmsg-peer")" = "$ROOT/runtimes/herdr-app
   || fail "[34] missing remote herdr-xmsg-peer"
 (cd / && HOME="$h34" "$h34/.local/bin/herdr-xmsg-peer" --help >/dev/null && "$h34/.local/bin/herdr-xmsg-peer" bootstrap --help >/dev/null) \
   || fail "[34] linked peer failed without herdr-app"
-for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d herdr-xmsg xmsg-board; do
+for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board; do
   test ! -L "$h34/.local/bin/$cmd34" || fail "[34] $cmd34 linked without herdr-app"
 done
 h34_app="$t34/home-herdr-app"; b34_app="$t34/bin-herdr-app"
@@ -2271,12 +2271,13 @@ sync34_app() {
 app34="$h34_app/.config/herdr-app"
 for pass34 in 1 2; do
   sync34_app 0 || fail "[34] herdr-app sync $pass34 failed"
-  for cmd34 in herdr-keep-missing herdr-view viewer-fetch pymol-render viewer-image viewer-3d herdr-xmsg-peer herdr-xmsg xmsg-board; do
+  for cmd34 in herdr-keep-missing herdr-view viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg-peer herdr-xmsg xmsg-board; do
     test "$(readlink "$h34_app/.local/bin/$cmd34")" = "$ROOT/runtimes/herdr-app/bin/$cmd34" \
       && test -x "$h34_app/.local/bin/$cmd34" || fail "[34] bad $cmd34 link"
   done
   for f34 in mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json} \
-    mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json} layouts/my-layout.json; do
+    mods/viewer-3d/{main.js,link.js,mod.json} mods/viewer-html/{main.js,link.js,mod.json} \
+    mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json} layouts/my-layout.json; do
     cmp -s "$ROOT/runtimes/herdr-app/$f34" "$app34/$f34" || fail "[34] sync $pass34 changed $f34"
   done
   (cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" list-projects) | grep -qxF '[]' \
@@ -2301,7 +2302,7 @@ if r["checks"]["tools"]["oms"] and r["checks"]["tools"]["git"]:
 import json, stat, sys
 from pathlib import Path
 app = Path(sys.argv[1])
-assert json.loads((app / "layouts/my-layout.json").read_text())["link_handlers"] == ["viewer-image", "viewer-3d"]
+assert json.loads((app / "layouts/my-layout.json").read_text())["link_handlers"] == ["viewer-image", "viewer-3d", "viewer-html"]
 for path in [app / "layouts/my-layout.json", *app.glob("mods/*/*")]:
     assert stat.S_IMODE(path.stat().st_mode) == 0o644, path
 PY
@@ -2321,7 +2322,7 @@ HOME="$h34_app" HERDR_APP_HOME="$app34" "$h34_app/.local/bin/viewer-fetch" "$t34
 mkdir "$t34/outside"
 echo keep > "$t34/outside/link.js"
 for f34 in mods/viewer-image mods/viewer-image/link.js mods/viewer-3d mods/viewer-3d/link.js \
-  mods/xmsg-board mods/xmsg-board/main.js layouts/my-layout.json; do
+  mods/viewer-html mods/viewer-html/link.js mods/xmsg-board mods/xmsg-board/main.js layouts/my-layout.json; do
   mv "$app34/$f34" "$app34/$f34.orig"
   if [ -d "$app34/$f34.orig" ]; then
     ln -s "$t34/outside" "$app34/$f34"

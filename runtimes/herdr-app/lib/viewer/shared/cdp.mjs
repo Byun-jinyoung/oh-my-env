@@ -99,6 +99,7 @@ export async function headless(url, { width = 900, height = 700, scale = 1 } = {
   };
   const resize = (w, h, s = scale) => send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: s, mobile: false });
   await send("Page.enable");
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await resize(width, height);
   await send("Page.navigate", { url });
   return { send, evaluate, resize, pid: proc.pid, exited, on: (event, fn) => listeners.set(event, fn),

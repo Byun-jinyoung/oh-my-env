@@ -1,4 +1,4 @@
 {
   "place": "none",
-  "link_handlers": [{ "kind": "file", "pattern": "(?i)\\.(pdb|cif|mmcif|pse|pml|html?|gif)$" }]
+  "link_handlers": [{ "kind": "file", "pattern": "(?i)\\.(pdb|cif|mmcif|pse|pml|gif)$" }]
 }

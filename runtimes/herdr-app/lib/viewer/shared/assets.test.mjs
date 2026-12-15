@@ -11,34 +11,73 @@ import { fakeHc } from "./test-helpers.mjs";
 const home = realpathSync(mkdtempSync(join(process.env.TMPDIR || tmpdir(), "herdr-viewer-test-")));
 after(() => rmSync(home, { recursive: true, force: true }));
 Object.assign(process.env, { HERDR_APP_HOME: home, VIEWER_HC: fakeHc(home) });
-const { checkRef, refsIn, prepare, MAX_ASSETS } = await import("./assets.mjs");
+const { checkRef, cssRefsIn, refsIn, prepare, MAX_ASSETS } = await import("./assets.mjs");
 const { serve } = await import("./server.mjs");
 
 test("only plain relative paths below the page, of known types, are accepted", () => {
   assert.equal(checkRef("img/a.png"), "img/a.png");
   assert.equal(checkRef("./css/s.css?v=2#x"), "css/s.css");
   assert.equal(checkRef("a%20b.png"), "a b.png");
+  for (const ok of ["mod.mjs", "data/t.csv", "data/t.tsv", "f/a.woff2", "f/a.woff", "f/a.ttf", "f/a.otf", "pkg/c.wasm", "favicon.ico"])
+    assert.equal(checkRef(ok), ok);
   for (const bad of ["../x.png", "img/../../x.png", "%2e%2e/x.png", "img/%2E%2E/%2e%2e/x.png", "/abs.png", "http://x.org/a.png",
     "//host/a.png", "data:image/png;base64,AA", "file:///etc/a.png", "a\\b.png", "img//a.png", "x.html", "x.exe", "", "%zz.png"])
     assert.throws(() => checkRef(bad), undefined, bad);
 });
 
-test("refs are read from img, link, script and source only", () => {
+test("refs are read from img, link, script, source and inline <style> url(...)", () => {
   const { refs, refused } = refsIn(`<img src="a.png"><link rel=stylesheet href='s.css'><script src=app.js></script>
+    <style>@font-face{src:url("fonts/inter.woff2?v=1")} .x{background:url('data:image/png;base64,AA')} .y{clip-path:url(#c)}</style>
     <source src="v.webp"><img data-src="lazy.png"><a href="b.png">x</a><img src="../up.png"><img src="a.png">`);
-  assert.deepEqual(refs, ["a.png", "s.css", "app.js", "v.webp"]);
+  assert.deepEqual(refs, ["a.png", "s.css", "app.js", "v.webp", "fonts/inter.woff2"]);
   assert.deepEqual(refused.map((r) => r.ref), ["../up.png"]);
+});
+
+test("allowNet skips https:// refs in HTML, <style>, and linked .css while refusing http:// and escapes", async () => {
+  const html = `<script src="https://cdn.example/plot.js"></script><script src="http://bad.example/x.js"></script>
+    <style>@font-face{src:url("https://fonts.example/a.woff2")} .b{background:url("http://bad.example/b.png")}</style>
+    <link rel="stylesheet" href="c.css"><img src="../up.png">`;
+  assert.deepEqual(refsIn(html, { allowNet: false }).refused.map((r) => r.ref), [
+    "https://cdn.example/plot.js", "http://bad.example/x.js", "../up.png",
+    "https://fonts.example/a.woff2", "http://bad.example/b.png",
+  ]);
+  const allowed = refsIn(html, { allowNet: true });
+  assert.deepEqual(allowed.refs, ["c.css"]);
+  assert.deepEqual(allowed.refused.map((r) => r.ref), ["http://bad.example/x.js", "../up.png", "http://bad.example/b.png"]);
+  assert.deepEqual(cssRefsIn('a{background:url("https://ok.example/a.png")} b{background:url("http://no.example/b.png")}', { allowNet: true }).refused.map((r) => r.ref), ["http://no.example/b.png"]);
+
+  const cdnDir = join(home, "cdn-page");
+  mkdirSync(cdnDir, { recursive: true });
+  writeFileSync(join(cdnDir, "c.css"), '@font-face{src:url("https://fonts.example/f.woff2")} body{color:#111}');
+  writeFileSync(join(cdnDir, "ok.html"), '<script src="https://cdn.example/plot.js"></script><link rel="stylesheet" href="c.css">');
+  const pOff = await prepare({ file: join(cdnDir, "ok.html") }, { assets: true, allowNet: false });
+  assert.equal(pOff.refused.length, 2);
+  const pOn = await prepare({ file: join(cdnDir, "ok.html") }, { assets: true, allowNet: true });
+  assert.equal(pOn.assets.has("c.css"), true);
+  assert.deepEqual(pOn.refused, []);
+
+  writeFileSync(join(cdnDir, "mixed.html"), '<script src="https://cdn.example/plot.js"></script><script src="http://plain.example/x.js"></script>');
+  const pMixed = await prepare({ file: join(cdnDir, "mixed.html") }, { assets: true, allowNet: true });
+  assert.deepEqual(pMixed.refused.map((r) => r.ref), ["http://plain.example/x.js"]);
 });
 
 const page = join(home, "site");
 mkdirSync(join(page, "img"), { recursive: true });
+mkdirSync(join(page, "css"), { recursive: true });
+mkdirSync(join(page, "fonts"), { recursive: true });
 writeFileSync(join(page, "img/dot.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>');
-writeFileSync(join(page, "s.css"), "body { background: rgb(1, 2, 3); }");
-writeFileSync(join(page, "app.js"), 'document.body.dataset.ran = "yes"; fetch("s.css").then(() => document.body.dataset.net = "open", () => document.body.dataset.net = "blocked");');
+writeFileSync(join(page, "fonts/f.woff2"), "w2");
+writeFileSync(join(page, "data.json"), '{"v":42}');
+writeFileSync(join(page, "css/s.css"), '@font-face{font-family:F;src:url("../fonts/f.woff2")} body { background: rgb(1, 2, 3); }');
+writeFileSync(join(page, "app.js"), `document.body.dataset.ran = "yes";
+Promise.all([
+  fetch("data.json").then((r) => r.json()).then((j) => j.v === 42 ? "local-ok" : "bad", () => "local-blocked"),
+  fetch("https://example.com/").then(() => "open", () => "blocked"),
+]).then(([loc, ext]) => { document.body.dataset.local = loc; document.body.dataset.net = ext; });`);
 writeFileSync(join(home, "secret.css"), "body { background: red; }");
 symlinkSync(join(home, "secret.css"), join(page, "linked.css"));
-writeFileSync(join(page, "index.html"), `<!doctype html><link rel=stylesheet href="s.css"><link rel=stylesheet href="linked.css">
-<img id=i src="img/dot.svg"><img src="../secret.css"><script src="app.js"></script>`);
+writeFileSync(join(page, "index.html"), `<!doctype html><link rel=stylesheet href="css/s.css"><link rel=stylesheet href="linked.css">
+<img id=i src="img/dot.svg"><img src="../secret.css"><script src="app.js"></script><script type="application/json" src="data.json"></script>`);
 
 async function look(target, assets) {
   const prepared = await prepare(target, { assets });
@@ -48,15 +87,16 @@ async function look(target, assets) {
   try {
     let seen;
     for (let i = 0; i < 100 && !(seen = await tab.evaluate(`document.readyState === "complete" && document.body.dataset.net !== undefined
-      ? [document.getElementById("i").naturalWidth, getComputedStyle(document.body).backgroundColor, document.body.dataset.ran, document.body.dataset.net] : null`)); i++)
+      ? [document.getElementById("i").naturalWidth, getComputedStyle(document.body).backgroundColor, document.body.dataset.ran, document.body.dataset.local, document.body.dataset.net] : null`)); i++)
       await new Promise((r) => setTimeout(r, 100));
-    return { seen, refused: info.refused.map((r) => r.ref) };
+    return { seen, refused: info.refused.map((r) => r.ref), hasFont: Boolean(prepared.assets?.has("fonts/f.woff2")) };
   } finally { await tab.close(); server.close(); }
 }
 
-test("linked files load only when asked for; links out of the folder are refused; the network stays shut", async () => {
+test("linked files (incl. CSS url() fonts & local JSON fetch) load when asked; external net stays shut", async () => {
   const on = await look({ file: join(page, "index.html") }, true);
-  assert.deepEqual(on.seen, [8, "rgb(1, 2, 3)", "yes", "blocked"]);
+  assert.deepEqual(on.seen, [8, "rgb(1, 2, 3)", "yes", "local-ok", "blocked"]);
+  assert.equal(on.hasFont, true);
   assert.deepEqual(on.refused.sort(), ["../secret.css", "linked.css"]);
   const off = await look({ file: join(page, "index.html") }, false);
   assert.equal(off.seen, null); // no script, so nothing reports back
@@ -64,7 +104,8 @@ test("linked files load only when asked for; links out of the folder are refused
 
 test("the same page from another machine", async () => {
   const far = await look({ machine: "lab", path: join(page, "index.html"), cwd: null }, true);
-  assert.deepEqual(far.seen, [8, "rgb(1, 2, 3)", "yes", "blocked"]);
+  assert.deepEqual(far.seen, [8, "rgb(1, 2, 3)", "yes", "local-ok", "blocked"]);
+  assert.equal(far.hasFont, true);
   assert.deepEqual(far.refused.sort(), ["../secret.css", "linked.css"]);
 });
 
@@ -134,7 +175,7 @@ test("remote HTML --assets under a tight cache cap never evicts its own HTML bef
       env: { ...process.env, HERDR_APP_HOME: tightHome, VIEWER_HC: fakeHc(tightHome), VIEWER_CACHE_MAX_MB: "0.0004" },
       encoding: "utf8",
     });
-    assert.deepEqual(JSON.parse(out.trim()), { ok: true, assets: 3 });
+    assert.deepEqual(JSON.parse(out.trim()), { ok: true, assets: 5 });
   } finally {
     rmSync(tightHome, { recursive: true, force: true });
   }

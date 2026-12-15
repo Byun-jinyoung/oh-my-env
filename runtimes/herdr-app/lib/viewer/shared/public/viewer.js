@@ -37,14 +37,22 @@ const image = () => new Promise((ok, fail) => {
 });
 
 const html = (info) => new Promise((ok) => {
-  const frame = Object.assign(document.createElement("iframe"), { title: info.name, onload: ok });
+  const frame = Object.assign(document.createElement("iframe"), {
+    title: info.name,
+    tabIndex: 0,
+    onload: () => {
+      try { frame.focus(); frame.contentWindow?.focus(); } catch {}
+      ok();
+    },
+  });
   frame.setAttribute("sandbox", "allow-scripts");
   frame.src = info.htmlUrl;
   app.append(frame);
   if (!info.refused.length) return;
-  const box = document.getElementById("error");
-  box.textContent = `${info.refused.length} linked file(s) not loaded: ${info.refused.slice(0, 3).map((r) => `${r.ref} (${r.why})`).join(", ")}`;
-  box.hidden = false;
+  const toast = document.createElement("div");
+  toast.style.cssText = "position:fixed;right:8px;bottom:8px;max-width:72%;padding:4px 8px;border-radius:6px;background:rgba(24,24,27,0.82);color:#fca5a5;font:11px/1.35 system-ui,sans-serif;pointer-events:none;z-index:9";
+  toast.textContent = `${info.refused.length} linked file(s) not loaded: ${info.refused.slice(0, 3).map((r) => `${r.ref} (${r.why})`).join(", ")}`;
+  document.body.append(toast);
 });
 
 (async () => {

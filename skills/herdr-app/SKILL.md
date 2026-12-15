@@ -87,22 +87,24 @@ Agents report state with OSC 7501 after asking the terminal `OSC 7501;?`.
 
 Check: `hc get <addr>` status, `herdr-app ls` (pane, space), `herdr-app status`.
 
-## Rich Media & 3D Viewers
+## Rich Media, HTML & 3D Viewers
 
-Viewers reuse one right `pane.split` and accept local paths or remote `<machine>:<path>` (`lcdd-local`, `lcdd-ai-master`, `lcdd-server`).
+Viewers reuse one right `pane.split` per role and accept local paths or remote `<machine>:<path>` (`lcdd-local`, `lcdd-ai-master`, `lcdd-server`).
 
 ```sh
 viewer-image <path | machine:path>                             # Native GPUI image (0 Chrome RAM)
-viewer-3d <pdb|cif|mmcif|html|gif | machine:path> [--assets]   # In-pane Mol* 3D / sandbox HTML (--stats, --quit)
+viewer-3d <pdb|cif|mmcif|gif | machine:path>                   # In-pane Mol* 3D / animated GIF (--stats, --quit)
+viewer-html <html|htm | machine:path> [--no-assets|--assets] \
+  [--watch|--no-watch] [--allow-net]                           # Interactive HTML & 16:9 slides (Live Reload, keys, --stats, --quit)
 pymol-render <pdb|cif|mmcif> [--on <m> --cwd <dir>] \
   [--preset cartoon|surface|plddt|pocket|orbit90] [--open [--open-via image|3d]]
 viewer-fetch [--on <m> --cwd <dir>] [--cache-subdir image|pymol|remote] [--max-px 4096] <path | machine:path>
 herdr-view <files...>                                          # Remote/local helper printing Cmd-clickable paths
 ```
 
-- **Cmd-click routing**: `my-layout.json` registers disjoint `link_handlers: ["viewer-image", "viewer-3d"]` (images -> `viewer-image`; structures/HTML/GIF -> `viewer-3d`).
-- **Safety**: `.pml` and `.pse` execution is blocked in both `pymol-render` and Cmd-click handlers; HTML previews run in an opaque-origin sandbox with network/storage blocked.
-- **Cache & lifecycle**: `viewer-cache/{remote,pymol,image,copies}` uses bounded LRU eviction (per-dir + global cap, never touches `3d/` active frames or symlinks); `viewer-3d` shuts down headless Chrome after idle grace (`--quit` stops immediately).
+- **Cmd-click routing**: `my-layout.json` registers 3 disjoint `link_handlers: ["viewer-image", "viewer-3d", "viewer-html"]` (images -> `viewer-image`; 3D structures/GIF -> `viewer-3d`; `.html`/`.htm` -> `viewer-html`).
+- **`viewer-html` features**: 30 px toolbar (`◀`/`▶`, `Fill`/`16:9` slide fit, `↻`, `Live`/`Net` badges), full keyboard forwarding (`Arrow*`/`Space`/`Home`/`End` + `<input>` typing, `Cmd-R`/`F5` reload), local auto Live Reload (`fs.watch`, `--no-watch` opt-out) + remote `--watch` (2 s mtime poll), local sibling assets ON by default (`--no-assets` opt-out; remote `--assets` opt-in), and opt-in `--allow-net` (`https:` CDNs only inside opaque sandbox).
+- **Safety & cache**: `.pml` and `.pse` execution is blocked; HTML runs in an opaque-origin sandbox (offline by default); `viewer-cache/{remote,pymol,image,copies}` uses bounded LRU eviction without touching `3d/` or `html/` active frames or symlinks; `viewer-3d` and `viewer-html` shut down headless Chrome after idle grace (`--quit` stops immediately).
 
 ## Managed files
 

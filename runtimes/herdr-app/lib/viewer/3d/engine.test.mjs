@@ -174,6 +174,9 @@ test("a bad path is refused and a corrupt file reports an error", async () => {
   const r = await ask({ t: "open", file: bad });
   assert.equal(r.ok, false);
   assert.match(r.error, /no structure found/);
+  const htmlRejected = await ask({ t: "open", file: join(home, "slides.html") });
+  assert.equal(htmlRejected.ok, false);
+  assert.match(htmlRejected.error, /HTML files open in viewer-html: run viewer-html/);
 });
 
 test("the engine quits and deletes its folder after the last view leaves", async () => {

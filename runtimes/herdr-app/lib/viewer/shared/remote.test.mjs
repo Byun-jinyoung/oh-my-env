@@ -14,7 +14,7 @@ import { fakeHc } from "./test-helpers.mjs";
 const home = realpathSync(mkdtempSync(join(process.env.TMPDIR || tmpdir(), "herdr-viewer-test-")));
 after(() => rmSync(home, { recursive: true, force: true }));
 process.env.HERDR_APP_HOME = home;
-const { MAX_FILE, fromLink, locate, parseTarget, remote } = await import("./remote.mjs");
+const { MAX_FILE, fromLink, locate, parseTarget, remote, statRemote } = await import("./remote.mjs");
 const { MAX_CACHE } = await import("./cache.mjs");
 const CACHE = join(home, "viewer-cache/copies");
 const sample = readFileSync(fileURLToPath(new URL("samples/1hpv.pdb", import.meta.url)));
@@ -126,6 +126,24 @@ test("the cache stays under its limit, oldest copies first", async () => {
   for (const n of [1, 2, 3]) copies.push((await locate(remote("lab", join(home, `big${n}.pdb`)))).file);
   assert.deepEqual(copies.map(existsSync), [false, true, true]);
   assert.ok(readdirSync(CACHE).reduce((sum, f) => sum + statSync(join(CACHE, f)).size, 0) <= MAX_CACHE);
+});
+
+test("statRemote probes { path, size, mtimeNs } as string without copying into cache and detects edits", async () => {
+  process.env.VIEWER_HC = fake;
+  const f = join(home, "watch-slide.html");
+  writeFileSync(f, "<h1>Slide 1</h1>");
+  const s1 = await statRemote(remote("lab", f));
+  assert.equal(s1.path, realpathSync(f));
+  assert.equal(s1.size, 16);
+  assert.equal(typeof s1.mtimeNs, "string");
+  assert.match(s1.mtimeNs, /^\d+$/);
+
+  await new Promise((r) => setTimeout(r, 20));
+  writeFileSync(f, "<h1>Slide 1 updated</h1>");
+  const s2 = await statRemote(remote("lab", f));
+  assert.equal(s2.size, 24);
+  assert.notEqual(`${s2.mtimeNs}:${s2.size}`, `${s1.mtimeNs}:${s1.size}`);
+  await assert.rejects(statRemote(remote("lab", join(home, "no-such-slide.html"))), /No such file/);
 });
 
 for (const machine of (process.env.VIEWER_TEST_MACHINES ?? "").split(",").filter(Boolean))

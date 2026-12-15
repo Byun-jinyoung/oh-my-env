@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "HTML Viewer",
+  "focusable": true,
+  "link_handlers": [{ "kind": "file", "pattern": "(?i)\\.(html?)$" }]
+}

@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import * as cacheMod from "./cache.mjs";
-const { STALE_TMP_MS, cacheDir, prune, pruneAll } = cacheMod;
+const { CACHE_SUBDIRS, STALE_TMP_MS, cacheDir, prune, pruneAll } = cacheMod;
 
 const hex = (ch, len = 64) => ch.repeat(len);
 
@@ -62,7 +62,11 @@ test("pruneAll enforces cross-subdir global LRU cap and strictly never touches v
     const pymolDir = cacheDir("pymol", home);
     const imageDir = cacheDir("image", home);
     const d3 = cacheDir("3d", home);
+    const htmlDir = cacheDir("html", home);
     const now = Date.now();
+
+    assert.equal(CACHE_SUBDIRS.includes("3d"), false);
+    assert.equal(CACHE_SUBDIRS.includes("html"), false);
 
     const r1 = `${hex("a")}.png`;
     const p1 = `${hex("b")}.png`;
@@ -73,6 +77,8 @@ test("pruneAll enforces cross-subdir global LRU cap and strictly never touches v
     fs.writeFileSync(path.join(imageDir, "target.json"), "{}\n");
     fs.writeFileSync(path.join(d3, "engine.json"), '{"pid":1}\n');
     fs.writeFileSync(path.join(d3, "f1.jpg"), Buffer.alloc(500, 0xff));
+    fs.writeFileSync(path.join(htmlDir, "engine.json"), '{"pid":2}\n');
+    fs.writeFileSync(path.join(htmlDir, "f1.jpg"), Buffer.alloc(500, 0xff));
 
     assert.equal("cacheStats" in cacheMod, false, "unused cacheStats export must be removed");
 
@@ -87,6 +93,8 @@ test("pruneAll enforces cross-subdir global LRU cap and strictly never touches v
     assert.equal(fs.existsSync(path.join(imageDir, "target.json")), true);
     assert.equal(fs.existsSync(path.join(d3, "engine.json")), true);
     assert.equal(fs.existsSync(path.join(d3, "f1.jpg")), true);
+    assert.equal(fs.existsSync(path.join(htmlDir, "engine.json")), true);
+    assert.equal(fs.existsSync(path.join(htmlDir, "f1.jpg")), true);
 
     // keepRels protects an older parent entry alongside a newly added entry under a tight cap
     const copiesDir = cacheDir("copies", home);

@@ -45,19 +45,39 @@ f.seek(start)
 say(zlib.compress(f.read(piece), 1), **v)
 `;
 
-// The time limit is ours as well as hc's: an `hc exec` was once seen hanging far past its own.
-function read({ machine, path, cwd }, known, start, { timeout, deadline, extensions, exact, maxBytes }) {
-  timeout = left(deadline, timeout, `copying from ${machine}`);
+const STAT_READER = `
+import json, os, stat, sys
+path, cwd = sys.argv[1], sys.argv[2]
+def say(**v):
+    sys.stdout.write(json.dumps(v) + "\\n"); sys.exit(0)
+if path.startswith("~/"): path = os.path.expanduser(path)
+real = os.path.realpath(os.path.normpath(os.path.join(cwd or os.path.expanduser("~"), path)))
+try: info = os.stat(real)
+except OSError as e: say(error=(e.strerror or str(e)) + ": " + path)
+if not stat.S_ISREG(info.st_mode): say(error="not a regular file: " + path)
+say(path=real, size=info.st_size, mtimeNs=str(info.st_mtime_ns))
+`;
+
+function hcEnv() {
   const env = { ...process.env };
   if (env.VIEWER_HC_DEFAULT) // set by isolated-herdr.sh, which has its own core without machines; remote files come through the usual one
     for (const k of ["HC_SESSION", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete env[k];
+  return env;
+}
+
+function hcError(machine, e, stderr) {
+  let why = String(stderr).trim().split("\n").at(-1) || e.message;
+  try { const { message, hint } = JSON.parse(stderr).error; why = [message, hint].filter(Boolean).join(". "); } catch {}
+  return new Error(e.code === "ENOENT" ? "hc is not installed" : `${machine}: ${e.killed ? "stopped answering; open the file again" : why}`);
+}
+
+// The time limit is ours as well as hc's: an `hc exec` was once seen hanging far past its own.
+function read({ machine, path, cwd }, known, start, { timeout, deadline, extensions, exact, maxBytes }) {
+  timeout = left(deadline, timeout, `copying from ${machine}`);
+  const env = hcEnv();
   const args = ["exec", "--on", machine, "--", "python3", "-I", "-c", READER, path, cwd ?? "", String(maxBytes), known, extensions.join(","), String(start), String(PIECE), exact ? "1" : "0"];
   return new Promise((ok, fail) => execFile(env.VIEWER_HC ?? "hc", args, { env, timeout, encoding: "buffer", maxBuffer: 9 * 1024 * 1024 }, (e, stdout, stderr) => {
-    if (e) {
-      let why = String(stderr).trim().split("\n").at(-1) || e.message;
-      try { const { message, hint } = JSON.parse(stderr).error; why = [message, hint].filter(Boolean).join(". "); } catch {}
-      return fail(new Error(e.code === "ENOENT" ? "hc is not installed" : `${machine}: ${e.killed ? "stopped answering; open the file again" : why}`));
-    }
+    if (e) return fail(hcError(machine, e, stderr));
     try {
       const end = stdout.indexOf(10), head = JSON.parse(stdout.subarray(0, end)), body = stdout.subarray(end + 1);
       if (head.error) return fail(new Error(`${machine}: ${head.error}`));
@@ -147,5 +167,21 @@ export async function locate(target, { timeout = 60000, deadline = Infinity, ext
     if (fd !== null) closeSync(fd);
     rmSync(tmp, { force: true });
   }
+}
+
+// Lightweight remote mtime/size probe for `--watch` (no file bytes transferred).
+export function statRemote(target, { timeout = 4000 } = {}) {
+  const { machine, path, cwd } = remote(target?.machine, target?.path, target?.cwd ?? null);
+  const env = hcEnv();
+  const args = ["exec", "--on", machine, "--", "python3", "-I", "-c", STAT_READER, path, cwd ?? ""];
+  return new Promise((ok, fail) => execFile(env.VIEWER_HC ?? "hc", args, { env, timeout, encoding: "utf8", maxBuffer: 64 * 1024 }, (e, stdout, stderr) => {
+    if (e) return fail(hcError(machine, e, stderr));
+    try {
+      const head = JSON.parse(stdout.trim().split("\n").at(-1) ?? "");
+      if (head.error) return fail(new Error(`${machine}: ${head.error}`));
+      if (typeof head.path !== "string" || typeof head.size !== "number" || typeof head.mtimeNs !== "string") throw 0;
+      ok({ path: head.path, size: head.size, mtimeNs: head.mtimeNs });
+    } catch { fail(new Error(`${machine} sent something unexpected`)); }
+  }));
 }
 
