@@ -2247,7 +2247,11 @@ test ! -e "$h34/.local/bin/herdr-keep-missing" \
 test ! -e "$h34/.config/herdr-app" || fail "[34] herdr-app mod installed without herdr-app"
 test "$(readlink "$h34/.local/bin/herdr-view")" = "$ROOT/runtimes/herdr-app/bin/herdr-view" \
   || fail "[34] missing remote herdr-view"
-for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d; do
+test "$(readlink "$h34/.local/bin/herdr-xmsg-peer")" = "$ROOT/runtimes/herdr-app/bin/herdr-xmsg-peer" \
+  || fail "[34] missing remote herdr-xmsg-peer"
+(cd / && HOME="$h34" "$h34/.local/bin/herdr-xmsg-peer" --help >/dev/null) \
+  || fail "[34] linked peer failed without herdr-app"
+for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d herdr-xmsg xmsg-board; do
   test ! -L "$h34/.local/bin/$cmd34" || fail "[34] $cmd34 linked without herdr-app"
 done
 h34_app="$t34/home-herdr-app"; b34_app="$t34/bin-herdr-app"
@@ -2267,14 +2271,17 @@ sync34_app() {
 app34="$h34_app/.config/herdr-app"
 for pass34 in 1 2; do
   sync34_app 0 || fail "[34] herdr-app sync $pass34 failed"
-  for cmd34 in herdr-keep-missing herdr-view viewer-fetch pymol-render viewer-image viewer-3d; do
+  for cmd34 in herdr-keep-missing herdr-view viewer-fetch pymol-render viewer-image viewer-3d herdr-xmsg-peer herdr-xmsg xmsg-board; do
     test "$(readlink "$h34_app/.local/bin/$cmd34")" = "$ROOT/runtimes/herdr-app/bin/$cmd34" \
       && test -x "$h34_app/.local/bin/$cmd34" || fail "[34] bad $cmd34 link"
   done
   for f34 in mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json} \
-    mods/viewer-3d/{main.js,link.js,mod.json} layouts/my-layout.json; do
+    mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,mod.json} layouts/my-layout.json; do
     cmp -s "$ROOT/runtimes/herdr-app/$f34" "$app34/$f34" || fail "[34] sync $pass34 changed $f34"
   done
+  (cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" list-projects) | grep -qxF '[]' \
+    || fail "[34] linked Hub did not list an empty default root"
+  test ! -e "$h34_app/.local/state/herdr-xmsg" || fail "[34] list-projects provisioned Hub state"
   python3 - "$app34" <<'PY'
 import json, stat, sys
 from pathlib import Path
@@ -2285,7 +2292,7 @@ for path in [app / "layouts/my-layout.json", *app.glob("mods/*/*")]:
 PY
   if [ "$pass34" = 1 ]; then
     # Earlier installs kept mktemp's mode even when the bytes were current.
-    chmod 0600 "$app34/mods/viewer-image/main.js" "$app34/layouts/my-layout.json"
+    chmod 0600 "$app34/mods/viewer-image/main.js" "$app34/mods/xmsg-board/main.js" "$app34/layouts/my-layout.json"
   fi
 done
 python3 - "$t34/pixel.png" <<'PY'
@@ -2298,7 +2305,8 @@ HOME="$h34_app" HERDR_APP_HOME="$app34" "$h34_app/.local/bin/viewer-fetch" "$t34
   || fail "[34] installed viewer-fetch failed PNG round trip"
 mkdir "$t34/outside"
 echo keep > "$t34/outside/link.js"
-for f34 in mods/viewer-image mods/viewer-image/link.js mods/viewer-3d mods/viewer-3d/link.js layouts/my-layout.json; do
+for f34 in mods/viewer-image mods/viewer-image/link.js mods/viewer-3d mods/viewer-3d/link.js \
+  mods/xmsg-board mods/xmsg-board/main.js layouts/my-layout.json; do
   mv "$app34/$f34" "$app34/$f34.orig"
   if [ -d "$app34/$f34.orig" ]; then
     ln -s "$t34/outside" "$app34/$f34"

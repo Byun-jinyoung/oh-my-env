@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Trusted Mac operator CLI. Each project has a separate OMS repository."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mailbox_io import exchange, identifier, lock_exclusive, message_key, private, read, save
+
+DEADLINE = time.monotonic() + 22
+HELPER = Path(__file__).resolve().with_name("mailbox_io.py").read_text()
+DEFAULT_ROOT = Path.home() / ".local/state/herdr-xmsg"
+
+
+def invoke(command, *, data=None, limit=None):
+    # One wall clock budget for lock acquisition, pagination and all sync workers.
+    remaining = DEADLINE - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("command deadline exceeded")
+    timeout = remaining if limit is None else min(limit, remaining)
+    with subprocess.Popen(command, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, start_new_session=True) as process:
+        try:
+            output, _ = process.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Wrappers may leave descendants holding the output pipe open.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise TimeoutError(f"{command[0]} timed out") from None
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        return output
+
+
+def transport(folder, route, request):
+    if route["host"] == "local":
+        return exchange(folder / route["box"], request, deadline=DEADLINE)
+    command = ["hc", "exec", "--on", route["host"], "--timeout", "4", "-i", "--",
+               "python3", "-B", "-c", HELPER, folder.name, route["box"]]
+    return json.loads(invoke(command, data=json.dumps(request).encode(), limit=6))
+
+
+class Project:
+    def __init__(self, folder):
+        self.folder = folder
+        self.path = folder / "project.json"
+        self.state = read(self.path, {})
+        self.routes = self.state.get("routes", {})
+
+    def oms(self, action, *args):
+        if action == "show":
+            return self.history()
+        cmd = ["oms", "room", action, "--repo", str(self.folder),
+               "--id", self.state["room"], "--json", *args]
+        return json.loads(invoke(cmd))
+
+    def history(self):
+        # OMS room show retains only the last 12 messages. Replay the typed
+        # thread from the last sync checkpoint, including late receipts.
+        view = self.state.setdefault("view", {"joined": [], "messages": {}, "after": ""})
+        rows = view["messages"]
+        while True:
+            cmd = ["oms", "thread", "updates", "--repo", str(self.folder), "--id",
+                   self.state["room"], "--json", "--turns", "200", "--max-bytes", "65536"]
+            if view["after"]:
+                cmd.extend(["--after", view["after"]])
+            page = json.loads(invoke(cmd))
+            for turn in page["turns"]:
+                event = turn.get("room_event", {})
+                kind = event.get("kind")
+                if kind == "join" and event["participant"] not in view["joined"]:
+                    view["joined"].append(event["participant"])
+                elif kind == "leave":
+                    view["joined"].remove(event["participant"])
+                elif kind == "message":
+                    targets = [event["recipient"]]
+                    if event["recipient"] == "all":
+                        targets = [p for p in view["joined"] if p != event["sender"]]
+                    targets = event.get("audience", targets)
+                    if event.get("quiet") or event["message_kind"] == "status":
+                        targets = []
+                    if event["id"] in rows:
+                        raise ValueError("duplicate room event")
+                    rows[event["id"]] = dict(event, targets=targets, pending_for=targets.copy(),
+                                            received_by=[], seq=turn["seq"], ts=turn["ts"], text=turn["text"])
+                elif kind == "received":
+                    for mid in event["messages"]:
+                        message = rows[mid]
+                        if event["participant"] in message["pending_for"]:
+                            message["pending_for"].remove(event["participant"])
+                            message["received_by"].append(event["participant"])
+            view["after"] = page["cursor"]
+            if not page["has_more"]:
+                break
+        return {"id": self.state["room"], "messages": list(rows.values()),
+                "pending_count": sum(len(m["pending_for"]) for m in rows.values())}
+
+    def initialize(self, expected):
+        if self.state:
+            raise ValueError("project already initialized")
+        if {"all", "hub"}.intersection(expected):
+            raise ValueError("reserved participant")
+        self.state = {"room": "room-" + uuid.uuid4().hex, "expected": expected,
+                      "routes": self.routes, "cursor": {}, "woken": []}
+        self.oms("new", "--topic", "xmsg " + self.folder.name)
+        self.oms("join", "--participant", "hub", "--provider", "codex", "--role", "main")
+        save(self.path, self.state)
+        return self.state["room"]
+
+    def register(self, name, host, terminal):
+        if name in ("hub", "all"):
+            raise ValueError("reserved participant")
+        if terminal and (not re.fullmatch("t[a-z0-9]+", terminal) or host == "local"):
+            raise ValueError("expected a remote terminal id")
+        if name in self.routes:
+            old = self.routes[name]
+            if (host, terminal) != (old["host"], old["terminal"]):
+                raise ValueError("binding conflict")
+            return old
+        route = {"host": host, "box": "xmsg-" + uuid.uuid4().hex, "terminal": terminal}
+        self.oms("join", "--participant", name, "--role", "worker", "--parent", "hub")
+        self.routes[name] = route
+        save(self.path, self.state)
+        return route
+
+    def post(self, sender, to, key, text, kind, wake=False):
+        if to == "all" and set(self.state["expected"]).difference(self.routes):
+            raise ValueError("join barrier pending")
+        if to not in ("all", "hub") and to not in self.routes:
+            raise ValueError("unknown recipient")
+        if sender == to or kind not in ("note", "handoff"):
+            raise ValueError("invalid destination or kind")
+        if not isinstance(text, str) or not 0 < len(text.encode()) <= 3400:
+            raise ValueError("invalid body")
+        if wake and (to not in self.routes or not self.routes[to]["terminal"]):
+            raise ValueError("wake requires one registered terminal")
+        identity = [self.state["room"], sender, to, message_key(key)]
+        mid = "msg-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
+        self.oms("send", "--participant", sender, "--to", to, "--kind", kind,
+                 "--message-id", mid, "--text=" + text)
+        if wake and mid not in self.state["woken"]:
+            route = self.routes[to]
+            self.sync_one(to, route, self.oms("show")["messages"])
+            self.state["woken"].append(mid)
+            save(self.path, self.state)
+            address = route["host"] + "/" + route["terminal"]
+            invoke(["hc", "send", "--if", "idle", address, f"xmsg {self.folder.name} {mid}"], limit=6)
+        return mid
+
+    def sync_one(self, name, route, messages):
+        cursor = self.state["cursor"].get(name, 0)
+        fields = ("id", "seq", "sender", "recipient", "message_kind", "text")
+        addressed = [{field: m[field] for field in fields}
+                     for m in messages if name in m["pending_for"]]
+        inbox = {m["id"]: m for m in addressed if m["seq"] > cursor}
+        keep = [m["id"] for m in addressed]
+        request = {"inbox": inbox, "keep": keep, "summary": True,
+                   "binding": {"room": self.state["room"], "sender": name, "project": self.folder.name}}
+        snapshot = transport(self.folder, route, request)
+        # Runtime directories may disappear across logout even with a saved Hub cursor.
+        missing = {m["id"]: m for m in addressed if m["id"] not in snapshot["inbox"]}
+        if missing:
+            transport(self.folder, route, {"inbox": missing, "summary": True})
+        pending = snapshot["outbox"]
+        receipts = set()
+        for key, event in pending.items():
+            if (event["sender"] != name or event["room"] != self.state["room"]
+                    or event.get("project") != self.folder.name):
+                raise ValueError("sender or room mismatch")
+            if event["kind"] == "ack":
+                if not any(m["id"] == event["id"] and name in m["targets"] for m in messages):
+                    raise ValueError("invalid receipt")
+                receipts.add(event["id"])
+            else:
+                if event["to"] != "hub":
+                    raise ValueError("invalid peer recipient")
+                self.post(name, event["to"], key, event["text"], event["kind"])
+        if receipts:
+            flags = [part for mid in sorted(receipts) for part in ("--message", mid)]
+            self.oms("ack", "--participant", name, *flags)
+        if pending:
+            transport(self.folder, route, {"received": pending, "summary": True,
+                                           "keep": sorted(set(keep) - receipts)})
+        self.state["cursor"][name] = max((m["seq"] for m in messages), default=cursor)
+        route["last_error"] = None
+        return {"delivered": len(inbox) + len(missing), "pulled": len(pending)}
+
+    def board(self):
+        room = self.oms("show")
+        fields = ("seq", "id", "sender", "recipient", "ts", "text", "pending_for")
+        messages = [dict({key: row[key] for key in fields}, kind=row["message_kind"])
+                    for row in room["messages"]]
+        members = [{"name": name, "host": route["host"], "terminal": route["terminal"],
+                    "last_error": route.get("last_error"),
+                    "pending_out": sum(name in m["pending_for"] for m in messages)}
+                   for name, route in sorted(self.routes.items())]
+        return {"project": self.folder.name, "room": room["id"], "members": members,
+                "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
+                "pending": room["pending_count"], "messages": messages}
+
+    def execute(self, args):
+        if args.command == "init-project":
+            return self.initialize(args.expect)
+        if not self.state:
+            raise ValueError("initialize project first")
+        if args.command == "register":
+            return self.register(args.name, args.host, args.terminal)
+        if args.command == "sync":
+            results = {}
+            messages = self.oms("show")["messages"]
+            with ThreadPoolExecutor(3) as pool:
+                jobs = {name: pool.submit(self.sync_one, name, route, messages)
+                        for name, route in self.routes.items()}
+                for name, job in jobs.items():
+                    try:
+                        results[name] = job.result()
+                    except (TypeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                        results[name] = {"pending": type(exc).__name__}
+                        self.routes[name]["last_error"] = type(exc).__name__
+            save(self.path, self.state)
+            if any("pending" in result for result in results.values()):
+                raise ValueError(json.dumps(results))
+            return results
+        if args.command == "board":
+            return self.board()
+        if args.command == "status":
+            room = self.oms("show")
+            return {"project": args.project, "room": room["id"], "members": list(self.routes),
+                    "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
+                    "cursor": self.state["cursor"], "pending": room["pending_count"],
+                    "messages": len(room["messages"])}
+        if args.command == "updates":
+            return [m for m in self.oms("show")["messages"]
+                    if "hub" in m["targets"] and "hub" not in m["received_by"]]
+        if args.command == "ack":
+            return self.oms("ack", "--participant", "hub", "--message", args.message)
+        kind = "handoff" if args.command == "handoff" else "note"
+        mid = self.post("hub", args.to, args.message_id, args.text, kind, args.wake)
+        return {"id": mid}
+
+
+def check_state_parents(create):
+    # .local and state may be shared with other applications. Never chmod them.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(Path.home(), flags)
+    try:
+        for part in (".local", "state"):
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if create:
+                    raise
+                return
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("unsafe state parent")
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=DEFAULT_ROOT, type=Path)
+    parser.add_argument("--project", type=identifier)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init-project").add_argument("--expect", nargs="+", type=identifier, required=True)
+    register = commands.add_parser("register")
+    register.add_argument("name", type=identifier)
+    register.add_argument("--host", type=identifier, required=True)
+    register.add_argument("--terminal")
+    for verb in ("send", "handoff"):
+        post = commands.add_parser(verb)
+        post.add_argument("--to", required=True, type=identifier)
+        post.add_argument("--text", required=True)
+        post.add_argument("--message-id", required=True, type=message_key)
+        post.add_argument("--wake", action="store_true")
+    for verb in ("sync", "updates", "status", "list-projects", "board"):
+        commands.add_parser(verb)
+    commands.add_parser("ack").add_argument("message")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.command != "list-projects" and args.project is None:
+        parser.error("a project is required")
+    create = args.command == "init-project"
+    if args.root.absolute() == DEFAULT_ROOT:
+        check_state_parents(create)
+    if args.root.is_symlink():
+        raise ValueError("linked state root")
+    if args.command == "list-projects":
+        if not args.root.exists():
+            print("[]")
+            return
+        private(args.root, create=False)
+        print(json.dumps(sorted(p.name for p in args.root.iterdir()
+                                if re.fullmatch("[a-z][a-z0-9_-]{0,47}", p.name)
+                                and not p.is_symlink() and p.is_dir()
+                                and not (p / "project.json").is_symlink()
+                                and (p / "project.json").is_file())))
+        return
+    if not create and not (args.root / args.project).is_dir():
+        raise ValueError("initialize project first")
+    private(args.root, create=create)
+    folder = args.root / args.project
+    private(folder, create=create)
+    fd = os.open(folder / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe project lock")
+        lock_exclusive(fd, DEADLINE)
+        print(json.dumps(Project(folder).execute(args)))
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} failed ({error.returncode})")
+    except (ValueError, OSError, KeyError) as error:
+        sys.exit(str(error))

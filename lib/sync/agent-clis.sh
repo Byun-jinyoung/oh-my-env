@@ -228,13 +228,14 @@ sync_herdr_skill() {
 # directories, so leave unchanged files alone and publish changed files by rename.
 install_herdr_files() {
   local src="$1" app="$2" bin="$HOME/.local/bin" name dst rel tmp
-  local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view)
+  local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view herdr-xmsg-peer)
   local -a dirs=("$HOME/.local" "$bin") files=()
   if command -v herdr-app >/dev/null 2>&1; then
-    commands+=(herdr-keep-missing viewer-fetch pymol-render viewer-image viewer-3d)
-    dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-3d" "$app/layouts")
+    commands+=(herdr-keep-missing viewer-fetch pymol-render viewer-image viewer-3d herdr-xmsg xmsg-board)
+    dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-3d"
+           "$app/mods/xmsg-board" "$app/layouts")
     files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json}
-            mods/viewer-3d/{main.js,link.js,mod.json} layouts/my-layout.json)
+            mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,mod.json} layouts/my-layout.json)
   fi
   for dst in "${dirs[@]}"; do
     if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -d "$dst" ]; }; then
