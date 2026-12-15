@@ -17,6 +17,7 @@ import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mailbox_io import exchange, format_handoff_text, identifier, message_key, private, read, save
+from xmsg_doctor import run_doctor
 from xmsg_store import (
     DEFAULT_POLICY,
     MAX_WOKEN,
@@ -292,7 +293,7 @@ class Project:
     def _member_meta(self):
         return {"roster": sorted(self.routes.keys()), "status": self.status}
 
-    def _pull_push_transport(self, name, route, messages):
+    def _build_inbox_request(self, name, messages, *, include_binding=True, meta=None):
         cursor = self.state["cursor"].get(name, 0)
         fields = ("id", "seq", "sender", "recipient", "message_kind", "text")
         addressed = [{field: m[field] for field in fields}
@@ -301,9 +302,14 @@ class Project:
         keep = [m["id"] for m in addressed]
         request = {
             "inbox": inbox, "keep": keep, "summary": True,
-            "binding": {"room": self.state["room"], "sender": name, "project": self.project_id},
-            "meta": self._member_meta(),
+            "meta": self._member_meta() if meta is None else meta,
         }
+        if include_binding:
+            request["binding"] = {"room": self.state["room"], "sender": name, "project": self.project_id}
+        return request, addressed, inbox, keep
+
+    def _pull_push_transport(self, name, route, messages):
+        request, addressed, inbox, keep = self._build_inbox_request(name, messages, include_binding=True)
         snapshot = transport(self.project_id, self.folder, route, request)
         missing = {m["id"]: m for m in addressed if m["id"] not in snapshot["inbox"]}
         if missing:
@@ -386,21 +392,17 @@ class Project:
         if need_fanout:
             messages2 = self.oms("show")["messages"]
             max_seq_2 = max((m["seq"] for m in messages2), default=max_seq_1)
-            fields = ("id", "seq", "sender", "recipient", "message_kind", "text")
             meta = self._member_meta()
             fanout = {}
             for name, route in self.routes.items():
                 if name not in results or "pending" in results[name]:
                     continue
-                cursor = self.state["cursor"].get(name, 0)
-                addressed = [{field: m[field] for field in fields}
-                             for m in messages2 if name in m["pending_for"]]
-                new_inbox = {m["id"]: m for m in addressed if m["seq"] > cursor}
+                request, _addressed, new_inbox, _keep = self._build_inbox_request(
+                    name, messages2, include_binding=False, meta=meta)
                 if not new_inbox:
-                    self.state["cursor"][name] = max(max_seq_2, cursor)
+                    self.state["cursor"][name] = max(max_seq_2, self.state["cursor"].get(name, 0))
                     continue
-                fanout[name] = (route, {"inbox": new_inbox, "keep": [m["id"] for m in addressed],
-                                        "meta": meta, "summary": True}, sorted(new_inbox))
+                fanout[name] = (route, request, sorted(new_inbox))
             if fanout:
                 with ThreadPoolExecutor(max(1, min(4, len(fanout)))) as pool:
                     fjobs = {n: pool.submit(transport, self.project_id, self.folder, r, req)
@@ -627,6 +629,10 @@ def main():
     _add_common_flags(watch)
     watch.add_argument("--once", action="store_true")
 
+    doc = commands.add_parser("doctor")
+    _add_common_flags(doc)
+    doc.add_argument("--local-only", action="store_true")
+
     for verb in ("sync", "updates", "status", "board", "pause", "resume", "archive", "reattach", "prune"):
         _add_common_flags(commands.add_parser(verb))
 
@@ -642,6 +648,12 @@ def main():
         parser.error("cannot combine --root with --repo")
     if args.command == "list-projects":
         print(json.dumps(list_projects(args.root, args.include_archived)))
+        return
+    if args.command == "doctor":
+        report, code = run_doctor(args, invoke_fn=invoke, deadline=DEADLINE)
+        print(json.dumps(report))
+        if code:
+            sys.exit(code)
         return
     if args.command == "prune":
         print(json.dumps(registry_prune(DEADLINE)))

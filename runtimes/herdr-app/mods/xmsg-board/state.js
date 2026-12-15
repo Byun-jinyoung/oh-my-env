@@ -144,6 +144,52 @@ export function resolveEffectiveConfig(modProps, overrideCfg, sharedCfg, homeDir
   return resolveConfig(modProps, sharedCfg, homeDir);
 }
 
+/** Parse launcher target.json into `{ isDemo, nextCfg, sharedUpdates }` (or null if invalid). */
+export function parseTargetReload(raw) {
+  if (!raw) return null;
+  let data;
+  try {
+    data = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const isDemo = Boolean(data.demo);
+  const nextCfg = {};
+  const sharedUpdates = {};
+  const bin = nonEmptyString(data.bin);
+  if (bin) {
+    nextCfg.bin = bin;
+    sharedUpdates["xmsg.bin"] = bin;
+  }
+  const repo = nonEmptyString(data.repo);
+  const root = nonEmptyString(data.root);
+  if (repo) {
+    nextCfg.repo = repo;
+    nextCfg.pinned = true;
+  } else if (root) {
+    nextCfg.root = root;
+    if (!isDemo) sharedUpdates["xmsg.root"] = root;
+  }
+  const project = nonEmptyString(data.project);
+  if (project) {
+    nextCfg.project = project;
+    nextCfg.pinned = true;
+    if (!isDemo && !nextCfg.repo) sharedUpdates["xmsg.project"] = project;
+  }
+  return { isDemo, nextCfg, sharedUpdates };
+}
+
+/** Human-readable error message when a strict pinned project cannot be selected. */
+export function describeStrictPinError(projects, project) {
+  const match = Array.isArray(projects) ? projects.find((e) => e.project === project) : null;
+  if (match?.missing) return `Pinned project '${project}' repo is missing (reattach or prune).`;
+  if (match?.status === "archived") {
+    return `Pinned project '${project}' is archived (enable Archived toggle to inspect read-only).`;
+  }
+  return `Pinned project '${project}' not found (no fallback).`;
+}
+
 /** Normalize CLI target argument: accepts legacy root string or resolved config object. */
 function normalizeTarget(target) {
   if (typeof target === "string") {
@@ -568,15 +614,15 @@ export function advanceSeenCursor(seenMap, project, member, seq) {
   };
 }
 
-function compactSnippet(text, maxLen = 88) {
-  const parsed = parseStructuredHandoff(text);
+function compactSnippet(text, maxLen = 88, parsed = null) {
+  const handoff = parsed ?? parseStructuredHandoff(text);
   let candidate = "";
-  if (parsed.structured) {
-    if (parsed.fields.needs) candidate = `needs: ${parsed.fields.needs}`;
-    else if (parsed.fields.task) candidate = `task: ${parsed.fields.task}`;
-    else if (parsed.fields.next) candidate = `next: ${parsed.fields.next}`;
-    else if (parsed.fields.ref) candidate = `ref: ${parsed.fields.ref}`;
-    else candidate = parsed.body;
+  if (handoff.structured) {
+    if (handoff.fields.needs) candidate = `needs: ${handoff.fields.needs}`;
+    else if (handoff.fields.task) candidate = `task: ${handoff.fields.task}`;
+    else if (handoff.fields.next) candidate = `next: ${handoff.fields.next}`;
+    else if (handoff.fields.ref) candidate = `ref: ${handoff.fields.ref}`;
+    else candidate = handoff.body;
   } else {
     candidate = String(text ?? "");
   }
@@ -585,20 +631,31 @@ function compactSnippet(text, maxLen = 88) {
   return `${single.slice(0, maxLen - 1)}…`;
 }
 
+/** Evaluate whether a single message requires Hub/user attention (single handoff parse). */
+function evaluateMessageNeedsYou(message, seenSeq = 0) {
+  if (!message) return null;
+  if ((message.pending_for ?? []).some((p) => p === "hub" || p === "user")) {
+    return { kind: "pending_hub", reason: `pending hub (#${message.seq})`, parsed: null };
+  }
+  if (message.sender === "hub") return null;
+  if (message.seq <= seenSeq) return null;
+  if (message.kind === "question") {
+    return { kind: "question", reason: `question (#${message.seq})`, parsed: null };
+  }
+  if (message.kind === "handoff") {
+    const parsed = parseStructuredHandoff(message.text);
+    if (parsed.structured && parsed.fields.needs) {
+      return { kind: "handoff_needs", reason: `needs: ${parsed.fields.needs}`, parsed };
+    }
+  }
+  return null;
+}
+
 /** Check if a message requires Hub/user attention (`needs_you`). */
 export function isMessageNeedsYou(message, seenByMember = {}) {
   if (!message) return false;
-  const pendingHub = (message.pending_for ?? []).some((p) => p === "hub" || p === "user");
-  if (pendingHub) return true;
-  if (message.sender === "hub") return false;
   const seenSeq = seenByMember?.[message.sender] ?? 0;
-  if (message.seq <= seenSeq) return false;
-  if (message.kind === "question") return true;
-  if (message.kind === "handoff") {
-    const parsed = parseStructuredHandoff(message.text);
-    if (parsed.structured && parsed.fields.needs) return true;
-  }
-  return false;
+  return evaluateMessageNeedsYou(message, seenSeq) !== null;
 }
 
 /** Check if a message is unread relative to the local per-member seen cursor. */
@@ -672,13 +729,16 @@ export function classifyMemberTriage(member, liveState, messages = [], seenSeq =
   const unreadMsgs = inbound.filter((m) => m.seq > seenSeq);
   const oldestUnread = unreadMsgs.length > 0 ? unreadMsgs[0] : null;
 
-  const pendingHubMsg = inbound.find((m) => (m.pending_for ?? []).some((p) => p === "hub" || p === "user"));
-  const unreadQuestion = unreadMsgs.find((m) => m.kind === "question");
-  const unreadNeedsHandoff = unreadMsgs.find((m) => {
-    if (m.kind !== "handoff") return false;
-    const p = parseStructuredHandoff(m.text);
-    return p.structured && Boolean(p.fields.needs);
-  });
+  let pendingHub = null;
+  let unreadQuestion = null;
+  let unreadNeedsHandoff = null;
+  for (const m of inbound) {
+    const hit = evaluateMessageNeedsYou(m, seenSeq);
+    if (!hit) continue;
+    if (hit.kind === "pending_hub" && !pendingHub) pendingHub = { msg: m, ...hit };
+    else if (hit.kind === "question" && !unreadQuestion) unreadQuestion = { msg: m, ...hit };
+    else if (hit.kind === "handoff_needs" && !unreadNeedsHandoff) unreadNeedsHandoff = { msg: m, ...hit };
+  }
 
   let bucket = "seen";
   let reason = liveState.liveStatus;
@@ -689,16 +749,15 @@ export function classifyMemberTriage(member, liveState, messages = [], seenSeq =
   } else if (member.last_error) {
     bucket = "needs_you";
     reason = `error: ${member.last_error}`;
-  } else if (pendingHubMsg) {
+  } else if (pendingHub) {
     bucket = "needs_you";
-    reason = `pending hub (#${pendingHubMsg.seq})`;
+    reason = pendingHub.reason;
   } else if (unreadQuestion) {
     bucket = "needs_you";
-    reason = `question (#${unreadQuestion.seq})`;
+    reason = unreadQuestion.reason;
   } else if (unreadNeedsHandoff) {
-    const parsed = parseStructuredHandoff(unreadNeedsHandoff.text);
     bucket = "needs_you";
-    reason = `needs: ${parsed.fields.needs}`;
+    reason = unreadNeedsHandoff.reason;
   } else if (unreadMsgs.length > 0 || (member.pending_out ?? 0) > 0) {
     bucket = "unread";
     reason = unreadMsgs.length > 0 ? `${unreadMsgs.length} unread` : `out:${member.pending_out}`;
@@ -710,8 +769,9 @@ export function classifyMemberTriage(member, liveState, messages = [], seenSeq =
     reason = liveState.liveStatus;
   }
 
-  const snippetSource = unreadNeedsHandoff ?? unreadQuestion ?? pendingHubMsg ?? latestMsg;
-  const snippet = snippetSource ? compactSnippet(snippetSource.text) : "";
+  const snippetSource = unreadNeedsHandoff?.msg ?? unreadQuestion?.msg ?? pendingHub?.msg ?? latestMsg;
+  const snippetParsed = snippetSource === unreadNeedsHandoff?.msg ? unreadNeedsHandoff.parsed : null;
+  const snippet = snippetSource ? compactSnippet(snippetSource.text, 88, snippetParsed) : "";
   const rank = TRIAGE_BUCKETS.find((b) => b.id === bucket)?.rank ?? 3;
 
   return {

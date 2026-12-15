@@ -1,24 +1,50 @@
 // viewer-3d engine: headless Chrome -> JPEG files in <appHome>/viewer-cache/3d -> the Herdr mod, and pointer input back.
 // Started by open.mjs. Quits, and deletes its folder, GRACE ms after the last pane disconnects.
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { headless, settled } from "../shared/cdp.mjs";
+import { cacheDir } from "../shared/cache.mjs";
+import { headless, pidAlive, settled, sweepOrphanProfiles } from "../shared/cdp.mjs";
 import { prepare } from "../shared/assets.mjs";
 import { remote } from "../shared/remote.mjs";
 import { serve } from "../shared/server.mjs";
 
 const HOME = process.env.HERDR_APP_HOME?.trim() || join(homedir(), ".config/herdr-app");
-const REL = "viewer-cache/3d", DIR = join(HOME, REL);
+const REL = "viewer-cache/3d";
 const SCALE = Number(process.env.VIEWER_SCALE ?? 2), QUALITY = Number(process.env.VIEWER_QUALITY ?? 75);
-const KEEP = 8, GRACE = 15000, STILL = 250, MAX_LINE = 64 * 1024;
+const KEEP = 8, GRACE = 15000, STILL = 250, MAX_LINE = 64 * 1024, MAX_STATS = 2000;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
+const pushStat = (arr, v) => { arr.push(v); if (arr.length > MAX_STATS) arr.splice(0, arr.length - MAX_STATS); };
 
-rmSync(DIR, { recursive: true, force: true });
-mkdirSync(DIR, { recursive: true, mode: 0o700 });
+// Symlink-safe setup of viewer-cache/3d + stale dead-PID engine.json & orphan Chrome profile cleanup.
+const DIR = cacheDir("3d", HOME);
+const INFO_PATH = join(DIR, "engine.json");
+if (existsSync(INFO_PATH)) {
+  try {
+    const st = lstatSync(INFO_PATH);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      const prev = JSON.parse(readFileSync(INFO_PATH, "utf8"));
+      if (prev?.pid && prev.pid !== process.pid && pidAlive(Number(prev.pid))) {
+        throw new Error(`another viewer-3d engine (pid ${prev.pid}) is already running`);
+      }
+    }
+  } catch (e) {
+    if (e?.message?.includes("already running")) throw e;
+  }
+}
+for (const name of readdirSync(DIR)) {
+  const full = join(DIR, name);
+  try {
+    const st = lstatSync(full);
+    if (st.isFile() && !st.isSymbolicLink() && /^(?:\.?f\d+\.jpg|engine\.json(?:\.tmp)?)$/.test(name)) {
+      rmSync(full, { force: true });
+    }
+  } catch {}
+}
+sweepOrphanProfiles();
 
 const token = randomBytes(24).toString("hex");
 const views = new Set();
@@ -37,8 +63,8 @@ async function publish(bytes) {
     await rename(tmp, join(DIR, name)); // a new path per frame: Herdr caches image() by path
     lastFrame = { t: "frame", n: id, file: `${REL}/${name}` };
     const now = performance.now();
-    stats.frames.push(now);
-    if (inputAt) { stats.inputToFrame.push(now - inputAt); inputAt = null; }
+    pushStat(stats.frames, now);
+    if (inputAt) { pushStat(stats.inputToFrame, now - inputAt); inputAt = null; }
     tell(lastFrame);
     unlink(join(DIR, `f${id - KEEP}.jpg`)).catch(() => {});
   } finally { writing = false; }
@@ -117,8 +143,6 @@ async function launch(url) {
 }
 
 // ---- input: one event in flight; moves keep only the newest, wheel deltas add up, presses keep their order ----
-// Mol* measures a rotation from the first move after a press, so that one is never merged away: on a busy Mac a quick
-// drag would otherwise arrive as one move and turn nothing.
 const inputs = [];
 let sending = false, pressed = false, firstMove = null;
 function input(event) {
@@ -162,24 +186,24 @@ const fromView = {
     input({ type: "mouseWheel", x: clamp(m.x, 0, 1) * size.w, y: clamp(m.y, 0, 1) * size.h,
       deltaX: clamp(m.dx, -5000, 5000), deltaY: clamp(m.dy, -5000, 5000), modifiers: modifiers(m.mods) });
   },
-  shown() { stats.shown.push(performance.now()); },
+  shown() { pushStat(stats.shown, performance.now()); },
 };
 const fromLauncher = {
   async open(m, socket) {
     try {
       const done = open({ ...(m.machine ? remote(m.machine, m.path, m.cwd) : { file: String(m.file) }), assets: m.assets === true });
-      if (m.wait === false) { socket.end('{"ok":true}\n'); return await done.catch(() => {}); } // the pane shows what went wrong
+      if (m.wait === false) { socket.end('{"ok":true}\n'); return await done.catch(() => {}); }
       await done; socket.end(JSON.stringify({ ok: stats.status === "ready", views: views.size, ...summary() }) + "\n"); }
     catch (e) { socket.end(JSON.stringify({ ok: false, views: views.size, error: e.message }) + "\n"); }
   },
   views(_m, socket) { socket.end(JSON.stringify({ ok: true, views: views.size }) + "\n"); },
   stats(m, socket) { socket.end(JSON.stringify(summary()) + "\n"); if (m.reset) Object.assign(stats, { frames: [], shown: [], inputToFrame: [] }); },
   eval(m, socket) { Promise.resolve().then(() => page.evaluate(String(m.js))).then((value) => socket.end(JSON.stringify({ value }) + "\n"), (e) => socket.end(JSON.stringify({ error: e.message }) + "\n")); },
-  quit(_m, socket) { socket.end("{}\n"); quit(); },
+  quit(_m, socket) { socket.end("{}\n"); quit(0); },
 };
 const pick = (list, q) => list.length ? Math.round([...list].sort((a, b) => a - b)[Math.floor((list.length - 1) * q)]) : null;
 function summary() {
-  const gaps = (t) => t.slice(1).map((v, i) => v - t[i]).filter((g) => g < STILL); // pauses are not slow frames
+  const gaps = (t) => t.slice(1).map((v, i) => v - t[i]).filter((g) => g < STILL);
   const rate = (t) => { const g = gaps(t); return g.length ? Math.round(10000 / (g.reduce((a, b) => a + b, 0) / g.length)) / 10 : null; };
   return { status: stats.status, error: stats.error, atoms: stats.atoms, readyMs: stats.readyMs, size, scale: SCALE, frames: stats.frames.length,
     fps: rate(stats.frames), shown: stats.shown.length, shownFps: rate(stats.shown),
@@ -187,16 +211,26 @@ function summary() {
 }
 
 // ---- connections ----
-let graceTimer;
-const armGrace = () => { clearTimeout(graceTimer); graceTimer = setTimeout(() => { if (!views.size) quit(); }, GRACE); };
-async function quit() {
-  listener.close();
-  await page?.close();
-  server?.close();
-  rmSync(DIR, { recursive: true, force: true });
-  process.exit(0);
+let graceTimer = null, pingTimer = null, quitting = false;
+const armGrace = () => { clearTimeout(graceTimer); graceTimer = setTimeout(() => { if (!views.size) quit(0); }, GRACE); };
+async function quit(code = 0) {
+  if (quitting) return;
+  quitting = true;
+  clearTimeout(graceTimer);
+  clearTimeout(stillTimer);
+  clearInterval(pingTimer);
+  try { listener.close(); } catch {}
+  await page?.close().catch(() => {});
+  try { server?.close(); } catch {}
+  try {
+    const st = lstatSync(DIR);
+    if (st.isDirectory() && !st.isSymbolicLink()) rmSync(DIR, { recursive: true, force: true });
+  } catch {}
+  process.exit(code);
 }
-process.on("SIGTERM", quit).on("SIGINT", quit);
+process.on("SIGTERM", () => quit(0)).on("SIGINT", () => quit(0));
+process.on("uncaughtException", (err) => { console.error(err); quit(1); });
+process.on("unhandledRejection", (err) => { console.error(err); quit(1); });
 
 const listener = net.createServer((socket) => {
   let rest = "", handlers = null;
@@ -209,7 +243,7 @@ const listener = net.createServer((socket) => {
     for (const line of lines) {
       let m;
       try { m = JSON.parse(line); } catch { return socket.destroy(); }
-      if (!handlers) { // the first line must carry the token
+      if (!handlers) {
         const given = Buffer.from(String(m?.token ?? "")), want = Buffer.from(token);
         if (m?.t !== "hello" || given.length !== want.length || !timingSafeEqual(given, want)) return socket.destroy();
         handlers = m.role === "view" ? fromView : fromLauncher;
@@ -218,11 +252,10 @@ const listener = net.createServer((socket) => {
     }
   });
 });
-setInterval(() => tell({ t: "ping" }), 10000); // Herdr's socket reads time out when idle
+pingTimer = setInterval(() => tell({ t: "ping" }), 10000);
 listener.listen(0, "127.0.0.1", () => {
-  const path = join(DIR, "engine.json");
-  writeFileSync(`${path}.tmp`, JSON.stringify({ port: listener.address().port, token, pid: process.pid }), { mode: 0o600 });
-  chmodSync(`${path}.tmp`, 0o600);
-  renameSync(`${path}.tmp`, path);
+  writeFileSync(`${INFO_PATH}.tmp`, JSON.stringify({ port: listener.address().port, token, pid: process.pid }), { mode: 0o600 });
+  chmodSync(`${INFO_PATH}.tmp`, 0o600);
+  renameSync(`${INFO_PATH}.tmp`, INFO_PATH);
   armGrace();
 });

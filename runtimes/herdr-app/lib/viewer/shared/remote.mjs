@@ -6,7 +6,7 @@ import { closeSync, existsSync, openSync, readdirSync, renameSync, rmSync, utime
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { inflateSync } from "node:zlib";
-import { cacheDir, left, prune, trusted } from "./cache.mjs";
+import { cacheDir, left, pruneAll, trusted } from "./cache.mjs";
 import { KINDS } from "./kinds.mjs";
 
 export const MAX_FILE = 100 * 1024 * 1024;
@@ -141,7 +141,7 @@ export async function locate(target, { timeout = 60000, deadline = Infinity, ext
     const entry = `${key}-${sha}${first.path.slice(first.path.lastIndexOf(".")).toLowerCase()}`;
     renameSync(tmp, join(CACHE, entry));
     if (previous && previous !== entry) rmSync(join(CACHE, previous), { force: true });
-    prune(CACHE, entry);
+    pruneAll({ keepRel: `copies/${entry}` });
     return { file: join(CACHE, entry), name, cached: false, source: first.path };
   } finally {
     if (fd !== null) closeSync(fd);

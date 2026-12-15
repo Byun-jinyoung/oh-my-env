@@ -227,10 +227,11 @@ echo '{}'
 test("the oh-my-env copy uses only a complete synced mod: it never installs, rewrites or removes one", async () => {
   // The same open.mjs without a mod beside it, as in runtimes/herdr-app/lib/viewer/3d.
   const tree = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-viewer-test-")), app = join(tree, "app");
-  mkdirSync(join(tree, "3d"));
-  cpSync(path("open.mjs"), join(tree, "3d/open.mjs"));
-  symlinkSync(path("../shared"), join(tree, "shared"));
-  const run = (...args) => new Promise((ok) => execFile(process.execPath, [join(tree, "3d/open.mjs"), ...args],
+  mkdirSync(join(tree, "viewer/3d"), { recursive: true });
+  cpSync(path("open.mjs"), join(tree, "viewer/3d/open.mjs"));
+  symlinkSync(path("../shared"), join(tree, "viewer/shared"));
+  symlinkSync(path("../../shared"), join(tree, "shared"));
+  const run = (...args) => new Promise((ok) => execFile(process.execPath, [join(tree, "viewer/3d/open.mjs"), ...args],
     { env: { ...env, HERDR_APP_HOME: app } }, (e, stdout, stderr) => ok({ code: e ? e.code : 0, stdout, stderr: stderr.trim() })));
   const mod = join(app, "mods/viewer-3d"), sample = path("../shared/samples/1hpv.pdb");
   try {
@@ -250,4 +251,22 @@ test("the oh-my-env copy uses only a complete synced mod: it never installs, rew
     const ok = await run("--dry-run", sample);
     assert.deepEqual([ok.code, JSON.parse(ok.stdout).mod], [0, "installed, used as it is"]);
   } finally { rmSync(tree, { recursive: true, force: true }); }
+});
+
+test("sweepOrphanProfiles removes dead-owner and stale profiles while keeping active ones", async () => {
+  const { PROFILE_PREFIX, sweepOrphanProfiles } = await import("../shared/cdp.mjs");
+  const base = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "herdr-prof-sweep-"));
+  try {
+    const dead = join(base, `${PROFILE_PREFIX}dead`);
+    const live = join(base, `${PROFILE_PREFIX}live`);
+    const other = join(base, "unrelated-dir");
+    for (const d of [dead, live, other]) mkdirSync(d);
+    writeFileSync(join(dead, ".engine.pid"), "999999\n");
+    writeFileSync(join(live, ".engine.pid"), `${process.pid}\n`);
+    const removed = sweepOrphanProfiles(base, { isAlive: (p) => p === process.pid });
+    assert.equal(removed, 1);
+    assert.equal(existsSync(dead), false);
+    assert.equal(existsSync(live), true);
+    assert.equal(existsSync(other), true);
+  } finally { rmSync(base, { recursive: true, force: true }); }
 });

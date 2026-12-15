@@ -579,6 +579,178 @@ time.sleep(60)
             with self.assertRaises(OSError), mailbox("beta", key):
                 self.fail("symlink accepted")
 
+    def test_doctor_readonly_local_and_remote(self):
+        home = (self.root / "doc-home").resolve()
+        home.mkdir()
+
+        def run_doc(*args, env_extra=None):
+            env = dict(os.environ, HOME=str(home))
+            if env_extra:
+                env.update(env_extra)
+            res = subprocess.run([CLI, *args], text=True, capture_output=True, timeout=25, env=env)
+            return res.returncode, json.loads(res.stdout), res.stderr
+
+        # 1. Empty HOME: doctor --local-only succeeds and creates zero state under ~/.local.
+        code, rep, err = run_doc("doctor", "--local-only")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["mode"], "local-only")
+        self.assertEqual(set(rep["checks"]), {"tools", "registry", "skills"})
+        self.assertFalse(rep["checks"]["registry"]["exists"])
+        self.assertTrue(rep["checks"]["skills"]["gemini_skipped"])
+        self.assertEqual(rep["projects"], [])
+        self.assertFalse((home / ".local").exists())
+
+        # 2. Gemini duplicate skill detection + 4-root skill checks.
+        gem_skill = home / ".gemini/skills/herdr-xmsg"
+        gem_skill.mkdir(parents=True)
+        code, rep, _ = run_doc("doctor", "--local-only")
+        self.assertEqual(code, 1)
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["checks"]["skills"]["gemini_skipped"])
+        shutil.rmtree(home / ".gemini")
+
+        for rel in (".gjc/agent/skills/herdr-xmsg", ".claude/skills/herdr-xmsg",
+                    ".codex/skills/herdr-xmsg", ".agents/skills/herdr-xmsg"):
+            p = home / rel
+            p.mkdir(parents=True)
+            (p / "SKILL.md").write_text("# skill\n")
+        code, rep, _ = run_doc("doctor", "--local-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(rep["checks"]["skills"]["roots"],
+                         {"gjc": True, "claude": True, "codex": True, "agents": True})
+        (home / ".codex/skills/herdr-xmsg/SKILL.md").unlink()
+        code, rep, _ = run_doc("doctor", "--local-only")
+        self.assertEqual(code, 1)
+        self.assertFalse(rep["checks"]["skills"]["roots"]["codex"])
+        (home / ".codex/skills/herdr-xmsg/SKILL.md").write_text("# skill\n")
+
+        # 3. Clean M2 git repo + local & remote member: passes --local-only across --repo/--project/global.
+        repo = (self.root / "doc-repo").resolve()
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+        self.run_cli("--repo", str(repo), "--project", "docproj", "init", "--expect", "loc", "rem", home=home)
+        self.run_cli("--repo", str(repo), "register", "loc", "--host", "local", home=home)
+        self.run_cli("--repo", str(repo), "register", "rem", "--host", "lcdd-test", "--terminal", "t1", home=home)
+
+        for doc_args in (
+            ("doctor", "--local-only"),
+            ("doctor", "--repo", str(repo), "--local-only"),
+            ("doctor", "--project", "docproj", "--local-only"),
+        ):
+            code, rep, err = run_doc(*doc_args)
+            self.assertEqual(code, 0, f"{doc_args}: {rep} {err}")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(len(rep["projects"]), 1)
+            proj = rep["projects"][0]
+            self.assertEqual(proj["project"], "docproj")
+            self.assertEqual(proj["checks"], {
+                "perms_ok": True, "git_excluded": True, "syncthing_ok": True,
+                "oms_isolated": True, "room_log_ok": True,
+            })
+            by_name = {m["name"]: m for m in proj["members"]}
+            self.assertTrue(by_name["loc"]["reachable"])
+            self.assertIsNone(by_name["rem"]["reachable"])
+
+        # 4. Removing /.xmsg/ from info/exclude fails doctor WITHOUT mutating info/exclude.
+        exclude = repo / ".git/info/exclude"
+        exclude.write_text("# empty\n")
+        code, rep, _ = run_doc("doctor", "--repo", str(repo), "--local-only")
+        self.assertEqual(code, 1)
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["projects"][0]["checks"]["git_excluded"])
+        self.assertEqual(exclude.read_text(), "# empty\n")
+        exclude.write_text("/.xmsg/\n")
+
+        # 5. Remote probe in full mode (fake hc): healthy vs missing peer_cli.
+        fake_bin = self.root / "doc-bin"
+        fake_bin.mkdir()
+        fake_hc = fake_bin / "hc"
+        fake_hc.write_text("#!/bin/sh\nprintf '%s\\n' \"$FAKE_HC_OUT\"\nexit \"${FAKE_HC_RC:-0}\"\n")
+        fake_hc.chmod(0o700)
+        path_env = str(fake_bin) + os.pathsep + os.environ["PATH"]
+
+        code, rep, _ = run_doc("doctor", "--project", "docproj",
+                               env_extra={"PATH": path_env, "FAKE_HC_OUT": "1 1", "FAKE_HC_RC": "0"})
+        self.assertEqual(code, 0, rep)
+        self.assertEqual(rep["mode"], "full")
+        rem = [m for m in rep["projects"][0]["members"] if m["name"] == "rem"][0]
+        self.assertTrue(rem["reachable"] and rem["peer_cli"] and rem["box_ok"])
+
+        code, rep, _ = run_doc("doctor", "--project", "docproj",
+                               env_extra={"PATH": path_env, "FAKE_HC_OUT": "0 0", "FAKE_HC_RC": "0"})
+        self.assertEqual(code, 1)
+        self.assertFalse(rep["ok"])
+        rem = [m for m in rep["projects"][0]["members"] if m["name"] == "rem"][0]
+        self.assertTrue(rem["reachable"])
+        self.assertFalse(rem["peer_cli"])
+
+        # 6. Legacy --root mode works cleanly and detects missing project.
+        self.project = "legacy-doc"
+        self.cli("init-project", "--expect", "w1")
+        code, rep, _ = run_doc("doctor", "--root", str(self.root), "--project", "legacy-doc", "--local-only")
+        self.assertEqual(code, 0, rep)
+        self.assertEqual(rep["projects"][0]["project"], "legacy-doc")
+        code, rep, _ = run_doc("doctor", "--root", str(self.root), "--project", "no-such", "--local-only")
+        self.assertEqual(code, 1)
+        self.assertFalse(rep["projects"][0]["ok"])
+
+    def test_doctor_symlink_skill_and_minimal_path_probe(self):
+        from xmsg_doctor import REMOTE_PROBE_SH
+
+        home = (self.root / "doc-p2-home").resolve()
+        home.mkdir()
+        real_skill = self.root / "real-skill.md"
+        real_skill.write_text("# skill\n")
+
+        # 1. Symlinked SKILL.md under .gjc must be rejected by doctor (GJC real-file policy).
+        for rel in (".claude/skills/herdr-xmsg", ".codex/skills/herdr-xmsg", ".agents/skills/herdr-xmsg"):
+            p = home / rel
+            p.mkdir(parents=True)
+            (p / "SKILL.md").write_text("# skill\n")
+        gjc_dir = home / ".gjc/agent/skills/herdr-xmsg"
+        gjc_dir.mkdir(parents=True)
+        (gjc_dir / "SKILL.md").symlink_to(real_skill)
+
+        res = subprocess.run(
+            [CLI, "doctor", "--local-only"],
+            text=True, capture_output=True, timeout=25,
+            env=dict(os.environ, HOME=str(home)),
+        )
+        rep = json.loads(res.stdout)
+        self.assertEqual(res.returncode, 1, rep)
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["checks"]["skills"]["roots"]["gjc"])
+
+        # Replacing symlink with a regular file passes.
+        (gjc_dir / "SKILL.md").unlink()
+        (gjc_dir / "SKILL.md").write_text("# skill\n")
+        res = subprocess.run(
+            [CLI, "doctor", "--local-only"],
+            text=True, capture_output=True, timeout=25,
+            env=dict(os.environ, HOME=str(home)),
+        )
+        rep = json.loads(res.stdout)
+        self.assertEqual(res.returncode, 0, rep)
+        self.assertTrue(rep["checks"]["skills"]["roots"]["gjc"])
+
+        # 2. Minimal-PATH remote probe finds executable $HOME/.local/bin/herdr-xmsg-peer.
+        peer_bin = home / ".local/bin/herdr-xmsg-peer"
+        peer_bin.parent.mkdir(parents=True)
+        peer_bin.write_text("#!/bin/sh\nexit 0\n")
+        peer_bin.chmod(0o700)
+        box_dir = home / ".cache/herdr-xmsg/projects/demo/xmsg-box1"
+        box_dir.mkdir(parents=True)
+        probe = subprocess.run(
+            ["sh", "-c", REMOTE_PROBE_SH, "_", "demo", "xmsg-box1"],
+            text=True, capture_output=True, timeout=10,
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), "1 1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2276,14 +2276,27 @@ for pass34 in 1 2; do
       && test -x "$h34_app/.local/bin/$cmd34" || fail "[34] bad $cmd34 link"
   done
   for f34 in mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json} \
-    mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,mod.json} layouts/my-layout.json; do
+    mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json} layouts/my-layout.json; do
     cmp -s "$ROOT/runtimes/herdr-app/$f34" "$app34/$f34" || fail "[34] sync $pass34 changed $f34"
   done
   (cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" list-projects) | grep -qxF '[]' \
     || fail "[34] linked Hub did not list an empty default root"
   (cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" watch --help >/dev/null) \
     || fail "[34] linked Hub watch --help failed"
-  test ! -e "$h34_app/.local/state/herdr-xmsg" || fail "[34] list-projects provisioned Hub state"
+  doc34_rc=0
+  doc34_out="$(cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" doctor --local-only)" || doc34_rc=$?
+  printf '%s\n' "$doc34_out" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+rc = int(sys.argv[1])
+assert r["mode"] == "local-only" and r["projects"] == []
+assert r["checks"]["skills"]["gemini_skipped"] is True
+assert set(r["checks"]) == {"tools", "registry", "skills"}
+assert (rc == 0) == bool(r["ok"])
+if r["checks"]["tools"]["oms"] and r["checks"]["tools"]["git"]:
+    assert r["ok"] is True and rc == 0
+' "$doc34_rc" || fail "[34] linked Hub doctor --local-only failed"
+  test ! -e "$h34_app/.local/state/herdr-xmsg" || fail "[34] list-projects/doctor provisioned Hub state"
   python3 - "$app34" <<'PY'
 import json, stat, sys
 from pathlib import Path

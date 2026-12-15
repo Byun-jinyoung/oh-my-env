@@ -235,7 +235,7 @@ install_herdr_files() {
     dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-3d"
            "$app/mods/xmsg-board" "$app/layouts")
     files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json}
-            mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,mod.json} layouts/my-layout.json)
+            mods/viewer-3d/{main.js,link.js,mod.json} mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json} layouts/my-layout.json)
   fi
   for dst in "${dirs[@]}"; do
     if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -d "$dst" ]; }; then

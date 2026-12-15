@@ -51,36 +51,67 @@ def _stignore_excludes(stignore_path, rel_xmsg):
     return False
 
 
-def guard_repo_xmsg(repo, run_cmd):
-    """Enforce M2 safety: ancestor Syncthing .stignore guard + git untracked/info/exclude guard."""
+def check_repo_guards(repo, run_cmd, *, fix=False):
+    """Inspect M2 repo guards (Syncthing .stignore + git untracked/info/exclude); writes only when fix=True."""
+    repo = Path(repo)
+    issues = []
+    syncthing_ok = True
     for anc in (repo, *repo.parents):
         if (anc / ".stfolder").exists() or (anc / ".stignore").exists():
             rel_xmsg = (repo / ".xmsg").relative_to(anc).as_posix()
             if not _stignore_excludes(anc / ".stignore", rel_xmsg):
-                raise ValueError("syncthing detected without .xmsg in .stignore")
+                syncthing_ok = False
+                issues.append("syncthing detected without .xmsg in .stignore")
+                break
 
+    git_repo = False
+    tracked_xmsg = False
+    git_excluded = None
     try:
         inside = run_cmd(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], limit=4)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return
-    if inside.decode("utf-8", errors="replace").strip() != "true":
-        return
+        git_repo = inside.decode("utf-8", errors="replace").strip() == "true"
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError, TimeoutError):
+        git_repo = False
 
-    tracked = run_cmd(["git", "-C", str(repo), "ls-files", "--", ".xmsg"], limit=4).decode("utf-8", errors="replace").strip()
-    if tracked:
-        raise ValueError(".xmsg is tracked by git")
+    if git_repo:
+        tracked = run_cmd(["git", "-C", str(repo), "ls-files", "--", ".xmsg"], limit=4).decode("utf-8", errors="replace").strip()
+        if tracked:
+            tracked_xmsg = True
+            issues.append(".xmsg is tracked by git")
 
-    prefix = run_cmd(["git", "-C", str(repo), "rev-parse", "--show-prefix"], limit=4).decode("utf-8", errors="replace").strip()
-    pattern = "/" + prefix + ".xmsg/"
-    exclude_raw = run_cmd(["git", "-C", str(repo), "rev-parse", "--git-path", "info/exclude"], limit=4).decode("utf-8", errors="replace").strip()
-    exclude_path = Path(exclude_raw) if os.path.isabs(exclude_raw) else (repo / exclude_raw)
-    if exclude_path.is_symlink():
-        raise ValueError("symlinked git info/exclude")
-    exclude_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
-    if pattern not in [ln.strip() for ln in existing.splitlines()]:
-        sep = "" if (not existing or existing.endswith("\n")) else "\n"
-        exclude_path.write_text(existing + sep + pattern + "\n", encoding="utf-8")
+        prefix = run_cmd(["git", "-C", str(repo), "rev-parse", "--show-prefix"], limit=4).decode("utf-8", errors="replace").strip()
+        pattern = "/" + prefix + ".xmsg/"
+        exclude_raw = run_cmd(["git", "-C", str(repo), "rev-parse", "--git-path", "info/exclude"], limit=4).decode("utf-8", errors="replace").strip()
+        exclude_path = Path(exclude_raw) if os.path.isabs(exclude_raw) else (repo / exclude_raw)
+        if exclude_path.is_symlink():
+            git_excluded = False
+            issues.append("symlinked git info/exclude")
+        else:
+            existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+            present = pattern in [ln.strip() for ln in existing.splitlines()]
+            if not present and fix and not issues:
+                exclude_path.parent.mkdir(parents=True, exist_ok=True)
+                sep = "" if (not existing or existing.endswith("\n")) else "\n"
+                exclude_path.write_text(existing + sep + pattern + "\n", encoding="utf-8")
+                present = True
+            git_excluded = present
+            if not present:
+                issues.append(f"missing {pattern} in git info/exclude")
+
+    return {
+        "git_repo": git_repo,
+        "tracked_xmsg": tracked_xmsg,
+        "git_excluded": git_excluded,
+        "syncthing_ok": syncthing_ok,
+        "issues": issues,
+    }
+
+
+def guard_repo_xmsg(repo, run_cmd):
+    """Enforce M2 safety: ancestor Syncthing .stignore guard + git untracked/info/exclude guard."""
+    report = check_repo_guards(repo, run_cmd, fix=True)
+    if report["issues"]:
+        raise ValueError(report["issues"][0])
 
 
 def check_state_parents(create):

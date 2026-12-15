@@ -1,13 +1,54 @@
 // Headless Chrome over --remote-debugging-pipe: no DevTools TCP port, so nothing else on this Mac can attach.
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const CHROME = process.env.VIEWER_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+export const PROFILE_PREFIX = "herdr-viewer-b-";
+export const ORPHAN_PROFILE_MS = 30 * 60 * 1000;
+
+export function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+}
+
+// Sweep abandoned herdr-viewer-b-* Chrome profiles (dead owning engine PID, or unowned >30m old).
+export function sweepOrphanProfiles(
+  baseTmp = process.env.TMPDIR ?? tmpdir(),
+  { maxAgeMs = ORPHAN_PROFILE_MS, now = Date.now(), isAlive = pidAlive } = {},
+) {
+  let removed = 0;
+  let entries;
+  try { entries = readdirSync(baseTmp); } catch { return 0; }
+  for (const name of entries) {
+    if (!name.startsWith(PROFILE_PREFIX)) continue;
+    const full = join(baseTmp, name);
+    let s;
+    try { s = lstatSync(full); } catch { continue; }
+    if (!s.isDirectory() || s.isSymbolicLink() || s.uid !== process.getuid()) continue;
+    let deadOwner = false;
+    const pidFile = join(full, ".engine.pid");
+    try {
+      const ps = lstatSync(pidFile);
+      if (ps.isFile() && !ps.isSymbolicLink()) {
+        const ownerPid = Number(readFileSync(pidFile, "utf8").trim());
+        if (ownerPid === process.pid || isAlive(ownerPid)) continue;
+        deadOwner = true;
+      }
+    } catch {
+      // Older profile without .engine.pid: fall back to age threshold.
+    }
+    if (deadOwner || now - s.mtimeMs > maxAgeMs) {
+      try { rmSync(full, { recursive: true, force: true }); removed += 1; } catch {}
+    }
+  }
+  return removed;
+}
 
 export async function headless(url, { width = 900, height = 700, scale = 1 } = {}) {
-  const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-viewer-b-"));
+  const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), PROFILE_PREFIX));
+  try { writeFileSync(join(profile, ".engine.pid"), `${process.pid}\n`, { mode: 0o600 }); } catch {}
   const proc = spawn(CHROME, ["--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
     "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
     "--disable-background-networking", "--disable-component-update", "--disable-renderer-backgrounding",

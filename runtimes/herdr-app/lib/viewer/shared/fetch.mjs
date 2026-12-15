@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants, copyFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { SIPS, cacheDir, hashFile, left, pixels, prune, trusted } from "./cache.mjs";
+import { SIPS, cacheDir, hashFile, left, pixels, pruneAll, trusted } from "./cache.mjs";
 import { jsonCommand } from "./cli.mjs";
 import { MAX_FILE, locate } from "./remote.mjs";
 import { KINDS } from "./kinds.mjs";
@@ -41,7 +41,7 @@ export async function fetchFile(target, { subdir = "remote", maxPx = 4096, deadl
     else copyFileSync(src, tmp, constants.COPYFILE_FICLONE); // a clone on APFS: no extra space
     const sha256 = hashFile(tmp), entry = `${sha256}${outExt}`, file = join(dir, entry), cached = trusted(file, sha256);
     if (cached) { const now = new Date(); utimesSync(file, now, now); } else renameSync(tmp, file);
-    prune(dir, entry);
+    pruneAll({ keepRel: `${subdir}/${entry}` });
     const size = kind === "image" ? pixels(file, sips()) : { width: null, height: null };
     return { ok: true, file, rel: `viewer-cache/${subdir}/${entry}`, name, kind, format: outExt.slice(1), ...size, bytes: statSync(file).size, sha256, cached };
   } finally { rmSync(tmp, { force: true }); }

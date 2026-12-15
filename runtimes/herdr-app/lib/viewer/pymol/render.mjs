@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cacheDir, hashFile, isOwnFile, pixels, prune } from "../shared/cache.mjs";
+import { cacheDir, hashFile, isOwnFile, pixels, pruneAll } from "../shared/cache.mjs";
 import { jsonCommand } from "../shared/cli.mjs";
 import { locate } from "../shared/remote.mjs";
 
@@ -53,7 +53,7 @@ export async function render(target, { preset = "cartoon", angle = 90, size = "1
         if (!clean || !isOwnFile(tmp) || !whole(tmp)) throw new Error(`PyMOL did not finish the picture: ${text.trim().split("\n").at(-1) ?? ""}`);
         renameSync(tmp, out); // replaces a link or a broken file left under that name
       } finally { rmSync(tmp, { force: true }); rmSync(`${tmp}.err`, { force: true }); }
-      prune(dir, entry);
+      pruneAll({ keepRel: `pymol/${entry}` });
     }
     return { ok: true, file: out, rel: `viewer-cache/pymol/${entry}`, name: `${name} (${preset})`, kind: "image", format: "png",
       ...pixels(out), bytes: statSync(out).size, sha256: hashFile(out), cached, preset };

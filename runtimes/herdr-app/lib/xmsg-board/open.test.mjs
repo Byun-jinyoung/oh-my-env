@@ -48,7 +48,7 @@ test("installed-mode planOpen defaults to registry mode, supports --repo pin, re
   assert.throws(() => planOpen(["--demo", "--root", "./r"], { env: {}, userHome: fakeHome }), /Cannot combine --demo/);
 });
 
-test("runtime open.mjs requires complete 3-file plain synced mod (never stages even w/ --allow-live) & blocks symlinks", () => {
+test("runtime open.mjs requires complete 5-file plain synced mod (never stages even w/ --allow-live) & blocks symlinks", () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "rt-xmsg-open-test-"));
   const sentinelDir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-xmsg-sentinel-"));
   const sentinelFile = path.join(sentinelDir, "keep.txt");
@@ -64,7 +64,8 @@ test("runtime open.mjs requires complete 3-file plain synced mod (never stages e
     assert.equal(fs.readFileSync(path.join(modDir, "main.js"), "utf8"), "// custom");
     assert.equal(fs.existsSync(path.join(modDir, "mod.json")), false);
 
-    for (const f of ["state.js", "mod.json"]) fs.writeFileSync(path.join(modDir, f), "{}");
+    // Complete 5-file plain synced mod passes assertCompleteInstalledMod.
+    for (const f of ["state.js", "ui.js", "views.js", "mod.json"]) fs.writeFileSync(path.join(modDir, f), "{}");
     assertCompleteInstalledMod(scratch);
 
     fs.symlinkSync(sentinelDir, path.join(scratch, "xmsg-board"));
@@ -88,7 +89,7 @@ test("bin/xmsg-board symlink runs cleanly from cwd=/ in --dry-run mode for --dem
   assert.equal(parsed.demo, true);
   assert.equal(parsed.project, "alpha");
 
-  const repoOut = execFileSync(BIN_LINK, ["--repo", "/tmp", "--dry-run"], {
+  const repoOut = execFileSync(BIN_LINK, ["--repo", HERE, "--dry-run"], {
     cwd: "/",
     encoding: "utf8",
   });
@@ -96,6 +97,7 @@ test("bin/xmsg-board symlink runs cleanly from cwd=/ in --dry-run mode for --dem
   assert.equal(repoParsed.ok, true);
   assert.equal(repoParsed.mode, "repo");
   assert.equal(repoParsed.pinned, true);
+  assert.equal(repoParsed.repo, path.resolve(HERE));
 });
 
 test("extractHerdrError & splitPaneWithRetry handle mod discovery race and preserve real errors", () => {
