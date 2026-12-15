@@ -2249,7 +2249,7 @@ test "$(readlink "$h34/.local/bin/herdr-view")" = "$ROOT/runtimes/herdr-app/bin/
   || fail "[34] missing remote herdr-view"
 test "$(readlink "$h34/.local/bin/herdr-xmsg-peer")" = "$ROOT/runtimes/herdr-app/bin/herdr-xmsg-peer" \
   || fail "[34] missing remote herdr-xmsg-peer"
-(cd / && HOME="$h34" "$h34/.local/bin/herdr-xmsg-peer" --help >/dev/null) \
+(cd / && HOME="$h34" "$h34/.local/bin/herdr-xmsg-peer" --help >/dev/null && "$h34/.local/bin/herdr-xmsg-peer" bootstrap --help >/dev/null) \
   || fail "[34] linked peer failed without herdr-app"
 for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d herdr-xmsg xmsg-board; do
   test ! -L "$h34/.local/bin/$cmd34" || fail "[34] $cmd34 linked without herdr-app"
@@ -2281,6 +2281,8 @@ for pass34 in 1 2; do
   done
   (cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" list-projects) | grep -qxF '[]' \
     || fail "[34] linked Hub did not list an empty default root"
+  (cd / && HOME="$h34_app" "$h34_app/.local/bin/herdr-xmsg" watch --help >/dev/null) \
+    || fail "[34] linked Hub watch --help failed"
   test ! -e "$h34_app/.local/state/herdr-xmsg" || fail "[34] list-projects provisioned Hub state"
   python3 - "$app34" <<'PY'
 import json, stat, sys
@@ -2326,11 +2328,13 @@ for skill_root in \
   "$h34/.agents/skills"; do
   test ! -e "$skill_root/herdr" \
     || fail "[34] legacy herdr skill left in $skill_root"
-  for skill in herdr-council herdr-app; do
+  for skill in herdr-council herdr-app herdr-xmsg; do
     cmp -s "$ROOT/skills/$skill/SKILL.md" "$skill_root/$skill/SKILL.md" \
       || fail "[34] $skill skill missing or different in $skill_root"
   done
 done
+test ! -e "$h34/.gemini/skills/herdr-xmsg" \
+  || fail "[34] herdr-xmsg must skip GEMINI_DIR to avoid Antigravity duplicate load"
 cmp -s "$ROOT/runtimes/omo/extensions/herdr-omp-agent-state.ts" \
   "$h34/.omo/agent/extensions/herdr-omp-agent-state.ts" \
   || fail "[34] OMO herdr agent-state extension was not deployed"
@@ -2378,12 +2382,14 @@ bash -c "
   source '$ROOT/lib/common.sh'
   source '$ROOT/lib/sync/agent-clis.sh'
   sync_herdr_skill
-  test \"\$WARNINGS\" -eq 2
+  test \"\$WARNINGS\" -eq 3
 " > "$t34/partial.out"
 grep -q '\[WARN\] herdr-council skill partially installed (3/4 scan roots)' "$t34/partial.out" \
   || fail "[34] partial herdr-council deployment was not summarized"
 grep -q '\[WARN\] herdr-app skill partially installed (3/4 scan roots)' "$t34/partial.out" \
   || fail "[34] partial herdr-app deployment was not summarized"
+grep -q '\[WARN\] herdr-xmsg skill partially installed (3/4 scan roots)' "$t34/partial.out" \
+  || fail "[34] partial herdr-xmsg deployment was not summarized"
 if grep -q '\[OK\] herdr-council skill installed' "$t34/partial.out"; then
   fail "[34] partial herdr-council deployment was reported as OK"
 fi
@@ -2431,6 +2437,8 @@ test "$(grep -c '\[OK\]   herdr-council skill' "$t34/doctor-ok.out")" -eq 4 \
   || fail "[34] doctor did not validate every herdr-council root"
 test "$(grep -c '\[OK\]   herdr-app skill' "$t34/doctor-ok.out")" -eq 4 \
   || fail "[34] doctor did not validate every herdr-app root"
+test "$(grep -c '\[OK\]   herdr-xmsg skill' "$t34/doctor-ok.out")" -eq 4 \
+  || fail "[34] doctor did not validate every herdr-xmsg root"
 grep -q '\[OK\]   OMO herdr agent-state extension' "$t34/doctor-ok.out" \
   || fail "[34] doctor did not validate the OMO herdr extension"
 printf '%s\n' 'drift' > "$h34_doctor/.codex/skills/herdr-council/SKILL.md"

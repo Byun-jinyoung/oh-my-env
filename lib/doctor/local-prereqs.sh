@@ -11,7 +11,7 @@ check_herdr_skill_roots() {
     "OMO|${AGENTS_DIR:-$HOME/.agents}/skills"; do
     _herdr_label="${_herdr_entry%%|*}"
     _herdr_root="${_herdr_entry#*|}"
-    for _herdr_skill in herdr-council herdr-app; do
+    for _herdr_skill in herdr-council herdr-app herdr-xmsg; do
       _herdr_installed="$_herdr_root/$_herdr_skill/SKILL.md"
       if [ -f "$_herdr_installed" ] && cmp -s "$SCRIPT_DIR/skills/$_herdr_skill/SKILL.md" "$_herdr_installed"; then
         echo "  [OK]   $_herdr_skill skill ($_herdr_label scan root)"

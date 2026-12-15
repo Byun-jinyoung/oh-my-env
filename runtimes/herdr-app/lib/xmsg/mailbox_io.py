@@ -11,6 +11,8 @@ import time
 from contextlib import contextmanager
 import uuid
 
+HANDOFF_FIELDS = ("task", "ref", "next", "needs")
+
 
 def identifier(value):
     if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", value):
@@ -22,6 +24,25 @@ def message_key(value):
     if re.fullmatch("[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", value):
         return value.lower()
     return identifier(value)
+
+
+def format_handoff_text(text=None, *, task=None, ref=None, next_step=None, needs=None):
+    """Render structured handoff headers + optional body, or preserve plain text (<=3400 B)."""
+    headers = []
+    for key, val in (("task", task), ("ref", ref), ("next", next_step), ("needs", needs)):
+        if val is not None:
+            cleaned = str(val).replace("\r", " ").replace("\n", " ").strip()
+            if cleaned:
+                headers.append(f"{key}: {cleaned}")
+    if not headers:
+        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 3400:
+            raise ValueError("invalid body")
+        return text
+    body = text.strip() if isinstance(text, str) else ""
+    result = "\n".join(headers) + (f"\n---\n{body}" if body else "")
+    if len(result.encode("utf-8")) > 3400:
+        raise ValueError("invalid body")
+    return result
 
 
 def private(path, *, create=True):
@@ -48,6 +69,7 @@ def read(path, default):
 def save(path, value):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
         try:
+            os.fchmod(tmp.fileno(), 0o600)
             json.dump(value, tmp)
             tmp.flush()
             os.fsync(tmp.fileno())
@@ -61,10 +83,9 @@ def save(path, value):
             Path(tmp.name).unlink(missing_ok=True)
 
 
-@contextmanager
-def mailbox(project, key, create=True):
-    """Pin each Linux path component and keep the final fd open through the transaction."""
-    if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", project) or not re.fullmatch("xmsg-[a-f0-9]{32}", key):
+def _open_project_cache(project, *, create=True):
+    """Pin each path component down to $HOME/.cache/herdr-xmsg/projects/<project>."""
+    if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", project):
         raise ValueError("invalid mailbox")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)
@@ -74,7 +95,7 @@ def mailbox(project, key, create=True):
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-        for part in (".cache", "herdr-xmsg", "projects", project, key):
+        for part in (".cache", "herdr-xmsg", "projects", project):
             if create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
@@ -87,6 +108,63 @@ def mailbox(project, key, create=True):
             info = os.fstat(fd)
             if info.st_uid != os.getuid() or (part != ".cache" and stat.S_IMODE(info.st_mode) != 0o700):
                 raise ValueError("unsafe directory")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def discover_box(project):
+    """Auto-resolve the sole mailbox under $HOME/.cache/herdr-xmsg/projects/<project>; fail closed on 0 or >1."""
+    try:
+        pfd = _open_project_cache(project, create=False)
+    except FileNotFoundError:
+        raise ValueError("no mailbox found for project") from None
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        boxes = []
+        for name in sorted(os.listdir(pfd)):
+            if not re.fullmatch("xmsg-[a-f0-9]{32}", name):
+                continue
+            try:
+                cfd = os.open(name, flags, dir_fd=pfd)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(cfd)
+                if info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700:
+                    boxes.append(name)
+            finally:
+                os.close(cfd)
+        if not boxes:
+            raise ValueError("no mailbox found for project")
+        if len(boxes) > 1:
+            raise ValueError("multiple mailboxes found; specify --box")
+        return boxes[0]
+    finally:
+        os.close(pfd)
+
+
+@contextmanager
+def mailbox(project, key, create=True):
+    """Pin each path component and keep the final fd open through the transaction."""
+    if not re.fullmatch("xmsg-[a-f0-9]{32}", key):
+        raise ValueError("invalid mailbox")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = _open_project_cache(project, create=create)
+    try:
+        if create:
+            try:
+                os.mkdir(key, 0o700, dir_fd=fd)
+                os.fsync(fd)
+            except FileExistsError:
+                pass
+        child = os.open(key, flags, dir_fd=fd)
+        os.close(fd)
+        fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("unsafe directory")
         yield fd
     finally:
         os.close(fd)
@@ -129,6 +207,11 @@ def exchange(folder, request, *, peer=False, deadline=None):
         binding = request.get("binding")
         if binding and box.setdefault("binding", binding) != binding:
             raise ValueError("mailbox binding changed")
+        if "meta" in request:
+            meta = request["meta"]
+            if not isinstance(meta, dict):
+                raise ValueError("invalid meta")
+            box["meta"] = meta
         if "keep" in request:
             keep = set(request["keep"])
             box["inbox"] = {k: v for k, v in box["inbox"].items() if k in keep}

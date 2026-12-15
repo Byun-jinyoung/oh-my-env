@@ -184,7 +184,7 @@ sync_herdr_skill() {
     fi
   done
 
-  for skill in herdr-council herdr-app; do
+  for skill in herdr-council herdr-app herdr-xmsg; do
     src="$SCRIPT_DIR/skills/$skill/SKILL.md"
     n=0
     if [ ! -f "$src" ]; then

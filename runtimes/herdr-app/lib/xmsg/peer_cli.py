@@ -8,14 +8,14 @@ import sys
 sys.dont_write_bytecode = True
 if "__file__" in globals():  # gate.py also embeds this script in python -c.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mailbox_io import exchange, mailbox, message_key
+from mailbox_io import discover_box, exchange, format_handoff_text, identifier, mailbox, message_key
 
 
 def queue(box, args):
     binding = box["binding"]
     if binding["project"] != args.project:
         raise ValueError("project mismatch")
-    if args.command == "inbox":
+    if args.command in ("inbox", "bootstrap"):
         return {}
     if args.command == "ack":
         if args.message not in box["inbox"]:
@@ -23,30 +23,89 @@ def queue(box, args):
         event = dict(binding, kind="ack", id=args.message)
         key = "ack." + args.message
     else:
-        if not args.text.strip() or len(args.text.encode()) > 3400:
-            raise ValueError("invalid text")
-        kind = "handoff" if args.command == "handoff" else "note"
+        dest = identifier(args.to)
+        if dest == binding["sender"]:
+            raise ValueError("invalid destination")
+        if args.command == "handoff":
+            text = format_handoff_text(
+                args.text,
+                task=args.task,
+                ref=args.ref,
+                next_step=args.next,
+                needs=args.needs,
+            )
+            kind = "handoff"
+        else:
+            if not isinstance(args.text, str) or not args.text.strip() or len(args.text.encode("utf-8")) > 3400:
+                raise ValueError("invalid text")
+            text = args.text
+            kind = "note"
         key = message_key(args.message_id)
-        event = dict(binding, kind=kind, to="hub", text=args.text)
+        event = dict(binding, kind=kind, to=dest, text=text)
     return {"outbox": {key: event}}
+
+
+def _add_target_flags(subparser):
+    subparser.add_argument("--project", default=argparse.SUPPRESS)
+    subparser.add_argument("--box", default=argparse.SUPPRESS)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project", required=True)
-    parser.add_argument("--box", required=True)
+    parser.add_argument("--project", default=None)
+    parser.add_argument("--box", default=None)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("inbox")
-    commands.add_parser("ack").add_argument("message")
-    for action in ("reply", "handoff"):
+
+    for verb in ("bootstrap", "inbox"):
+        sub = commands.add_parser(verb)
+        _add_target_flags(sub)
+
+    ack_cmd = commands.add_parser("ack")
+    _add_target_flags(ack_cmd)
+    ack_cmd.add_argument("message")
+
+    for action in ("send", "reply"):
         post = commands.add_parser(action)
+        _add_target_flags(post)
+        post.add_argument("--to", default="hub")
         post.add_argument("--message-id", required=True)
         post.add_argument("--text", required=True)
+
+    handoff = commands.add_parser("handoff")
+    _add_target_flags(handoff)
+    handoff.add_argument("--to", default="hub")
+    handoff.add_argument("--message-id", required=True)
+    handoff.add_argument("--text", default=None)
+    handoff.add_argument("--task", default=None)
+    handoff.add_argument("--ref", default=None)
+    handoff.add_argument("--next", default=None)
+    handoff.add_argument("--needs", default=None)
+
     args = parser.parse_args()
-    with mailbox(args.project, args.box, create=False) as folder:
+    if not args.project:
+        parser.error("--project is required")
+    args.project = identifier(args.project)
+    box_id = args.box if args.box else discover_box(args.project)
+
+    with mailbox(args.project, box_id, create=False) as folder:
         box = exchange(folder, lambda current: queue(current, args), peer=True)
-    if args.command == "inbox":
-        print(json.dumps(sorted(box["inbox"].values(), key=lambda m: m["seq"])))
+
+    inbox = sorted(box["inbox"].values(), key=lambda m: m["seq"])
+    if args.command == "bootstrap":
+        binding = box["binding"]
+        meta = box.get("meta") if isinstance(box.get("meta"), dict) else {}
+        roster = meta.get("roster") if isinstance(meta.get("roster"), list) else [binding["sender"]]
+        print(json.dumps({
+            "project": binding["project"],
+            "box": box_id,
+            "room": binding["room"],
+            "self": binding["sender"],
+            "roster": roster,
+            "inbox": inbox,
+            "outbox_pending": len(box["outbox"]),
+        }))
+    elif args.command == "inbox":
+        print(json.dumps(inbox))
     else:
         print(json.dumps({"queued": args.command}))
 

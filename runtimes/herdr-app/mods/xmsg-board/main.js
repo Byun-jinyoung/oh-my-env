@@ -1,6 +1,6 @@
-// Per-Project xmsg Board mod for Herdr (bb + herdr-swarm patterns).
-// Talks to the frozen `herdr-xmsg` CLI contract (`list-projects`, `board`, `sync`, `send`, `handoff`).
-// Auto-wake is strictly OFF: neither "Sync Now" nor direct compose ever passes `--wake`.
+// Per-Project xmsg Board v2 mod for Herdr (Hide 4-state Attention Triage + structured handoffs).
+// Talks to `herdr-xmsg` across `--repo`, registry (no `--root`), and `--root`/`--demo` modes.
+// Wake is strictly CLI/watch-only: neither "Sync Now" nor compose ever passes `--wake`.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState } from "gpui-base";
@@ -23,22 +23,33 @@ import {
 import {
   COMPOSE_KINDS,
   FILTERS,
+  HANDOFF_FIELDS,
   MAX_BODY_BYTES,
   TABS,
+  TRIAGE_BUCKETS,
+  advanceSeenCursor,
   buildBoardArgs,
   buildListProjectsArgs,
   buildSendArgs,
   buildSyncArgs,
+  buildTriageQueue,
   createRequestTracker,
   filterMessages,
+  findOldestUnread,
+  formatStructuredHandoff,
   formatTimestamp,
+  isBoardReadOnly,
+  isMessageNeedsYou,
+  isMessageUnread,
   parseBoardSnapshot,
-  parseProjectList,
+  parseProjectEntries,
+  parseSeenMap,
   parseSendResult,
-  resolveConfig,
-  resolveMemberLiveState,
+  parseStructuredHandoff,
+  resolveEffectiveConfig,
   resolveRetryMessageId,
   selectActiveProject,
+  serializeSeenMap,
   summarizeBoard,
   utf8ByteLength,
   validateCompose,
@@ -53,26 +64,30 @@ export default class XmsgBoard extends View {
     this.isDemo = Boolean(props()?.demo);
     const cfg = this.config();
     this.projects = [];
+    this.includeArchived = false;
     this.activeProject = cfg.project;
     this.board = null;
     this.tab = "board";
     this.filter = "all";
     this.newestFirst = true;
     this.selectedId = null;
+    this.selectedMember = null;
     this.loading = false;
     this.syncing = false;
     this.sending = false;
     this.composeKind = "note";
     this.composeTo = "all";
-    this.composeFocused = false;
+    this.focusedInputs = new Set();
     this.pendingDraft = null;
     this.lastSentId = null;
     this.error = null;
     this.lastUpdatedAt = null;
     this.lastSyncAt = null;
+    this.seenMap = parseSeenMap(shared("xmsg.seen"));
     this.tracker = createRequestTracker();
     this.handle = cx.focus_handle();
     this.composeInput = null;
+    this.handoffInputs = {};
 
     // `herdr-app check` executes init(); never spawn timers, host inputs, or exec() during check.
     if (checking()) return;
@@ -80,22 +95,20 @@ export default class XmsgBoard extends View {
     const p = props();
     if (p && typeof p === "object") {
       if (typeof p.bin === "string" && p.bin.trim()) setShared("xmsg.bin", p.bin.trim());
-      // Never persist ephemeral --demo temp roots to shared state so Command Palette always opens the real state root.
-      if (!this.isDemo && typeof p.root === "string" && p.root.trim()) setShared("xmsg.root", p.root.trim());
-      if (!this.isDemo && typeof p.project === "string" && p.project.trim()) setShared("xmsg.project", p.project.trim());
+      // Never persist ephemeral --demo temp roots or single-pane --repo pins to shared state.
+      if (!this.isDemo && !p.repo) {
+        if (typeof p.root === "string" && p.root.trim()) setShared("xmsg.root", p.root.trim());
+        if (typeof p.project === "string" && p.project.trim()) setShared("xmsg.project", p.project.trim());
+      }
     }
 
-    this.composeInput = InputState.new({
-      placeholder: "Direct note or handoff (<=3400B, wake OFF)…",
-    });
-    this.composeInput.on("change", (_e, cx) => cx.notify());
-    this.composeInput.on("focus", () => {
-      this.composeFocused = true;
-    });
-    this.composeInput.on("blur", () => {
-      this.composeFocused = false;
-    });
-    this.composeInput.on("submit", (_e, cx) => this.sendCompose(cx));
+    this.composeInput = this.makeInput("body", "Note or handoff detail (<=3400B, wake OFF)…", true);
+    this.handoffInputs = {
+      task: this.makeInput("task", "task: short summary"),
+      ref: this.makeInput("ref", "ref: branch / commit / path"),
+      next: this.makeInput("next", "next: owner or next step"),
+      needs: this.makeInput("needs", "needs: blocker or review ask"),
+    };
 
     this.listenCommands(cx);
     this.refresh(cx, true);
@@ -105,14 +118,42 @@ export default class XmsgBoard extends View {
     });
   }
 
+  makeInput(key, placeholder, submitOnEnter = false) {
+    const input = InputState.new({ placeholder });
+    input.on("change", (_e, cx) => cx.notify());
+    input.on("focus", () => {
+      this.focusedInputs.add(key);
+    });
+    input.on("blur", () => {
+      this.focusedInputs.delete(key);
+    });
+    if (submitOnEnter) {
+      input.on("submit", (_e, cx) => this.sendCompose(cx));
+    }
+    return input;
+  }
+
+  isComposeFocused() {
+    return this.focusedInputs.size > 0;
+  }
+
+  clearHandoffInputs() {
+    for (const k of HANDOFF_FIELDS) {
+      this.handoffInputs[k]?.set_value("");
+    }
+  }
+
   close() {
     this.composeInput?.release();
+    for (const k of HANDOFF_FIELDS) {
+      this.handoffInputs[k]?.release();
+    }
   }
 
   config() {
-    const p = this.overrideCfg ? { ...(props() || {}), ...this.overrideCfg } : props();
-    return resolveConfig(
-      p,
+    return resolveEffectiveConfig(
+      props(),
+      this.overrideCfg,
       {
         bin: shared("xmsg.bin"),
         root: shared("xmsg.root"),
@@ -120,6 +161,51 @@ export default class XmsgBoard extends View {
       },
       home(),
     );
+  }
+
+  resetProjectView(nextProject = null, { clearProjects = false } = {}) {
+    // Invalidate view epoch & clear previous project snapshot/draft immediately to prevent cross-project bleed.
+    this.tracker.invalidateView();
+    if (clearProjects) this.projects = [];
+    this.activeProject = nextProject;
+    this.board = null;
+    this.selectedId = null;
+    this.selectedMember = null;
+    this.composeTo = "all";
+    this.pendingDraft = null;
+    this.composeInput?.set_value("");
+    this.clearHandoffInputs();
+    this.lastSentId = null;
+    this.error = null;
+  }
+
+  seenForActive() {
+    return (this.activeProject && this.seenMap[this.activeProject]) || {};
+  }
+
+  markMemberSeen(member, seq, cx) {
+    if (!this.activeProject || !member || !seq) return;
+    const next = advanceSeenCursor(this.seenMap, this.activeProject, member, seq);
+    if (next !== this.seenMap) {
+      this.seenMap = next;
+      if (!this.isDemo) setShared("xmsg.seen", serializeSeenMap(next));
+      cx?.notify();
+    }
+  }
+
+  markAllSeen(cx) {
+    if (!this.activeProject || !this.board) return;
+    let next = this.seenMap;
+    for (const m of this.board.messages ?? []) {
+      if (m.sender && m.sender !== "hub") {
+        next = advanceSeenCursor(next, this.activeProject, m.sender, m.seq);
+      }
+    }
+    if (next !== this.seenMap) {
+      this.seenMap = next;
+      if (!this.isDemo) setShared("xmsg.seen", serializeSeenMap(next));
+      cx?.notify();
+    }
   }
 
   listenCommands(cx) {
@@ -152,27 +238,21 @@ export default class XmsgBoard extends View {
             nextCfg.bin = data.bin.trim();
             setShared("xmsg.bin", nextCfg.bin);
           }
-          if (typeof data.root === "string" && data.root.trim()) {
+          if (typeof data.repo === "string" && data.repo.trim()) {
+            nextCfg.repo = data.repo.trim();
+            nextCfg.pinned = true;
+          } else if (typeof data.root === "string" && data.root.trim()) {
             nextCfg.root = data.root.trim();
             if (!isDemo) setShared("xmsg.root", nextCfg.root);
           }
           if (typeof data.project === "string" && data.project.trim()) {
             nextCfg.project = data.project.trim();
-            if (!isDemo) setShared("xmsg.project", nextCfg.project);
+            nextCfg.pinned = true;
+            if (!isDemo && !nextCfg.repo) setShared("xmsg.project", nextCfg.project);
           }
           this.isDemo = isDemo;
           this.overrideCfg = nextCfg;
-          // Invalidate view epoch & clear prior project snapshot/draft before refreshing.
-          this.tracker.invalidateView();
-          this.projects = [];
-          this.board = null;
-          this.selectedId = null;
-          this.pendingDraft = null;
-          this.lastSentId = null;
-          this.composeTo = "all";
-          this.composeInput?.set_value("");
-          this.error = null;
-          this.activeProject = nextCfg.project ?? null;
+          this.resetProjectView(nextCfg.project ?? null, { clearProjects: true });
           this.refresh(cx, true);
           return;
         }
@@ -184,17 +264,10 @@ export default class XmsgBoard extends View {
   }
 
   selectProject(project, cx) {
+    const cfg = this.config();
+    if (cfg.mode === "repo") return;
     if (!project || project === this.activeProject) return;
-    // Invalidate view epoch & clear previous project snapshot/draft immediately to prevent cross-project bleed.
-    this.tracker.invalidateView();
-    this.activeProject = project;
-    this.board = null;
-    this.selectedId = null;
-    this.composeTo = "all";
-    this.pendingDraft = null;
-    this.composeInput?.set_value("");
-    this.lastSentId = null;
-    this.error = null;
+    this.resetProjectView(project);
     if (!this.isDemo) setShared("xmsg.project", project);
     cx.notify();
     this.refresh(cx, false);
@@ -208,34 +281,69 @@ export default class XmsgBoard extends View {
 
     cx.spawn(async (cx) => {
       try {
-        let projects = this.projects;
-        if (reloadProjects || projects.length === 0) {
-          const listRes = await exec(cfg.bin, buildListProjectsArgs(cfg.root), {
-            timeout: EXEC_TIMEOUT_MS,
-          });
+        if (cfg.mode === "repo") {
+          const boardRes = await exec(cfg.bin, buildBoardArgs(cfg), { timeout: EXEC_TIMEOUT_MS });
           if (!this.tracker.isCurrentView(tok)) return;
-          if (listRes.code !== 0) {
-            throw new Error((listRes.stderr || listRes.stdout || `list-projects exited ${listRes.code}`).trim());
+          if (boardRes.code !== 0) {
+            this.board = null;
+            this.activeProject = cfg.project ?? null;
+            throw new Error((boardRes.stderr || boardRes.stdout || `board exited ${boardRes.code}`).trim());
           }
-          projects = parseProjectList(listRes.stdout);
-          this.projects = projects;
-        }
-
-        const nextProject = selectActiveProject(projects, this.activeProject, cfg.project);
-        if (nextProject !== this.activeProject) {
-          this.pendingDraft = null;
-          this.composeTo = "all";
-          this.composeInput?.set_value("");
-        }
-        this.activeProject = nextProject;
-        if (!nextProject) {
-          this.board = null;
+          const snap = parseBoardSnapshot(boardRes.stdout, cfg.project);
+          this.board = snap;
+          this.activeProject = snap.project;
+          this.projects = [
+            { project: snap.project, repo: snap.repo ?? cfg.repo, status: snap.status, missing: snap.status === "missing" },
+          ];
           this.error = null;
           this.lastUpdatedAt = Date.now();
           return;
         }
 
-        const boardRes = await exec(cfg.bin, buildBoardArgs(cfg.root, nextProject), {
+        let projects = this.projects;
+        if (reloadProjects || projects.length === 0) {
+          const listRes = await exec(
+            cfg.bin,
+            buildListProjectsArgs(cfg, { includeArchived: this.includeArchived }),
+            { timeout: EXEC_TIMEOUT_MS },
+          );
+          if (!this.tracker.isCurrentView(tok)) return;
+          if (listRes.code !== 0) {
+            throw new Error((listRes.stderr || listRes.stdout || `list-projects exited ${listRes.code}`).trim());
+          }
+          projects = parseProjectEntries(listRes.stdout);
+          this.projects = projects;
+        }
+
+        const strictPin = Boolean(cfg.pinned && cfg.project && (!this.activeProject || this.activeProject === cfg.project));
+        const nextProject = selectActiveProject(projects, this.activeProject, cfg.project, {
+          strict: strictPin,
+          includeArchived: this.includeArchived,
+        });
+        if (nextProject !== this.activeProject) {
+          this.pendingDraft = null;
+          this.composeTo = "all";
+          this.composeInput?.set_value("");
+          this.clearHandoffInputs();
+        }
+        this.activeProject = nextProject;
+        if (!nextProject) {
+          this.board = null;
+          if (strictPin) {
+            const match = projects.find((e) => e.project === cfg.project);
+            this.error = match?.missing
+              ? `Pinned project '${cfg.project}' repo is missing (reattach or prune).`
+              : match?.status === "archived"
+                ? `Pinned project '${cfg.project}' is archived (enable Archived toggle to inspect read-only).`
+                : `Pinned project '${cfg.project}' not found (no fallback).`;
+          } else {
+            this.error = null;
+          }
+          this.lastUpdatedAt = Date.now();
+          return;
+        }
+
+        const boardRes = await exec(cfg.bin, buildBoardArgs(cfg, nextProject), {
           timeout: EXEC_TIMEOUT_MS,
         });
         if (!this.tracker.isCurrentView(tok) || this.activeProject !== nextProject) return;
@@ -257,8 +365,24 @@ export default class XmsgBoard extends View {
     });
   }
 
+  activeEntry() {
+    return this.projects.find((e) => e.project === this.activeProject) ?? null;
+  }
+
+  composePayloadText() {
+    const body = (this.composeInput?.value() ?? "").trim();
+    if (this.composeKind !== "handoff") return body;
+    return formatStructuredHandoff({
+      task: this.handoffInputs.task?.value() ?? "",
+      ref: this.handoffInputs.ref?.value() ?? "",
+      next: this.handoffInputs.next?.value() ?? "",
+      needs: this.handoffInputs.needs?.value() ?? "",
+      body,
+    });
+  }
+
   syncNow(cx) {
-    if (this.syncing || !this.activeProject) return;
+    if (this.syncing || !this.activeProject || isBoardReadOnly(this.board, this.activeEntry())) return;
     const project = this.activeProject;
     const tok = this.tracker.begin("sync");
     const cfg = this.config();
@@ -268,15 +392,15 @@ export default class XmsgBoard extends View {
 
     cx.spawn(async (cx) => {
       try {
-        // Explicit one-shot sync with auto-wake strictly OFF (never passes --wake).
-        const syncRes = await exec(cfg.bin, buildSyncArgs(cfg.root, project), {
+        // Explicit one-shot sync with wake strictly OFF (never passes --wake).
+        const syncRes = await exec(cfg.bin, buildSyncArgs(cfg, project), {
           timeout: EXEC_TIMEOUT_MS,
         });
         if (!this.tracker.isCurrentView(tok) || this.activeProject !== project) return;
         if (syncRes.code !== 0) {
           throw new Error((syncRes.stderr || syncRes.stdout || `sync exited ${syncRes.code}`).trim());
         }
-        const boardRes = await exec(cfg.bin, buildBoardArgs(cfg.root, project), {
+        const boardRes = await exec(cfg.bin, buildBoardArgs(cfg, project), {
           timeout: EXEC_TIMEOUT_MS,
         });
         if (!this.tracker.isCurrentView(tok) || this.activeProject !== project) return;
@@ -300,9 +424,9 @@ export default class XmsgBoard extends View {
   }
 
   sendCompose(cx) {
-    if (this.sending || !this.activeProject) return;
+    if (this.sending || !this.activeProject || isBoardReadOnly(this.board, this.activeEntry())) return;
     const project = this.activeProject;
-    const text = (this.composeInput?.value() ?? "").trim();
+    const text = this.composePayloadText();
     const members = this.board?.members ?? [];
     const validationErr = validateCompose({
       project,
@@ -310,6 +434,7 @@ export default class XmsgBoard extends View {
       kind: this.composeKind,
       text,
       members,
+      status: this.board?.status ?? "active",
     });
     if (validationErr) {
       this.error = validationErr;
@@ -330,7 +455,7 @@ export default class XmsgBoard extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const args = buildSendArgs(cfg.root, project, pinnedDraft);
+        const args = buildSendArgs(cfg, project, pinnedDraft);
         const sendRes = await exec(cfg.bin, args, { timeout: EXEC_TIMEOUT_MS });
         if (sendRes.code !== 0) {
           throw new Error((sendRes.stderr || sendRes.stdout || `send exited ${sendRes.code}`).trim());
@@ -340,9 +465,10 @@ export default class XmsgBoard extends View {
           this.lastSentId = sent.id;
           this.pendingDraft = null;
           this.composeInput?.set_value("");
+          this.clearHandoffInputs();
         }
         if (!this.tracker.isCurrentView(tok) || this.activeProject !== project) return;
-        const boardRes = await exec(cfg.bin, buildBoardArgs(cfg.root, project), {
+        const boardRes = await exec(cfg.bin, buildBoardArgs(cfg, project), {
           timeout: EXEC_TIMEOUT_MS,
         });
         if (!this.tracker.isCurrentView(tok) || this.activeProject !== project) return;
@@ -363,25 +489,63 @@ export default class XmsgBoard extends View {
     });
   }
 
-  moveSelection(delta, cx) {
-    const visible = filterMessages(this.board?.messages ?? [], this.filter, this.newestFirst);
-    if (!visible.length) return;
-    const idx = visible.findIndex((m) => m.id === this.selectedId);
-    const next = idx < 0 ? 0 : Math.max(0, Math.min(visible.length - 1, idx + delta));
-    this.selectedId = visible[next].id;
+  jumpOldestUnread(cx) {
+    const oldest = findOldestUnread(this.board, this.seenForActive());
+    if (!oldest) return;
+    this.tab = "board";
+    this.filter = "all";
+    this.selectedId = oldest.id;
+    if (oldest.sender && oldest.sender !== "hub") {
+      this.markMemberSeen(oldest.sender, oldest.seq, cx);
+    }
     cx.notify();
   }
 
+  moveSelection(delta, cx) {
+    if (this.tab === "members") {
+      const queue = buildTriageQueue(this.board, terminals(), panes(), this.seenForActive());
+      if (!queue.items.length) return;
+      const idx = queue.items.findIndex((it) => it.member.name === this.selectedMember);
+      const next = idx < 0 ? 0 : Math.max(0, Math.min(queue.items.length - 1, idx + delta));
+      this.selectedMember = queue.items[next].member.name;
+      cx.notify();
+      return;
+    }
+    const visible = filterMessages(this.board?.messages ?? [], this.filter, this.newestFirst, this.seenForActive());
+    if (!visible.length) return;
+    const idx = visible.findIndex((m) => m.id === this.selectedId);
+    const next = idx < 0 ? 0 : Math.max(0, Math.min(visible.length - 1, idx + delta));
+    const chosen = visible[next];
+    this.selectedId = chosen.id;
+    if (chosen.sender && chosen.sender !== "hub") {
+      this.markMemberSeen(chosen.sender, chosen.seq, cx);
+    }
+    cx.notify();
+  }
+
+  activateSelectedMember(cx) {
+    if (this.tab !== "members" || !this.selectedMember) return;
+    const queue = buildTriageQueue(this.board, terminals(), panes(), this.seenForActive());
+    const item = queue.items.find((it) => it.member.name === this.selectedMember);
+    if (!item) return;
+    if (item.latestSeq > 0) this.markMemberSeen(item.member.name, item.latestSeq, cx);
+    if (item.live.action) {
+      run(item.live.action.command, item.live.action.args);
+    }
+  }
+
   onKeyDown(e, cx) {
-    if (this.composeFocused) return;
+    if (this.isComposeFocused()) return;
     if (e.key === "1") this.tab = "board";
     else if (e.key === "2") this.tab = "members";
     else if (e.key === "3") this.tab = "overview";
+    else if (e.key === "u") { this.jumpOldestUnread(cx); return; }
     else if (e.key === "r") { this.refresh(cx, true); return; }
     else if (e.key === "s") { this.syncNow(cx); return; }
     else if (e.key === "j" || e.key === "down") { this.moveSelection(1, cx); return; }
     else if (e.key === "k" || e.key === "up") { this.moveSelection(-1, cx); return; }
-    else if (e.key === "escape") { this.selectedId = null; }
+    else if (e.key === "enter" && this.tab === "members") { this.activateSelectedMember(cx); return; }
+    else if (e.key === "escape") { this.selectedId = null; this.selectedMember = null; }
     else return;
     cx.stop_propagation();
     cx.notify();
@@ -407,6 +571,18 @@ export default class XmsgBoard extends View {
       .child(label);
   }
 
+  badge(t, label, color) {
+    return div()
+      .px(6)
+      .py(1)
+      .rounded(5)
+      .bg(color + "22")
+      .text_size(10.5)
+      .font_semibold()
+      .text_color(color)
+      .child(label);
+  }
+
   statusColor(t, status) {
     if (status === "working") return t.working;
     if (status === "blocked") return t.blocked;
@@ -414,6 +590,20 @@ export default class XmsgBoard extends View {
     if (status === "idle" || status === "live") return t.idle ?? t.ansi2;
     if (status === "offline" || status === "finished") return t.ansi1;
     return t.dim;
+  }
+
+  bucketColor(t, bucket) {
+    if (bucket === "needs_you") return t.blocked;
+    if (bucket === "unread") return t.accent;
+    if (bucket === "working") return t.working;
+    return t.dim;
+  }
+
+  projectStatusColor(t, status) {
+    if (status === "paused") return t.blocked;
+    if (status === "archived") return t.muted;
+    if (status === "missing") return t.ansi1;
+    return t.ansi2;
   }
 
   kindColor(t, kind) {
@@ -424,8 +614,16 @@ export default class XmsgBoard extends View {
     return t.muted;
   }
 
-  header(t, summary) {
+  header(t, summary, triage) {
+    const cfg = this.config();
     const pending = this.board?.pending ?? 0;
+    const status = this.board?.status ?? this.activeEntry()?.status ?? "active";
+    const readOnly = isBoardReadOnly(this.board, this.activeEntry());
+    const policy = this.board?.policy;
+    const syncLabel = policy?.auto_sync ? `auto-sync ${policy.sync_interval_s}s` : "sync manual";
+    const wakeLabel = policy?.wake_enabled ? `watch wake ON (${policy.wake_cooldown_s}s)` : "wake OFF";
+    const hasUnread = triage.counts.needs_you > 0 || triage.counts.unread > 0 || pending > 0;
+
     return v_flex()
       .flex_none()
       .bg(t.chrome)
@@ -437,47 +635,16 @@ export default class XmsgBoard extends View {
       .child(
         h_flex()
           .items_center()
-          .gap(8)
+          .gap(6)
+          .flex_wrap()
           .child(div().font_semibold().text_size(13).text_color(t.foreground).child("xmsg Board"))
-          .when(Boolean(this.activeProject), (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(5)
-                .bg(t.accent + "22")
-                .text_size(11)
-                .font_medium()
-                .text_color(t.accent)
-                .child(this.activeProject),
-            ),
+          .when(Boolean(this.activeProject), (el) => el.child(this.badge(t, this.activeProject, t.accent)))
+          .when(cfg.mode === "repo", (el) => el.child(this.badge(t, "repo-pin", t.ansi4)))
+          .when(Boolean(this.board) && status !== "active", (el) =>
+            el.child(this.badge(t, status, this.projectStatusColor(t, status))),
           )
-          .when(pending > 0, (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(5)
-                .bg(t.blocked + "26")
-                .text_size(11)
-                .font_semibold()
-                .text_color(t.blocked)
-                .child(`${pending} pending`),
-            ),
-          )
-          .when(summary.errorMembers > 0, (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(5)
-                .bg(t.ansi1 + "26")
-                .text_size(11)
-                .font_semibold()
-                .text_color(t.ansi1)
-                .child(`${summary.errorMembers} err`),
-            ),
-          )
+          .when(pending > 0, (el) => el.child(this.badge(t, `${pending} pending`, t.blocked)))
+          .when(summary.errorMembers > 0, (el) => el.child(this.badge(t, `${summary.errorMembers} err`, t.ansi1)))
           .child(div().flex_1())
           .child(
             div()
@@ -502,35 +669,63 @@ export default class XmsgBoard extends View {
               .px(9)
               .py(3)
               .rounded(6)
-              .bg(this.syncing || !this.activeProject ? t.raised : t.solid)
+              .bg(this.syncing || !this.activeProject || readOnly ? t.raised : t.solid)
               .text_size(11.5)
               .font_medium()
-              .text_color(this.syncing || !this.activeProject ? t.dim : t.solid_foreground)
+              .text_color(this.syncing || !this.activeProject || readOnly ? t.dim : t.solid_foreground)
               .cursor_pointer()
-              .tooltip("One-shot sync (auto-wake OFF) (s)")
+              .tooltip(readOnly ? "Locked: project is archived or missing" : "One-shot sync (wake OFF) (s)")
               .on_click((_e, cx) => this.syncNow(cx))
-              .child(this.syncing ? "Syncing…" : "Sync Now"),
+              .child(this.syncing ? "Syncing…" : readOnly ? "Locked" : "Sync Now"),
           ),
       )
-      .child(
-        h_flex()
-          .items_center()
-          .gap(5)
-          .flex_wrap()
-          .child(div().text_size(11).text_color(t.dim).child("Projects:"))
-          .when(this.projects.length === 0, (el) =>
-            el.child(div().text_size(11).text_color(t.dim).child("(none)")),
-          )
-          .children(
-            this.projects.map((p) =>
-              this.pill(t, `proj-${p}`, p, p === this.activeProject, (_e, cx) => this.selectProject(p, cx), t.accent),
+      .when(cfg.mode !== "repo", (el) =>
+        el.child(
+          h_flex()
+            .items_center()
+            .gap(5)
+            .flex_wrap()
+            .child(div().text_size(11).text_color(t.dim).child("Projects:"))
+            .when(this.projects.length === 0, (el2) =>
+              el2.child(div().text_size(11).text_color(t.dim).child("(none)")),
+            )
+            .children(
+              this.projects
+                .filter((e) => this.includeArchived || e.status !== "archived")
+                .map((e) => {
+                  const suffix =
+                    e.missing ? " [missing]" : e.status === "archived" ? " [arch]" : e.status === "paused" ? " [paused]" : "";
+                  return this.pill(
+                    t,
+                    `proj-${e.project}`,
+                    `${e.project}${suffix}`,
+                    e.project === this.activeProject,
+                    (_e, cx) => this.selectProject(e.project, cx),
+                    e.missing ? t.ansi1 : e.status === "archived" ? t.muted : t.accent,
+                  );
+                }),
+            )
+            .child(div().flex_1())
+            .child(
+              this.pill(
+                t,
+                "toggle-archived",
+                this.includeArchived ? "Archived: ON" : "Archived",
+                this.includeArchived,
+                (_e, cx) => {
+                  this.includeArchived = !this.includeArchived;
+                  this.refresh(cx, true);
+                },
+                t.muted,
+              ),
             ),
-          ),
+        ),
       )
       .child(
         h_flex()
           .items_center()
           .gap(6)
+          .flex_wrap()
           .children(
             TABS.map((tb) =>
               this.pill(
@@ -546,19 +741,63 @@ export default class XmsgBoard extends View {
             ),
           )
           .child(div().flex_1())
-          .child(
-            div()
-              .text_size(10.5)
-              .text_color(t.dim)
-              .child("Direct send · wake OFF"),
+          .when(Boolean(this.board), (el) =>
+            el.child(
+              h_flex()
+                .gap(5)
+                .items_center()
+                .child(this.badge(t, syncLabel, policy?.auto_sync ? t.ansi2 : t.dim))
+                .child(this.badge(t, wakeLabel, policy?.wake_enabled ? t.blocked : t.dim)),
+            ),
           ),
+      )
+      .when(Boolean(this.board), (el) =>
+        el.child(
+          h_flex()
+            .items_center()
+            .gap(5)
+            .flex_wrap()
+            .children(
+              TRIAGE_BUCKETS.map((b) => {
+                const count = triage.counts[b.id] ?? 0;
+                const color = this.bucketColor(t, b.id);
+                return this.pill(
+                  t,
+                  `triage-hdr-${b.id}`,
+                  `${b.label}: ${count}`,
+                  count > 0 && (b.id === "needs_you" || b.id === "unread"),
+                  (_e, cx) => {
+                    this.tab = "members";
+                    cx.notify();
+                  },
+                  color,
+                );
+              }),
+            )
+            .child(div().flex_1())
+            .when(hasUnread, (el2) =>
+              el2.child(
+                this.pill(
+                  t,
+                  "jump-oldest-unread",
+                  "Oldest Unread (u)",
+                  true,
+                  (_e, cx) => this.jumpOldestUnread(cx),
+                  t.accent,
+                ),
+              ),
+            ),
+        ),
       );
   }
 
-  memberCard(t, member, liveTerms, livePanes) {
-    const live = resolveMemberLiveState(member, liveTerms, livePanes);
+  triageCard(t, item) {
+    const { member, live, bucket, reason, snippet, latestSeq, unreadCount } = item;
     const stColor = this.statusColor(t, live.liveStatus);
+    const bColor = this.bucketColor(t, bucket);
+    const selected = this.selectedMember === member.name;
     const waiting = this.board?.waiting?.includes(member.name);
+
     return h_flex()
       .id(`mem-${member.name}`)
       .w_full()
@@ -567,9 +806,15 @@ export default class XmsgBoard extends View {
       .gap(8)
       .items_center()
       .rounded(8)
-      .bg(t.surface)
+      .bg(selected ? t.selected : t.surface)
       .border_1()
-      .border_color(member.last_error ? t.ansi1 : t.border)
+      .border_color(selected ? t.accent : member.last_error ? t.ansi1 : bucket === "needs_you" ? t.blocked : t.border)
+      .cursor_pointer()
+      .on_click((_e, cx) => {
+        this.selectedMember = member.name;
+        if (latestSeq > 0) this.markMemberSeen(member.name, latestSeq, cx);
+        cx.notify();
+      })
       .child(div().size(8).flex_none().rounded_full().bg(stColor))
       .child(
         v_flex()
@@ -580,7 +825,9 @@ export default class XmsgBoard extends View {
             h_flex()
               .gap(6)
               .items_center()
+              .flex_wrap()
               .child(div().font_semibold().text_size(12.5).text_color(t.foreground).child(member.name))
+              .child(this.badge(t, reason, bColor))
               .child(
                 div()
                   .px(5)
@@ -594,35 +841,35 @@ export default class XmsgBoard extends View {
               .when(Boolean(live.address), (el) =>
                 el.child(div().text_size(10.5).text_color(t.dim).child(live.address)),
               )
-              .when(waiting, (el) =>
-                el.child(
-                  div()
-                    .px(5)
-                    .py(1)
-                    .rounded(4)
-                    .bg(t.blocked + "24")
-                    .text_size(10)
-                    .font_medium()
-                    .text_color(t.blocked)
-                    .child("waiting"),
-                ),
-              ),
+              .when(waiting, (el) => el.child(this.badge(t, "waiting", t.blocked))),
+          )
+          .when(Boolean(snippet), (el) =>
+            el.child(div().text_size(11).text_color(t.muted).child(snippet)),
           )
           .when(Boolean(member.last_error), (el) =>
             el.child(div().text_size(11).text_color(t.ansi1).child(`error: ${member.last_error}`)),
           ),
       )
-      .when(member.pending_out > 0, (el) =>
+      .when(member.pending_out > 0, (el) => el.child(this.badge(t, `out:${member.pending_out}`, t.accent)))
+      .when(unreadCount > 0 && latestSeq > 0, (el) =>
         el.child(
           div()
+            .id(`seen-${member.name}`)
             .px(6)
             .py(2)
             .rounded(5)
-            .bg(t.accent + "24")
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.border)
             .text_size(10.5)
-            .font_medium()
-            .text_color(t.accent)
-            .child(`out:${member.pending_out}`),
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.markMemberSeen(member.name, latestSeq, cx);
+            })
+            .child("Seen"),
         ),
       )
       .child(div().text_size(11).text_color(stColor).child(live.liveStatus))
@@ -640,26 +887,62 @@ export default class XmsgBoard extends View {
             .text_color(t.foreground)
             .cursor_pointer()
             .hover((s) => s.bg(t.hover))
-            .on_click(() => run(live.action.command, live.action.args))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (latestSeq > 0) this.markMemberSeen(member.name, latestSeq, cx);
+              run(live.action.command, live.action.args);
+            })
             .child(`↗ ${live.action.label}`),
         ),
       );
   }
 
+  handoffInputBox(t, key) {
+    const input = this.handoffInputs[key];
+    if (!input) return null;
+    return Input.new(input)
+      .flex_1()
+      .h(26)
+      .px(7)
+      .rounded(5)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(11.5);
+  }
+
   composeBar(t) {
+    const readOnly = isBoardReadOnly(this.board, this.activeEntry());
+    if (readOnly) {
+      return h_flex()
+        .flex_none()
+        .bg(t.chrome)
+        .border_t(1)
+        .border_color(t.border)
+        .px(12)
+        .py(9)
+        .child(
+          div()
+            .text_size(11.5)
+            .text_color(t.dim)
+            .child(`Compose & Sync locked: project is ${this.board?.status ?? "unavailable"} (read-only).`),
+        );
+    }
+
     const members = this.board?.members ?? [];
     const recipients = ["all", ...members.map((m) => m.name)];
-    const val = (this.composeInput?.value() ?? "").trim();
-    const byteCount = utf8ByteLength(val);
+    const payload = this.composePayloadText();
+    const byteCount = utf8ByteLength(payload);
     const overLimit = byteCount > MAX_BODY_BYTES;
     const isRetry = Boolean(
       this.pendingDraft &&
         this.pendingDraft.project === this.activeProject &&
         this.pendingDraft.kind === this.composeKind &&
         this.pendingDraft.to === this.composeTo &&
-        this.pendingDraft.text === val,
+        this.pendingDraft.text === payload,
     );
-    const canSend = !this.sending && Boolean(this.activeProject) && val.length > 0 && !overLimit;
+    const canSend = !this.sending && Boolean(this.activeProject) && payload.length > 0 && !overLimit;
 
     return v_flex()
       .flex_none()
@@ -703,8 +986,24 @@ export default class XmsgBoard extends View {
             div()
               .text_size(10.5)
               .text_color(overLimit ? t.ansi1 : t.dim)
-              .child(`${byteCount}/${MAX_BODY_BYTES} B`),
+              .child(`${byteCount}/${MAX_BODY_BYTES} B · wake OFF`),
           ),
+      )
+      .when(this.composeKind === "handoff", (el) =>
+        el.child(
+          v_flex()
+            .gap(4)
+            .children(
+              [
+                ["task", "ref"],
+                ["next", "needs"],
+              ].map((pair) =>
+                h_flex()
+                  .gap(6)
+                  .children(pair.map((k) => this.handoffInputBox(t, k)).filter(Boolean)),
+              ),
+            ),
+        ),
       )
       .child(
         h_flex()
@@ -737,15 +1036,52 @@ export default class XmsgBoard extends View {
               .font_medium()
               .text_color(canSend ? t.solid_foreground : t.dim)
               .cursor_pointer()
-              .tooltip("Send via herdr-xmsg (auto-wake OFF)")
+              .tooltip("Send via herdr-xmsg (wake strictly OFF)")
               .on_click((_e, cx) => this.sendCompose(cx))
               .child(this.sending ? "Sending…" : isRetry ? "Retry" : "Send"),
           ),
       );
   }
 
+  renderMessageBody(t, m, selected) {
+    const parsed = parseStructuredHandoff(m.text);
+    if (!parsed.structured) {
+      const preview = selected ? m.text : m.text.length > 260 ? m.text.slice(0, 260) + "…" : m.text;
+      return div().text_size(12).line_height("18px").text_color(t.foreground).child(preview);
+    }
+
+    const fieldRows = HANDOFF_FIELDS.filter((k) => Boolean(parsed.fields[k])).map((k) =>
+      h_flex()
+        .gap(6)
+        .items_start()
+        .child(
+          div()
+            .px(5)
+            .py(1)
+            .rounded(4)
+            .bg((k === "needs" ? t.blocked : t.accent) + "22")
+            .text_size(10)
+            .font_semibold()
+            .text_color(k === "needs" ? t.blocked : t.accent)
+            .child(k),
+        )
+        .child(div().flex_1().text_size(11.5).text_color(t.foreground).child(parsed.fields[k])),
+    );
+
+    const bodyPreview =
+      parsed.body && (selected ? parsed.body : parsed.body.length > 200 ? parsed.body.slice(0, 200) + "…" : parsed.body);
+
+    return v_flex()
+      .gap(4)
+      .children(fieldRows)
+      .when(Boolean(bodyPreview), (el) =>
+        el.child(div().pt(2).text_size(11.5).line_height("17px").text_color(t.muted).child(bodyPreview)),
+      );
+  }
+
   boardTab(t) {
-    const visible = filterMessages(this.board?.messages ?? [], this.filter, this.newestFirst);
+    const seen = this.seenForActive();
+    const visible = filterMessages(this.board?.messages ?? [], this.filter, this.newestFirst, seen);
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -755,17 +1091,28 @@ export default class XmsgBoard extends View {
           .flex_none()
           .px(12)
           .pt(8)
-          .gap(6)
+          .gap(5)
           .items_center()
+          .flex_wrap()
           .children(
             FILTERS.map((f) =>
-              this.pill(t, `flt-${f.id}`, f.label, this.filter === f.id, (_e, cx) => {
-                this.filter = f.id;
-                cx.notify();
-              }),
+              this.pill(
+                t,
+                `flt-${f.id}`,
+                f.label,
+                this.filter === f.id,
+                (_e, cx) => {
+                  this.filter = f.id;
+                  cx.notify();
+                },
+                f.id === "needs_you" ? t.blocked : f.id === "unread" ? t.accent : null,
+              ),
             ),
           )
           .child(div().flex_1())
+          .child(
+            this.pill(t, "mark-all-seen", "Mark Seen", false, (_e, cx) => this.markAllSeen(cx)),
+          )
           .child(
             this.pill(
               t,
@@ -805,7 +1152,8 @@ export default class XmsgBoard extends View {
             visible.map((m) => {
               const selected = m.id === this.selectedId;
               const kc = this.kindColor(t, m.kind);
-              const preview = selected ? m.text : m.text.length > 260 ? m.text.slice(0, 260) + "…" : m.text;
+              const needs = isMessageNeedsYou(m, seen);
+              const unread = !needs && isMessageUnread(m, seen);
               return v_flex()
                 .id(`msg-${m.id}`)
                 .w_full()
@@ -814,11 +1162,12 @@ export default class XmsgBoard extends View {
                 .rounded(8)
                 .bg(selected ? t.selected : t.surface)
                 .border_1()
-                .border_color(selected ? t.accent : t.border)
+                .border_color(selected ? t.accent : needs ? t.blocked : unread ? t.accent + "88" : t.border)
                 .cursor_pointer()
                 .hover((s) => s.bg(selected ? t.selected : t.hover))
                 .on_click((_e, cx) => {
                   this.selectedId = selected ? null : m.id;
+                  if (m.sender && m.sender !== "hub") this.markMemberSeen(m.sender, m.seq, cx);
                   cx.notify();
                 })
                 .child(
@@ -826,23 +1175,15 @@ export default class XmsgBoard extends View {
                     .gap(6)
                     .items_center()
                     .child(div().text_size(11).font_semibold().text_color(t.dim).child(`#${m.seq}`))
-                    .child(
-                      div()
-                        .px(5)
-                        .py(1)
-                        .rounded(4)
-                        .bg(kc + "24")
-                        .text_size(10.5)
-                        .font_semibold()
-                        .text_color(kc)
-                        .child(m.kind),
-                    )
+                    .child(this.badge(t, m.kind, kc))
+                    .when(needs, (el) => el.child(this.badge(t, "Needs You", t.blocked)))
+                    .when(unread, (el) => el.child(this.badge(t, "Unread", t.accent)))
                     .child(div().text_size(12).font_semibold().text_color(t.foreground).child(m.sender))
                     .child(div().text_size(11).text_color(t.dim).child(`→ ${m.recipient}`))
                     .child(div().flex_1())
                     .child(div().text_size(10.5).text_color(t.dim).child(formatTimestamp(m.ts))),
                 )
-                .child(div().text_size(12).line_height("18px").text_color(t.foreground).child(preview))
+                .child(this.renderMessageBody(t, m, selected))
                 .when(m.pending_for.length > 0, (el) =>
                   el.child(
                     h_flex()
@@ -851,16 +1192,7 @@ export default class XmsgBoard extends View {
                       .flex_wrap()
                       .child(div().text_size(10.5).text_color(t.blocked).child("Pending for:"))
                       .children(
-                        m.pending_for.map((p) =>
-                          div()
-                            .px(5)
-                            .py(1)
-                            .rounded(4)
-                            .bg(t.blocked + "20")
-                            .text_size(10)
-                            .text_color(t.blocked)
-                            .child(p),
-                        ),
+                        m.pending_for.map((p) => this.badge(t, p, t.blocked)),
                       ),
                   ),
                 );
@@ -870,25 +1202,37 @@ export default class XmsgBoard extends View {
       .child(this.composeBar(t));
   }
 
-  membersTab(t) {
-    const liveTerms = terminals();
-    const livePanes = panes();
-    const members = this.board?.members ?? [];
+  membersTab(t, triage) {
+    const hasMembers = (this.board?.members?.length ?? 0) > 0;
     return v_flex()
       .id("xmsg-members")
       .flex_1()
       .min_h(0)
       .overflow_y_scrollbar()
       .p(12)
-      .gap(8)
-      .when(members.length === 0, (el) =>
+      .gap(10)
+      .when(!hasMembers, (el) =>
         el.child(div().p(12).text_size(12).text_color(t.dim).child("No registered members in this project.")),
       )
-      .children(members.map((m) => this.memberCard(t, m, liveTerms, livePanes)));
+      .children(
+        TRIAGE_BUCKETS.filter((b) => triage.buckets[b.id].length > 0).map((b) =>
+          v_flex()
+            .gap(6)
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(this.badge(t, b.label, this.bucketColor(t, b.id)))
+                .child(div().text_size(11).text_color(t.dim).child(`${triage.buckets[b.id].length}`)),
+            )
+            .children(triage.buckets[b.id].map((item) => this.triageCard(t, item))),
+        ),
+      );
   }
 
-  overviewTab(t, summary) {
+  overviewTab(t, summary, triage) {
     const cfg = this.config();
+    const pol = this.board?.policy;
     const stat = (label, value, color = t.foreground) =>
       v_flex()
         .flex_1()
@@ -910,6 +1254,14 @@ export default class XmsgBoard extends View {
       .child(
         h_flex()
           .gap(8)
+          .child(stat("Needs You", triage.counts.needs_you, triage.counts.needs_you > 0 ? t.blocked : t.dim))
+          .child(stat("Unread", triage.counts.unread, triage.counts.unread > 0 ? t.accent : t.dim))
+          .child(stat("Working", triage.counts.working, triage.counts.working > 0 ? t.working : t.dim))
+          .child(stat("Seen", triage.counts.seen, t.dim)),
+      )
+      .child(
+        h_flex()
+          .gap(8)
           .child(stat("Messages", summary.totalMessages))
           .child(stat("Pending", this.board?.pending ?? 0, (this.board?.pending ?? 0) > 0 ? t.blocked : t.ansi2))
           .child(stat("Handoffs", summary.handoffs, t.accent))
@@ -924,19 +1276,29 @@ export default class XmsgBoard extends View {
           .border_1()
           .border_color(t.border)
           .text_size(12)
-          .child(div().font_semibold().text_color(t.foreground).child("Project Isolation Context"))
-          .child(div().text_color(t.muted).child(`Project: ${this.board?.project ?? "(none)"}`))
+          .child(div().font_semibold().text_color(t.foreground).child("Project Isolation & Policy (Read-Only)"))
+          .child(div().text_color(t.muted).child(`Mode: ${cfg.mode}${cfg.pinned ? " (pinned)" : ""}`))
+          .child(div().text_color(t.muted).child(`Project: ${this.board?.project ?? "(none)"} · status: ${this.board?.status ?? "unknown"}`))
+          .child(div().text_color(t.muted).child(`Repo: ${this.board?.repo ?? cfg.repo ?? "(legacy --root)"}`))
+          .when(Boolean(cfg.root), (el) => el.child(div().text_color(t.muted).child(`State Root: ${cfg.root}`)))
           .child(div().text_color(t.muted).child(`Hub OMS Room: ${this.board?.room || "(uninitialized)"}`))
-          .child(div().text_color(t.muted).child(`State Root: ${cfg.root}`))
+          .child(
+            div()
+              .text_color(t.muted)
+              .child(
+                `Policy: auto_sync=${pol?.auto_sync ? `ON (${pol.sync_interval_s}s)` : "OFF"} · watch_wake=${pol?.wake_enabled ? `ON (cooldown ${pol.wake_cooldown_s}s)` : "OFF"} (CLI/watch-only)`,
+              ),
+          )
           .child(div().text_color(t.muted).child(`Waiting Roster: ${this.board?.waiting?.length ? this.board.waiting.join(", ") : "none"}`))
           .child(div().text_color(t.muted).child(`Pending Outbox Total: ${summary.pendingOutTotal}`))
-          .child(div().text_color(t.dim).child("Keys: 1/2/3 tabs · j/k select · r refresh · s sync (wake OFF)")),
+          .child(div().text_color(t.dim).child("Keys: 1/2/3 tabs · j/k nav · u oldest unread · Enter focus · r refresh · s sync (wake OFF)")),
       );
   }
 
   render(cx) {
     const t = theme();
     const summary = summarizeBoard(this.board);
+    const triage = buildTriageQueue(this.board, terminals(), panes(), this.seenForActive());
     return v_flex()
       .id("xmsg-board-root")
       .track_focus(this.handle)
@@ -946,7 +1308,7 @@ export default class XmsgBoard extends View {
       .bg(t.background)
       .text_color(t.foreground)
       .text_size(12.5)
-      .child(this.header(t, summary))
+      .child(this.header(t, summary, triage))
       .when(Boolean(this.error), (el) =>
         el.child(
           h_flex()
@@ -989,18 +1351,18 @@ export default class XmsgBoard extends View {
                 .text_size(13)
                 .font_medium()
                 .text_color(t.muted)
-                .child(this.loading ? "Loading project board…" : "No xmsg projects found at configured state root."),
+                .child(this.loading ? "Loading project board…" : "No active xmsg projects found."),
             )
             .child(
               div()
                 .text_size(11.5)
                 .text_color(t.dim)
-                .child("Pass --props '{\"root\":\"<state_dir>\",\"bin\":\"<herdr-xmsg>\"}' or set shared xmsg.root / xmsg.bin."),
+                .child("Launch with `xmsg-board --repo <dir>`, `xmsg-board --project <id>`, or `xmsg-board --demo`."),
             ),
         ),
       )
       .when(Boolean(this.board) && this.tab === "board", (el) => el.child(this.boardTab(t)))
-      .when(Boolean(this.board) && this.tab === "members", (el) => el.child(this.membersTab(t)))
-      .when(Boolean(this.board) && this.tab === "overview", (el) => el.child(this.overviewTab(t, summary)));
+      .when(Boolean(this.board) && this.tab === "members", (el) => el.child(this.membersTab(t, triage)))
+      .when(Boolean(this.board) && this.tab === "overview", (el) => el.child(this.overviewTab(t, summary, triage)));
   }
 }

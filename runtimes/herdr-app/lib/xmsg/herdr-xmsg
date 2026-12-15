@@ -16,23 +16,43 @@ import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mailbox_io import exchange, identifier, lock_exclusive, message_key, private, read, save
+from mailbox_io import exchange, format_handoff_text, identifier, message_key, private, read, save
+from xmsg_store import (
+    DEFAULT_POLICY,
+    MAX_WOKEN,
+    default_root,
+    guard_repo_xmsg,
+    inspect_xmsg_repo,
+    list_projects,
+    merge_policy,
+    open_lock,
+    registry_prune,
+    registry_read,
+    registry_upsert,
+    resolve_project_folder,
+)
 
 DEADLINE = time.monotonic() + 22
 HELPER = Path(__file__).resolve().with_name("mailbox_io.py").read_text()
-DEFAULT_ROOT = Path.home() / ".local/state/herdr-xmsg"
 
 
-def invoke(command, *, data=None, limit=None):
+def reset_deadline(seconds=22):
+    global DEADLINE
+    DEADLINE = time.monotonic() + seconds
+    return DEADLINE
+
+
+def invoke(command, *, data=None, limit=None, env=None):
     # One wall clock budget for lock acquisition, pagination and all sync workers.
     remaining = DEADLINE - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("command deadline exceeded")
     timeout = remaining if limit is None else min(limit, remaining)
     with subprocess.Popen(command, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, start_new_session=True) as process:
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=env, start_new_session=True) as process:
         try:
-            output, _ = process.communicate(data, timeout=timeout)
+            output, err = process.communicate(data, timeout=timeout)
         except subprocess.TimeoutExpired:
             # Wrappers may leave descendants holding the output pipe open.
             try:
@@ -41,86 +61,150 @@ def invoke(command, *, data=None, limit=None):
                 pass
             raise TimeoutError(f"{command[0]} timed out") from None
         if process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, command)
+            detail = err.decode("utf-8", errors="replace").strip() if err else ""
+            exc = subprocess.CalledProcessError(process.returncode, command, output=output, stderr=err)
+            exc.detail = detail
+            raise exc
         return output
 
 
-def transport(folder, route, request):
+def transport(project_id, folder, route, request):
     if route["host"] == "local":
         return exchange(folder / route["box"], request, deadline=DEADLINE)
     command = ["hc", "exec", "--on", route["host"], "--timeout", "4", "-i", "--",
-               "python3", "-B", "-c", HELPER, folder.name, route["box"]]
+               "python3", "-B", "-c", HELPER, project_id, route["box"]]
     return json.loads(invoke(command, data=json.dumps(request).encode(), limit=6))
 
 
 class Project:
-    def __init__(self, folder):
+    def __init__(self, folder, *, repo=None):
         self.folder = folder
+        self.repo = repo
         self.path = folder / "project.json"
         self.state = read(self.path, {})
         self.routes = self.state.get("routes", {})
+
+    @property
+    def project_id(self):
+        return self.state.get("project") or self.folder.name
+
+    @property
+    def status(self):
+        return self.state.get("status", "active")
+
+    def policy(self):
+        return merge_policy(self.state.get("policy"))
+
+    def _require_writable(self):
+        if self.status == "archived":
+            raise ValueError("project is archived")
+
+    def _oms_env(self):
+        # Stop git discovery at self.folder so OMS writes <folder>/.oms/, never <repo>/.oms/.
+        ceilings = [str(self.folder.parent), str(self.folder.resolve().parent)]
+        env = dict(os.environ)
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(dict.fromkeys(ceilings))
+        return env
 
     def oms(self, action, *args):
         if action == "show":
             return self.history()
         cmd = ["oms", "room", action, "--repo", str(self.folder),
                "--id", self.state["room"], "--json", *args]
-        return json.loads(invoke(cmd))
+        return json.loads(invoke(cmd, env=self._oms_env()))
+
+    def _read_room_turns(self, view):
+        """Read new complete turns from <self.folder>/.oms/threads/<room>.jsonl (read-only, O_NOFOLLOW)."""
+        room_id = self.state["room"]
+        if not re.fullmatch(r"room-[a-z0-9_-]+", room_id):
+            raise ValueError("invalid room id")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(self.folder, flags)
+        try:
+            for part in (".oms", "threads"):
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                if os.fstat(fd).st_uid != os.getuid():
+                    raise ValueError("unsafe room directory")
+            file_fd = os.open(f"{room_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        finally:
+            os.close(fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                raise ValueError("unsafe room log")
+            offset = int(view.get("offset", 0))
+            if offset > info.st_size:
+                raise ValueError("room log truncated")
+            stream.seek(offset)
+            chunk = stream.read()
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return []
+        complete = chunk[: last_nl + 1]
+        turns = [json.loads(line) for line in complete.decode("utf-8").splitlines() if line.strip()]
+        view["offset"] = offset + len(complete)
+        return turns
 
     def history(self):
-        # OMS room show retains only the last 12 messages. Replay the typed
-        # thread from the last sync checkpoint, including late receipts.
-        view = self.state.setdefault("view", {"joined": [], "messages": {}, "after": ""})
+        view = self.state.get("view")
+        if not isinstance(view, dict) or "offset" not in view:
+            view = {"joined": [], "messages": {}, "offset": 0}
+            self.state["view"] = view
         rows = view["messages"]
-        while True:
-            cmd = ["oms", "thread", "updates", "--repo", str(self.folder), "--id",
-                   self.state["room"], "--json", "--turns", "200", "--max-bytes", "65536"]
-            if view["after"]:
-                cmd.extend(["--after", view["after"]])
-            page = json.loads(invoke(cmd))
-            for turn in page["turns"]:
-                event = turn.get("room_event", {})
-                kind = event.get("kind")
-                if kind == "join" and event["participant"] not in view["joined"]:
-                    view["joined"].append(event["participant"])
-                elif kind == "leave":
+        for turn in self._read_room_turns(view):
+            event = turn.get("room_event", {})
+            kind = event.get("kind")
+            if kind == "join" and event["participant"] not in view["joined"]:
+                view["joined"].append(event["participant"])
+            elif kind == "leave":
+                if event["participant"] in view["joined"]:
                     view["joined"].remove(event["participant"])
-                elif kind == "message":
-                    targets = [event["recipient"]]
-                    if event["recipient"] == "all":
-                        targets = [p for p in view["joined"] if p != event["sender"]]
-                    targets = event.get("audience", targets)
-                    if event.get("quiet") or event["message_kind"] == "status":
-                        targets = []
-                    if event["id"] in rows:
-                        raise ValueError("duplicate room event")
-                    rows[event["id"]] = dict(event, targets=targets, pending_for=targets.copy(),
-                                            received_by=[], seq=turn["seq"], ts=turn["ts"], text=turn["text"])
-                elif kind == "received":
-                    for mid in event["messages"]:
-                        message = rows[mid]
-                        if event["participant"] in message["pending_for"]:
-                            message["pending_for"].remove(event["participant"])
-                            message["received_by"].append(event["participant"])
-            view["after"] = page["cursor"]
-            if not page["has_more"]:
-                break
+            elif kind == "message":
+                targets = [event["recipient"]]
+                if event["recipient"] == "all":
+                    targets = [p for p in view["joined"] if p != event["sender"]]
+                targets = event.get("audience") or targets
+                if event.get("quiet") or event["message_kind"] == "status":
+                    targets = []
+                if event["id"] in rows:
+                    raise ValueError("duplicate room event")
+                rows[event["id"]] = dict(event, targets=targets, pending_for=targets.copy(),
+                                        received_by=[], seq=turn["seq"], ts=turn["ts"], text=turn["text"])
+            elif kind == "received":
+                for mid in event["messages"]:
+                    message = rows[mid]
+                    if event["participant"] in message["pending_for"]:
+                        message["pending_for"].remove(event["participant"])
+                        message["received_by"].append(event["participant"])
         return {"id": self.state["room"], "messages": list(rows.values()),
                 "pending_count": sum(len(m["pending_for"]) for m in rows.values())}
 
-    def initialize(self, expected):
+    def initialize(self, expected, project_id=None):
         if self.state:
             raise ValueError("project already initialized")
         if {"all", "hub"}.intersection(expected):
             raise ValueError("reserved participant")
-        self.state = {"room": "room-" + uuid.uuid4().hex, "expected": expected,
-                      "routes": self.routes, "cursor": {}, "woken": []}
-        self.oms("new", "--topic", "xmsg " + self.folder.name)
+        slug = identifier(project_id) if project_id else identifier(self.folder.name)
+        self.state = {
+            "v": 2,
+            "project": slug,
+            "room": "room-" + uuid.uuid4().hex,
+            "status": "active",
+            "expected": expected,
+            "routes": self.routes,
+            "cursor": {},
+            "policy": dict(DEFAULT_POLICY),
+            "woken": [],
+        }
+        self.oms("new", "--topic", "xmsg " + slug)
         self.oms("join", "--participant", "hub", "--provider", "codex", "--role", "main")
         save(self.path, self.state)
         return self.state["room"]
 
     def register(self, name, host, terminal):
+        self._require_writable()
         if name in ("hub", "all"):
             raise ValueError("reserved participant")
         if terminal and (not re.fullmatch("t[a-z0-9]+", terminal) or host == "local"):
@@ -136,14 +220,60 @@ class Project:
         save(self.path, self.state)
         return route
 
+    def configure(self, *, auto_sync=None, interval=None, wake=None, cooldown=None):
+        self._require_writable()
+        pol = self.policy()
+        if auto_sync is not None:
+            pol["auto_sync"] = auto_sync == "on"
+        if interval is not None:
+            if interval < 5:
+                raise ValueError("sync interval must be >= 5 seconds")
+            pol["sync_interval_s"] = interval
+        if wake is not None:
+            pol["wake_enabled"] = wake == "on"
+        if cooldown is not None:
+            if cooldown < 0:
+                raise ValueError("wake cooldown must be >= 0 seconds")
+            pol["wake_cooldown_s"] = cooldown
+        self.state["policy"] = pol
+        save(self.path, self.state)
+        return {"project": self.project_id, "policy": pol}
+
+    def set_status(self, new_status):
+        if new_status != "archived":
+            self._require_writable()
+        self.state["status"] = new_status
+        if new_status == "archived":
+            pol = self.policy()
+            pol["auto_sync"] = False
+            pol["wake_enabled"] = False
+            self.state["policy"] = pol
+        save(self.path, self.state)
+        return {"project": self.project_id, "status": new_status}
+
+    def _is_woken(self, target, mid):
+        woken = self.state.get("woken", [])
+        return f"{target}:{mid}" in woken or mid in woken
+
+    def _record_wake(self, target, mid, now):
+        key = f"{target}:{mid}"
+        woken = self.state.setdefault("woken", [])
+        if key not in woken:
+            woken.append(key)
+        if len(woken) > MAX_WOKEN:
+            del woken[:-MAX_WOKEN]
+        self.routes[target]["last_wake_ts"] = now
+        save(self.path, self.state)
+
     def post(self, sender, to, key, text, kind, wake=False):
+        self._require_writable()
         if to == "all" and set(self.state["expected"]).difference(self.routes):
             raise ValueError("join barrier pending")
         if to not in ("all", "hub") and to not in self.routes:
             raise ValueError("unknown recipient")
         if sender == to or kind not in ("note", "handoff"):
             raise ValueError("invalid destination or kind")
-        if not isinstance(text, str) or not 0 < len(text.encode()) <= 3400:
+        if not isinstance(text, str) or not 0 < len(text.encode("utf-8")) <= 3400:
             raise ValueError("invalid body")
         if wake and (to not in self.routes or not self.routes[to]["terminal"]):
             raise ValueError("wake requires one registered terminal")
@@ -151,52 +281,172 @@ class Project:
         mid = "msg-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
         self.oms("send", "--participant", sender, "--to", to, "--kind", kind,
                  "--message-id", mid, "--text=" + text)
-        if wake and mid not in self.state["woken"]:
+        if wake and not self._is_woken(to, mid):
             route = self.routes[to]
             self.sync_one(to, route, self.oms("show")["messages"])
-            self.state["woken"].append(mid)
-            save(self.path, self.state)
+            self._record_wake(to, mid, time.time())
             address = route["host"] + "/" + route["terminal"]
-            invoke(["hc", "send", "--if", "idle", address, f"xmsg {self.folder.name} {mid}"], limit=6)
+            invoke(["hc", "send", "--if", "idle", address, f"xmsg {self.project_id} {mid}"], limit=6)
         return mid
 
-    def sync_one(self, name, route, messages):
+    def _member_meta(self):
+        return {"roster": sorted(self.routes.keys()), "status": self.status}
+
+    def _pull_push_transport(self, name, route, messages):
         cursor = self.state["cursor"].get(name, 0)
         fields = ("id", "seq", "sender", "recipient", "message_kind", "text")
         addressed = [{field: m[field] for field in fields}
                      for m in messages if name in m["pending_for"]]
         inbox = {m["id"]: m for m in addressed if m["seq"] > cursor}
         keep = [m["id"] for m in addressed]
-        request = {"inbox": inbox, "keep": keep, "summary": True,
-                   "binding": {"room": self.state["room"], "sender": name, "project": self.folder.name}}
-        snapshot = transport(self.folder, route, request)
-        # Runtime directories may disappear across logout even with a saved Hub cursor.
+        request = {
+            "inbox": inbox, "keep": keep, "summary": True,
+            "binding": {"room": self.state["room"], "sender": name, "project": self.project_id},
+            "meta": self._member_meta(),
+        }
+        snapshot = transport(self.project_id, self.folder, route, request)
         missing = {m["id"]: m for m in addressed if m["id"] not in snapshot["inbox"]}
         if missing:
-            transport(self.folder, route, {"inbox": missing, "summary": True})
-        pending = snapshot["outbox"]
+            transport(self.project_id, self.folder, route, {"inbox": missing, "summary": True})
+        return snapshot, keep, sorted(set(inbox) | set(missing))
+
+    def _commit_peer_outbox(self, name, route, pending, messages, keep):
+        """Atomically pre-validate all outbox events before committing to OMS and receipting peer."""
         receipts = set()
+        posts = []
         for key, event in pending.items():
-            if (event["sender"] != name or event["room"] != self.state["room"]
-                    or event.get("project") != self.folder.name):
+            if (event.get("sender") != name or event.get("room") != self.state["room"]
+                    or event.get("project") != self.project_id):
                 raise ValueError("sender or room mismatch")
-            if event["kind"] == "ack":
-                if not any(m["id"] == event["id"] and name in m["targets"] for m in messages):
+            if event.get("kind") == "ack":
+                if not any(m["id"] == event.get("id") and name in m["targets"] for m in messages):
                     raise ValueError("invalid receipt")
                 receipts.add(event["id"])
             else:
-                if event["to"] != "hub":
+                dest = event.get("to", "hub")
+                if dest not in ("hub", "all") and dest not in self.routes:
                     raise ValueError("invalid peer recipient")
-                self.post(name, event["to"], key, event["text"], event["kind"])
+                if dest == name or event.get("kind") not in ("note", "handoff"):
+                    raise ValueError("invalid destination or kind")
+                if dest == "all" and set(self.state["expected"]).difference(self.routes):
+                    raise ValueError("join barrier pending")
+                posts.append((dest, key, event["text"], event["kind"]))
+        need_fanout = False
+        for dest, key, text, kind in posts:
+            self.post(name, dest, key, text, kind)
+            if dest != "hub":
+                need_fanout = True
         if receipts:
             flags = [part for mid in sorted(receipts) for part in ("--message", mid)]
             self.oms("ack", "--participant", name, *flags)
         if pending:
-            transport(self.folder, route, {"received": pending, "summary": True,
-                                           "keep": sorted(set(keep) - receipts)})
-        self.state["cursor"][name] = max((m["seq"] for m in messages), default=cursor)
+            transport(self.project_id, self.folder, route, {
+                "received": pending, "summary": True, "keep": sorted(set(keep) - receipts),
+            })
+        return need_fanout
+
+    def sync_one(self, name, route, messages):
+        snapshot, keep, delivered_ids = self._pull_push_transport(name, route, messages)
+        pending = snapshot["outbox"]
+        self._commit_peer_outbox(name, route, pending, messages, keep)
+        self.state["cursor"][name] = max((m["seq"] for m in messages), default=self.state["cursor"].get(name, 0))
         route["last_error"] = None
-        return {"delivered": len(inbox) + len(missing), "pulled": len(pending)}
+        return {"delivered": len(delivered_ids), "pulled": len(pending)}
+
+    def sync_all(self, *, allow_wake=False):
+        self._require_writable()
+        results, delivered_map, phase1 = {}, {}, {}
+        messages = self.oms("show")["messages"]
+        with ThreadPoolExecutor(max(1, min(4, len(self.routes) or 1))) as pool:
+            jobs = {name: pool.submit(self._pull_push_transport, name, route, messages)
+                    for name, route in self.routes.items()}
+            for name, job in jobs.items():
+                try:
+                    phase1[name] = job.result()
+                except (TypeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                    results[name] = {"pending": type(exc).__name__}
+                    self.routes[name]["last_error"] = type(exc).__name__
+
+        need_fanout = False
+        max_seq_1 = max((m["seq"] for m in messages), default=0)
+        for name, (snapshot, keep, delivered_ids) in phase1.items():
+            route = self.routes[name]
+            pending = snapshot["outbox"]
+            try:
+                if self._commit_peer_outbox(name, route, pending, messages, keep):
+                    need_fanout = True
+                self.state["cursor"][name] = max(max_seq_1, self.state["cursor"].get(name, 0))
+                route["last_error"] = None
+                results[name] = {"delivered": len(delivered_ids), "pulled": len(pending)}
+                delivered_map[name] = list(delivered_ids)
+            except (TypeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                results[name] = {"pending": type(exc).__name__}
+                route["last_error"] = type(exc).__name__
+
+        if need_fanout:
+            messages2 = self.oms("show")["messages"]
+            max_seq_2 = max((m["seq"] for m in messages2), default=max_seq_1)
+            fields = ("id", "seq", "sender", "recipient", "message_kind", "text")
+            meta = self._member_meta()
+            fanout = {}
+            for name, route in self.routes.items():
+                if name not in results or "pending" in results[name]:
+                    continue
+                cursor = self.state["cursor"].get(name, 0)
+                addressed = [{field: m[field] for field in fields}
+                             for m in messages2 if name in m["pending_for"]]
+                new_inbox = {m["id"]: m for m in addressed if m["seq"] > cursor}
+                if not new_inbox:
+                    self.state["cursor"][name] = max(max_seq_2, cursor)
+                    continue
+                fanout[name] = (route, {"inbox": new_inbox, "keep": [m["id"] for m in addressed],
+                                        "meta": meta, "summary": True}, sorted(new_inbox))
+            if fanout:
+                with ThreadPoolExecutor(max(1, min(4, len(fanout)))) as pool:
+                    fjobs = {n: pool.submit(transport, self.project_id, self.folder, r, req)
+                             for n, (r, req, _ids) in fanout.items()}
+                    for name, job in fjobs.items():
+                        route, _req, new_ids = fanout[name]
+                        try:
+                            job.result()
+                            self.state["cursor"][name] = max(max_seq_2, self.state["cursor"].get(name, 0))
+                            results[name]["delivered"] += len(new_ids)
+                            delivered_map.setdefault(name, []).extend(new_ids)
+                        except (TypeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                            results[name] = {"pending": type(exc).__name__}
+                            route["last_error"] = type(exc).__name__
+
+        save(self.path, self.state)
+        if allow_wake:
+            pol = self.policy()
+            if pol["wake_enabled"]:
+                self._maybe_wake(delivered_map, pol)
+        if any("pending" in r for r in results.values()):
+            raise ValueError(json.dumps(results))
+        return results
+
+    def _maybe_wake(self, delivered_map, pol):
+        cooldown = pol["wake_cooldown_s"]
+        for name, mids in sorted(delivered_map.items()):
+            if not mids:
+                continue
+            route = self.routes.get(name)
+            if not route or route.get("host") == "local" or not route.get("terminal"):
+                continue
+            unwoken = [m for m in mids if not self._is_woken(name, m)]
+            if not unwoken:
+                continue
+            mid = unwoken[-1]
+            now = time.time()
+            if now - (route.get("last_wake_ts") or 0) < cooldown:
+                continue
+            # Persist per-target claim BEFORE invoking hc send.
+            self._record_wake(name, mid, now)
+            address = route["host"] + "/" + route["terminal"]
+            try:
+                invoke(["hc", "send", "--if", "idle", address, f"xmsg {self.project_id} {mid}"], limit=6)
+            except (TimeoutError, OSError, subprocess.SubprocessError):
+                pass
 
     def board(self):
         room = self.oms("show")
@@ -207,129 +457,239 @@ class Project:
                     "last_error": route.get("last_error"),
                     "pending_out": sum(name in m["pending_for"] for m in messages)}
                    for name, route in sorted(self.routes.items())]
-        return {"project": self.folder.name, "room": room["id"], "members": members,
-                "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
-                "pending": room["pending_count"], "messages": messages}
+        return {
+            "project": self.project_id, "room": room["id"], "status": self.status,
+            "repo": str(self.repo) if self.repo is not None else None,
+            "policy": self.policy(), "members": members,
+            "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
+            "pending": room["pending_count"], "messages": messages,
+        }
 
     def execute(self, args):
-        if args.command == "init-project":
-            return self.initialize(args.expect)
+        if args.command in ("init", "init-project"):
+            return self.initialize(args.expect, project_id=args.project)
         if not self.state:
             raise ValueError("initialize project first")
         if args.command == "register":
             return self.register(args.name, args.host, args.terminal)
+        if args.command == "config":
+            return self.configure(auto_sync=args.auto_sync, interval=args.interval,
+                                  wake=args.wake, cooldown=args.cooldown)
+        if args.command in ("pause", "resume", "archive"):
+            return self.set_status({"pause": "paused", "resume": "active", "archive": "archived"}[args.command])
         if args.command == "sync":
-            results = {}
-            messages = self.oms("show")["messages"]
-            with ThreadPoolExecutor(3) as pool:
-                jobs = {name: pool.submit(self.sync_one, name, route, messages)
-                        for name, route in self.routes.items()}
-                for name, job in jobs.items():
-                    try:
-                        results[name] = job.result()
-                    except (TypeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
-                        results[name] = {"pending": type(exc).__name__}
-                        self.routes[name]["last_error"] = type(exc).__name__
-            save(self.path, self.state)
-            if any("pending" in result for result in results.values()):
-                raise ValueError(json.dumps(results))
-            return results
+            return self.sync_all(allow_wake=False)
         if args.command == "board":
             return self.board()
         if args.command == "status":
             room = self.oms("show")
-            return {"project": args.project, "room": room["id"], "members": list(self.routes),
-                    "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
-                    "cursor": self.state["cursor"], "pending": room["pending_count"],
-                    "messages": len(room["messages"])}
+            return {
+                "project": self.project_id, "room": room["id"], "status": self.status,
+                "repo": str(self.repo) if self.repo is not None else None,
+                "policy": self.policy(), "members": list(self.routes),
+                "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
+                "cursor": self.state["cursor"], "pending": room["pending_count"],
+                "messages": len(room["messages"]),
+            }
         if args.command == "updates":
             return [m for m in self.oms("show")["messages"]
                     if "hub" in m["targets"] and "hub" not in m["received_by"]]
         if args.command == "ack":
+            self._require_writable()
             return self.oms("ack", "--participant", "hub", "--message", args.message)
-        kind = "handoff" if args.command == "handoff" else "note"
-        mid = self.post("hub", args.to, args.message_id, args.text, kind, args.wake)
-        return {"id": mid}
+        if args.command == "handoff":
+            text = format_handoff_text(args.text, task=args.task, ref=args.ref,
+                                       next_step=args.next, needs=args.needs)
+            return {"id": self.post("hub", args.to, args.message_id, text, "handoff", args.wake)}
+        return {"id": self.post("hub", args.to, args.message_id, args.text, "note", args.wake)}
 
 
-def check_state_parents(create):
-    # .local and state may be shared with other applications. Never chmod them.
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(Path.home(), flags)
+def _watch_targets(args):
+    if args.repo is not None or args.project is not None:
+        folder, repo = resolve_project_folder(args, create=False)
+        private(folder, create=False)
+        st = read(folder / "project.json", {})
+        if not st:
+            raise ValueError("initialize project first")
+        slug = st.get("project") or folder.name
+        if args.project and slug != args.project:
+            raise ValueError("project mismatch")
+        return [(slug, folder, repo, merge_policy(st.get("policy")))] if st.get("status", "active") == "active" else []
+
+    targets = []
+    base = args.root if args.root is not None else default_root()
+    for row in list_projects(args.root, include_archived=False):
+        if row["status"] != "active" or row.get("missing"):
+            continue
+        repo = Path(row["repo"]) if row["repo"] else None
+        folder = (repo / ".xmsg") if repo is not None else (base / row["project"])
+        try:
+            private(folder, create=False)
+            pol = merge_policy(read(folder / "project.json", {}).get("policy"))
+        except (OSError, ValueError):
+            continue
+        if pol["auto_sync"]:
+            targets.append((row["project"], folder, repo, pol))
+    return targets
+
+
+def run_watch(args):
+    next_due, stop = {}, False
+
+    def _handle_stop(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    prev_term, prev_int = signal.signal(signal.SIGTERM, _handle_stop), signal.signal(signal.SIGINT, _handle_stop)
     try:
-        for part in (".local", "state"):
-            if create:
+        while not stop:
+            now = time.monotonic()
+            cycle_results, soonest = {}, now + 5.0
+            for slug, folder, repo, pol in _watch_targets(args):
+                due = next_due.get(slug, 0.0)
+                if not args.once and now < due:
+                    soonest = min(soonest, due)
+                    continue
+                reset_deadline(22)
                 try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if create:
-                    raise
-                return
-            os.close(fd)
-            fd = child
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise ValueError("unsafe state parent")
+                    private(folder, create=False)
+                    fd = open_lock(folder / "lock", DEADLINE)
+                    try:
+                        proj = Project(folder, repo=repo)
+                        if proj.status == "active":
+                            cycle_results[slug] = proj.sync_all(allow_wake=True)
+                    finally:
+                        os.close(fd)
+                except (ValueError, OSError, KeyError, TimeoutError, subprocess.SubprocessError) as exc:
+                    cycle_results[slug] = {"error": str(exc)}
+                next_due[slug] = time.monotonic() + max(5, int(pol.get("sync_interval_s", 15)))
+                soonest = min(soonest, next_due[slug])
+            if args.once:
+                return {"results": cycle_results}
+            time.sleep(max(0.5, min(5.0, soonest - time.monotonic())))
+        return {"stopped": True}
     finally:
-        os.close(fd)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _add_common_flags(sub):
+    sub.add_argument("--root", default=argparse.SUPPRESS, type=Path)
+    sub.add_argument("--repo", default=argparse.SUPPRESS, type=Path)
+    sub.add_argument("--project", default=argparse.SUPPRESS, type=identifier)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default=DEFAULT_ROOT, type=Path)
-    parser.add_argument("--project", type=identifier)
+    parser.add_argument("--root", default=None, type=Path)
+    parser.add_argument("--repo", default=None, type=Path)
+    parser.add_argument("--project", default=None, type=identifier)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init-project").add_argument("--expect", nargs="+", type=identifier, required=True)
-    register = commands.add_parser("register")
-    register.add_argument("name", type=identifier)
-    register.add_argument("--host", type=identifier, required=True)
-    register.add_argument("--terminal")
-    for verb in ("send", "handoff"):
-        post = commands.add_parser(verb)
-        post.add_argument("--to", required=True, type=identifier)
-        post.add_argument("--text", required=True)
-        post.add_argument("--message-id", required=True, type=message_key)
-        post.add_argument("--wake", action="store_true")
-    for verb in ("sync", "updates", "status", "list-projects", "board"):
-        commands.add_parser(verb)
-    commands.add_parser("ack").add_argument("message")
+
+    for verb in ("init", "init-project"):
+        sub = commands.add_parser(verb)
+        _add_common_flags(sub)
+        sub.add_argument("--expect", nargs="+", type=identifier, required=True)
+
+    reg = commands.add_parser("register")
+    _add_common_flags(reg)
+    reg.add_argument("name", type=identifier)
+    reg.add_argument("--host", type=identifier, required=True)
+    reg.add_argument("--terminal")
+
+    cfg = commands.add_parser("config")
+    _add_common_flags(cfg)
+    cfg.add_argument("--auto-sync", choices=("on", "off"), default=None)
+    cfg.add_argument("--interval", type=int, default=None)
+    cfg.add_argument("--wake", choices=("on", "off"), default=None)
+    cfg.add_argument("--cooldown", type=int, default=None)
+
+    send = commands.add_parser("send")
+    _add_common_flags(send)
+    send.add_argument("--to", required=True, type=identifier)
+    send.add_argument("--text", required=True)
+    send.add_argument("--message-id", required=True, type=message_key)
+    send.add_argument("--wake", action="store_true")
+
+    handoff = commands.add_parser("handoff")
+    _add_common_flags(handoff)
+    handoff.add_argument("--to", required=True, type=identifier)
+    for opt in ("--text", "--task", "--ref", "--next", "--needs"):
+        handoff.add_argument(opt, default=None)
+    handoff.add_argument("--message-id", required=True, type=message_key)
+    handoff.add_argument("--wake", action="store_true")
+
+    lp = commands.add_parser("list-projects")
+    _add_common_flags(lp)
+    lp.add_argument("--include-archived", action="store_true")
+
+    watch = commands.add_parser("watch")
+    _add_common_flags(watch)
+    watch.add_argument("--once", action="store_true")
+
+    for verb in ("sync", "updates", "status", "board", "pause", "resume", "archive", "reattach", "prune"):
+        _add_common_flags(commands.add_parser(verb))
+
+    ack = commands.add_parser("ack")
+    _add_common_flags(ack)
+    ack.add_argument("message")
+
     args = parser.parse_args()
     os.umask(0o077)
-    if args.command != "list-projects" and args.project is None:
-        parser.error("a project is required")
-    create = args.command == "init-project"
-    if args.root.absolute() == DEFAULT_ROOT:
-        check_state_parents(create)
-    if args.root.is_symlink():
-        raise ValueError("linked state root")
+    reset_deadline(22)
+
+    if args.root is not None and args.repo is not None:
+        parser.error("cannot combine --root with --repo")
     if args.command == "list-projects":
-        if not args.root.exists():
-            print("[]")
-            return
-        private(args.root, create=False)
-        print(json.dumps(sorted(p.name for p in args.root.iterdir()
-                                if re.fullmatch("[a-z][a-z0-9_-]{0,47}", p.name)
-                                and not p.is_symlink() and p.is_dir()
-                                and not (p / "project.json").is_symlink()
-                                and (p / "project.json").is_file())))
+        print(json.dumps(list_projects(args.root, args.include_archived)))
         return
-    if not create and not (args.root / args.project).is_dir():
-        raise ValueError("initialize project first")
-    private(args.root, create=create)
-    folder = args.root / args.project
+    if args.command == "prune":
+        print(json.dumps(registry_prune(DEADLINE)))
+        return
+    if args.command == "watch":
+        print(json.dumps(run_watch(args)))
+        return
+    if args.command == "reattach":
+        if args.repo is None:
+            parser.error("reattach requires --repo")
+        repo = Path(os.path.realpath(args.repo))
+        if not repo.is_dir():
+            raise ValueError("repo directory not found")
+        guard_repo_xmsg(repo, invoke)
+        _folder, st = inspect_xmsg_repo(repo, expected_slug=args.project)
+        slug = identifier(st["project"])
+        registry_upsert(slug, str(repo), DEADLINE, replace=True)
+        print(json.dumps({"project": slug, "repo": str(repo), "status": st.get("status", "active")}))
+        return
+
+    create = args.command in ("init", "init-project")
+    if args.command == "init" and args.repo is None and args.root is None:
+        parser.error("init requires --repo (or --root for legacy mode)")
+    if create and args.project is None:
+        parser.error("a project is required")
+    if create and args.repo is not None:
+        repo = Path(os.path.realpath(args.repo))
+        if not repo.is_dir():
+            raise ValueError("repo directory not found")
+        guard_repo_xmsg(repo, invoke)
+        reg_projects = registry_read()["projects"]
+        if reg_projects.get(args.project) not in (None, str(repo)):
+            raise ValueError("project already registered to another repo")
+        if any(s != args.project and r == str(repo) for s, r in reg_projects.items()):
+            raise ValueError("repo already registered under another project")
+
+    folder, repo = resolve_project_folder(args, create=create)
     private(folder, create=create)
-    fd = os.open(folder / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = open_lock(folder / "lock", DEADLINE)
     try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
-            raise ValueError("unsafe project lock")
-        lock_exclusive(fd, DEADLINE)
-        print(json.dumps(Project(folder).execute(args)))
+        proj = Project(folder, repo=repo)
+        if not create and args.repo is not None and args.project is not None:
+            if proj.state and proj.project_id != args.project:
+                raise ValueError("project mismatch")
+        result = proj.execute(args)
+        if create and repo is not None:
+            registry_upsert(args.project, str(repo), DEADLINE, replace=False)
+        print(json.dumps(result))
     finally:
         os.close(fd)
 
@@ -338,6 +698,8 @@ if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError as error:
-        sys.exit(f"{error.cmd[0]} failed ({error.returncode})")
-    except (ValueError, OSError, KeyError) as error:
+        detail = getattr(error, "detail", "")
+        msg = f"{error.cmd[0]} failed ({error.returncode})"
+        sys.exit(f"{msg}: {detail}" if detail else msg)
+    except (ValueError, OSError, KeyError, TimeoutError) as error:
         sys.exit(str(error))

@@ -1,16 +1,21 @@
 #!/usr/bin/env node
-// Unified launcher for the per-project xmsg-board GPUI mod.
+// Unified launcher for the per-project xmsg-board v2 GPUI mod.
 // Shared byte-for-byte between vault/herdr/xmsg-board/open.mjs (dev/staging) and
 // oh-my-env/runtimes/herdr-app/lib/xmsg-board/open.mjs (installed runtime, bin/xmsg-board).
 //
 // Usage:
-//   xmsg-board [--root <dir>] [--project <id>] [--demo] [--dry-run]
-//   node xmsg-board/open.mjs [--root <dir>] [--project <id>] [--demo] [--allow-live] [--dry-run]
+//   xmsg-board [--repo <dir>] [--project <id>] [--root <dir>] [--demo] [--dry-run]
+//   node xmsg-board/open.mjs [--repo <dir>] [--project <id>] [--root <dir>] [--demo] [--allow-live] [--dry-run]
 //   node xmsg-board/open.mjs --uninstall [--allow-live]
+//
+// Modes:
+//   - --repo <dir>  : pin board to one <repo>/.xmsg/ project (strict; no fallback)
+//   - registry      : default (no --repo/--root/--demo); reads ~/.local/state/herdr-xmsg/registry.json via herdr-xmsg
+//   - --root <dir>  : legacy v1 state root mode
+//   - --demo        : isolated 2-project demo root in $TMPDIR
 //
 // Runtime mode (no sibling mod/ dir): requires a complete 3-file plain synced mods/xmsg-board
 // ({main,state}.js, mod.json) and NEVER writes inside mods/ or uninstalls.
-// Default root is ~/.local/state/herdr-xmsg; --demo seeds an isolated 2-project demo root in $TMPDIR.
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -179,8 +184,15 @@ export function seedDemoRoot({ bin = XMSG_BIN, baseTmp = tmpdir(), env = process
     {
       project: "alpha",
       member: "worker-a",
-      note: "Welcome to xmsg-board demo (project alpha). Switch projects or send a note below (wake OFF).",
-      handoff: "Handoff alpha: inspect viewer-cache metrics and report pass/fail.",
+      note: "Welcome to xmsg-board v2 demo (project alpha). Switch projects or send a note below (wake OFF).",
+      handoff: [
+        "task: Inspect viewer-cache metrics",
+        "ref: viewer/shared/viewer-fetch",
+        "next: worker-a",
+        "needs: Confirm pass/fail on cold cache",
+        "---",
+        "Demo structured handoff payload.",
+      ].join("\n"),
     },
     {
       project: "beta",
@@ -218,6 +230,7 @@ export function planOpen(
     args: argv,
     allowPositionals: false,
     options: {
+      repo: { type: "string" },
       root: { type: "string" },
       project: { type: "string" },
       demo: { type: "boolean", default: false },
@@ -232,6 +245,15 @@ export function planOpen(
 
   if (values["dry-run"] && values.uninstall) {
     throw new Error("Cannot combine --dry-run with --uninstall");
+  }
+  if (values.uninstall && (values.repo !== undefined || values.root !== undefined || values.demo || values.project !== undefined)) {
+    throw new Error("Cannot combine --uninstall with --repo, --root, --demo, or --project");
+  }
+  if (values.repo !== undefined && values.demo) {
+    throw new Error("Cannot combine --repo with --demo");
+  }
+  if (values.repo !== undefined && values.root !== undefined) {
+    throw new Error("Cannot combine --repo with --root");
   }
   if (values.demo && values.root !== undefined) {
     throw new Error("Cannot combine --demo with --root");
@@ -264,20 +286,32 @@ export function planOpen(
   if (values.project !== undefined && !isValidProjectId(values.project)) {
     throw new Error(`Invalid --project id: ${values.project}`);
   }
+  if (values.repo !== undefined && !values.repo.trim()) {
+    throw new Error("Invalid --repo directory: must be non-empty");
+  }
+  if (values.root !== undefined && !values.root.trim()) {
+    throw new Error("Invalid --root directory: must be non-empty");
+  }
 
   const demo = Boolean(values.demo);
-  const defaultRoot = join(userHome, ".local/state/herdr-xmsg");
-  const root = demo ? null : values.root ? resolve(values.root) : defaultRoot;
+  const repo = values.repo !== undefined ? resolve(values.repo) : null;
+  const root = values.root !== undefined ? resolve(values.root) : null;
+  const mode = repo ? "repo" : demo ? "demo" : root ? "root" : "registry";
   const project = values.project ?? (demo ? "alpha" : null);
+  const pinned = Boolean(repo) || Boolean(values.project);
+
   const props = {
     bin,
-    root: root ?? "<temp-demo-root>",
+    ...(repo ? { repo, pinned: true } : {}),
+    ...(mode === "demo" ? { root: "<temp-demo-root>", demo: true } : {}),
+    ...(mode === "root" ? { root } : {}),
     ...(project ? { project } : {}),
-    ...(demo ? { demo: true } : {}),
+    ...(pinned && !repo ? { pinned: true } : {}),
   };
 
   return {
     action: "open",
+    mode,
     installedMode,
     appHome: homeInfo.appHome,
     isLive: homeInfo.isLive,
@@ -285,8 +319,10 @@ export function planOpen(
     targetFile,
     bin,
     demo,
+    repo,
     root,
     project,
+    pinned,
     props,
     dryRun: Boolean(values["dry-run"]),
     commands: [
@@ -379,8 +415,10 @@ export function main(argv, env = process.env) {
   const root = plan.demo ? seedDemoRoot({ bin: plan.bin, env }).root : plan.root;
   const payload = {
     bin: plan.bin,
-    root,
+    ...(plan.repo ? { repo: plan.repo, pinned: true } : {}),
+    ...(root ? { root } : {}),
     ...(plan.project ? { project: plan.project } : {}),
+    ...(plan.pinned && !plan.repo ? { pinned: true } : {}),
     ...(plan.demo ? { demo: true } : {}),
     nonce: Date.now(),
   };
@@ -410,7 +448,17 @@ export function main(argv, env = process.env) {
     }
   }
 
-  const out = { ok: true, action: "open", mode, mod: MOD_NAME, root, demo: plan.demo, project: plan.project };
+  const out = {
+    ok: true,
+    action: "open",
+    mode,
+    targetMode: plan.mode,
+    mod: MOD_NAME,
+    repo: plan.repo,
+    root,
+    demo: plan.demo,
+    project: plan.project,
+  };
   console.log(JSON.stringify(out));
   return out;
 }

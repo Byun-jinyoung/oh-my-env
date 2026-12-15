@@ -1,36 +1,52 @@
 """Run with python3 -B -m unittest -v test_xmsg in this directory."""
-import json
-import fcntl
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
-import shutil
-import time
+import fcntl
+import io
+import json
 import os
 from pathlib import Path
+import runpy
+import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
-import runpy
 
-from mailbox_io import exchange, mailbox
+from mailbox_io import discover_box, exchange, format_handoff_text, mailbox
 
 CLI = Path(__file__).with_name("herdr-xmsg")
+PEER_CLI = Path(__file__).with_name("peer_cli.py")
 
 
 class ProjectTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        scratch = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.project = "alpha"
 
-    def cli(self, *args, error=None):
+    def cli(self, *args, error=None, env=None):
         result = subprocess.run([CLI, "--root", self.root, "--project", self.project, *args],
-                                text=True, capture_output=True, timeout=25)
+                                text=True, capture_output=True, timeout=25, env=env)
         if error is not None:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
             return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def run_cli(self, *args, home=None, error=None, cwd=None):
+        env = dict(os.environ)
+        if home is not None:
+            env["HOME"] = str(home)
+        result = subprocess.run([CLI, *args], text=True, capture_output=True,
+                                timeout=25, env=env, cwd=cwd)
+        if error is not None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return result.stderr
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -40,7 +56,7 @@ class ProjectTest(unittest.TestCase):
         env = dict(os.environ, HOME=str(home))
         hub, peer = home / "hub", home / "peer"
         hub.symlink_to(CLI.resolve())
-        peer.symlink_to(CLI.resolve().with_name("peer_cli.py"))
+        peer.symlink_to(PEER_CLI.resolve())
 
         def run(*args, fail=False):
             result = subprocess.run(args, cwd="/", env=env, capture_output=True, text=True, timeout=25)
@@ -58,14 +74,15 @@ class ProjectTest(unittest.TestCase):
         self.assertFalse(list(outside.iterdir()))
         (home / ".local").unlink()
         run(*init)
-        self.assertEqual(run(hub, "list-projects"), ["alpha"])
+        self.assertEqual(run(hub, "list-projects"),
+                         [{"project": "alpha", "repo": None, "status": "active"}])
         for folder in (root.parent.parent, root.parent, root, root / "alpha"):
             self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         for name in ("project.json", "lock"):
             self.assertEqual((root / "alpha" / name).stat().st_mode & 0o777, 0o600)
         key = "xmsg-" + "a" * 32
         with patch.object(Path, "home", return_value=home), mailbox("alpha", key) as directory:
-            exchange(directory, {"binding": {"project": "alpha"}})
+            exchange(directory, {"binding": {"project": "alpha", "room": "room-1", "sender": "peer"}})
         self.assertEqual(run(peer, "--project", "alpha", "--box", key, "inbox"), [])
 
     def test_isolation_and_replay(self):
@@ -118,14 +135,22 @@ class ProjectTest(unittest.TestCase):
         self.cli("sync")
         self.assertFalse(exchange(folder, {})["inbox"])
         board = self.cli("board")
-        self.assertEqual(set(board), {"project", "room", "members", "waiting", "pending", "messages"})
+        self.assertEqual(set(board),
+                         {"project", "room", "status", "repo", "policy",
+                          "members", "waiting", "pending", "messages"})
+        self.assertEqual(board["status"], "active")
+        self.assertIsNone(board["repo"])
+        self.assertEqual(board["policy"], {
+            "auto_sync": False, "sync_interval_s": 15,
+            "wake_enabled": False, "wake_cooldown_s": 60,
+        })
         self.assertEqual(set(board["members"][0]), {"name", "host", "terminal", "last_error", "pending_out"})
         self.assertEqual(set(board["messages"][0]),
                          {"seq", "id", "sender", "recipient", "kind", "ts", "text", "pending_for"})
         self.assertEqual([m["pending_for"] for m in board["messages"]], [["peer"], []])
         self.cli(*send, "late", "--wake", error="registered terminal")
 
-    def test_board_write_contract(self):
+    def test_board_write_contract_and_structured_handoff(self):
         self.cli("init-project", "--expect", "peer")
         self.cli("register", "peer", "--host", "local")
         key = "01234567-1234-4123-8123-abcdef012345"
@@ -136,9 +161,18 @@ class ProjectTest(unittest.TestCase):
         self.cli("send", *args, body, error="conflict")
         self.cli("handoff", *args, body + "!", error="invalid body")
         self.cli("handoff", *args, "changed", error="conflict")
+        # Structured handoff fields render canonical headers + optional body.
+        structured = self.cli(
+            "handoff", "--to", "peer", "--message-id", "h-struct",
+            "--task", "Run benchmark", "--ref", "commit abc123",
+            "--next", "Collect metrics", "--needs", "GPU slot",
+            "--text", "Extra context",
+        )
         board = self.cli("board")
+        expected_wire = "task: Run benchmark\nref: commit abc123\nnext: Collect metrics\nneeds: GPU slot\n---\nExtra context"
         self.assertEqual([(m["id"], m["kind"], m["text"]) for m in board["messages"]],
-                         [(first["id"], "handoff", body)])
+                         [(first["id"], "handoff", body), (structured["id"], "handoff", expected_wire)])
+        self.cli("handoff", "--to", "peer", "--message-id", "h-empty", error="invalid body")
         self.project = "unknown"
         self.cli("send", *args, "wrong", error="initialize project first")
 
@@ -171,6 +205,7 @@ time.sleep(60)
             executable.chmod(0o700)
 
         send = ("send", "--to", "peer", "--message-id", "stable", "--text", "retry")
+
         def stall(project, args):
             start = time.monotonic()
             result = subprocess.run([CLI, "--root", self.root, "--project", project, *args],
@@ -194,7 +229,7 @@ time.sleep(60)
             jobs.extend([pool.submit(stall, "transport", ("sync",)),
                          pool.submit(stall, "wake", (*send, "--wake")),
                          pool.submit(stall, "uncertain", send)])
-            self.assertIn("locked", self.cli("list-projects"))
+            self.assertIn("locked", [p["project"] for p in self.cli("list-projects")])
             times = [job.result() for job in jobs]
             print(f"lock max={max(times[:9]):.3f}s, hc exec={times[9]:.3f}s, "
                   f"hc send={times[10]:.3f}s, uncertain OMS={times[11]:.3f}s")
@@ -249,42 +284,301 @@ time.sleep(60)
             exchange(folder, {"inbox": {}})
         self.assertFalse(target.exists())
 
-    def test_peer_storage_and_cli(self):
+    def test_m2_repo_guards_registry_and_lifecycle(self):
+        home = (self.root / "home").resolve()
+        home.mkdir()
+        repo = (self.root / "myrepo").resolve()
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+
+        # Syncthing guard blocks if .stfolder exists without .xmsg in .stignore.
+        st_parent = (self.root / "synced").resolve()
+        st_repo = st_parent / "proj"
+        st_repo.mkdir(parents=True)
+        (st_parent / ".stfolder").mkdir()
+        self.run_cli("--repo", str(st_repo), "--project", "stproj", "init", "--expect", "w1",
+                     home=home, error="syncthing")
+        (st_parent / ".stignore").write_text(".git\n")
+        self.run_cli("--repo", str(st_repo), "--project", "stproj", "init", "--expect", "w1",
+                     home=home, error="syncthing")
+        (st_parent / ".stignore").write_text(".git\n.xmsg/\n")
+        self.run_cli("--repo", str(st_repo), "--project", "stproj", "init", "--expect", "w1", home=home)
+
+        # Git tracked .xmsg guard refuses init.
+        tracked_repo = (self.root / "tracked").resolve()
+        tracked_repo.mkdir()
+        subprocess.run(["git", "-C", str(tracked_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(tracked_repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(tracked_repo), "config", "user.name", "t"], check=True)
+        (tracked_repo / ".xmsg").mkdir()
+        (tracked_repo / ".xmsg" / "leak.txt").write_text("oops")
+        subprocess.run(["git", "-C", str(tracked_repo), "add", ".xmsg/leak.txt"], check=True)
+        self.run_cli("--repo", str(tracked_repo), "--project", "bad", "init", "--expect", "w1",
+                     home=home, error="tracked")
+
+        # Clean M2 init in git repo: creates <repo>/.xmsg/ (0700/0600), dedicated .oms/, info/exclude.
+        room = self.run_cli("--repo", str(repo), "--project", "proj-m2", "init", "--expect", "w1", home=home)
+        self.assertTrue(room.startswith("room-"))
+        self.assertEqual((repo / ".xmsg").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((repo / ".xmsg/project.json").stat().st_mode & 0o777, 0o600)
+        self.assertTrue((repo / ".xmsg/.oms").is_dir())
+        self.assertFalse((repo / ".oms").exists())
+        exclude_text = (repo / ".git/info/exclude").read_text()
+        self.assertIn("/.xmsg/", exclude_text.splitlines())
+
+        # Registry created with 0600 and canonical realpath.
+        reg_path = home / ".local/state/herdr-xmsg/registry.json"
+        self.assertEqual(reg_path.stat().st_mode & 0o777, 0o600)
+        reg = json.loads(reg_path.read_text())
+        self.assertEqual(reg["v"], 1)
+        self.assertEqual(reg["projects"]["proj-m2"], str(repo))
+
+        # Reject duplicate slug or duplicate repo.
+        other_repo = (self.root / "otherrepo").resolve()
+        other_repo.mkdir()
+        self.run_cli("--repo", str(other_repo), "--project", "proj-m2", "init", "--expect", "w1",
+                     home=home, error="already registered")
+        self.run_cli("--repo", str(repo), "--project", "proj-dup", "init", "--expect", "w1",
+                     home=home, error="already registered")
+
+        # --repo pin mode works WITHOUT --project or --root; registry mode works WITHOUT --repo or --root.
+        self.run_cli("--repo", str(repo), "register", "w1", "--host", "local", home=home)
+        b_repo = self.run_cli("--repo", str(repo), "board", home=home)
+        b_reg = self.run_cli("--project", "proj-m2", "board", home=home)
+        self.assertEqual(b_repo["project"], "proj-m2")
+        self.assertEqual(b_repo["repo"], str(repo))
+        self.assertEqual(b_repo["status"], "active")
+        self.assertEqual(b_repo, b_reg)
+        self.run_cli("--repo", str(repo), "--project", "wrong", "board", home=home, error="mismatch")
+
+        # Config + pause + resume + archive lifecycle.
+        cfg = self.run_cli("--project", "proj-m2", "config", "--auto-sync", "on",
+                           "--interval", "20", "--wake", "on", "--cooldown", "90", home=home)
+        self.assertEqual(cfg["policy"], {
+            "auto_sync": True, "sync_interval_s": 20,
+            "wake_enabled": True, "wake_cooldown_s": 90,
+        })
+        self.assertEqual(self.run_cli("--project", "proj-m2", "pause", home=home)["status"], "paused")
+        self.assertEqual(self.run_cli("--project", "proj-m2", "resume", home=home)["status"], "active")
+        self.assertEqual(self.run_cli("--project", "proj-m2", "archive", home=home)["status"], "archived")
+        self.run_cli("--project", "proj-m2", "send", "--to", "w1", "--message-id", "m1",
+                     "--text", "blocked", home=home, error="archived")
+        self.run_cli("--project", "proj-m2", "sync", home=home, error="archived")
+
+        # list-projects hides archived unless --include-archived.
+        active_list = self.run_cli("list-projects", home=home)
+        self.assertEqual([p["project"] for p in active_list], ["stproj"])
+        all_list = self.run_cli("list-projects", "--include-archived", home=home)
+        self.assertEqual({p["project"]: p["status"] for p in all_list},
+                         {"proj-m2": "archived", "stproj": "active"})
+
+        # Repo move -> missing status -> reattach -> prune (index only, keeps .xmsg).
+        moved = (self.root / "stproj-moved").resolve()
+        shutil.move(str(st_repo), str(moved))
+        missing_row = [p for p in self.run_cli("list-projects", home=home) if p["project"] == "stproj"][0]
+        self.assertEqual(missing_row["status"], "missing")
+        self.assertTrue(missing_row["missing"])
+        reattached = self.run_cli("reattach", "--repo", str(moved), home=home)
+        self.assertEqual(reattached, {"project": "stproj", "repo": str(moved), "status": "active"})
+        # Remove moved repo's dir from filesystem? Move to another path and prune stale entry without touching real .xmsg.
+        moved2 = (self.root / "stproj-elsewhere").resolve()
+        shutil.move(str(moved), str(moved2))
+        pruned = self.run_cli("prune", home=home)
+        self.assertEqual(pruned["pruned"], ["stproj"])
+        self.assertIn("proj-m2", pruned["kept"])
+        self.assertTrue((moved2 / ".xmsg/project.json").is_file())
+
+    def test_a1_remote_to_remote_and_bootstrap(self):
+        self.cli("init-project", "--expect", "peer-a", "peer-b")
+        ra = self.cli("register", "peer-a", "--host", "local")
+        rb = self.cli("register", "peer-b", "--host", "local")
+        # Initial sync provisions binding + meta.roster on both local boxes.
+        self.cli("sync")
+        box_a = self.root / "alpha" / ra["box"]
+        box_b = self.root / "alpha" / rb["box"]
+        state_a = exchange(box_a, {})
+        self.assertEqual(state_a["meta"]["roster"], ["peer-a", "peer-b"])
+
+        # Peer-a sends 1:1 to peer-b AND broadcast to all; single Hub sync commits + fans out!
+        binding_a = state_a["binding"]
+        exchange(box_a, {"outbox": {
+            "dm1": dict(binding_a, kind="note", to="peer-b", text="direct from a"),
+            "all1": dict(binding_a, kind="handoff", to="all", text="task: sync\n---\nfrom a to all"),
+        }})
+        res = self.cli("sync")
+        self.assertEqual(res["peer-a"]["pulled"], 2)
+        self.assertEqual(res["peer-b"]["delivered"], 2)
+        # Peer-a outbox cleared after OMS commit; peer-b inbox has both messages immediately!
+        self.assertEqual(exchange(box_a, {})["outbox"], {})
+        inbox_b = list(exchange(box_b, {})["inbox"].values())
+        self.assertEqual({m["text"] for m in inbox_b}, {"direct from a", "task: sync\n---\nfrom a to all"})
+        self.assertTrue(all(m["sender"] == "peer-a" for m in inbox_b))
+        # Hub updates includes the broadcast from peer-a, not the 1:1 DM to peer-b.
+        hub_updates = self.cli("updates")
+        self.assertEqual([m["text"] for m in hub_updates], ["task: sync\n---\nfrom a to all"])
+
+    def test_a2_watch_auto_sync_and_wake_cooldown(self):
+        home = (self.root / "whome").resolve()
+        home.mkdir()
+        r_active = (self.root / "w-active").resolve()
+        r_paused = (self.root / "w-paused").resolve()
+        r_off = (self.root / "w-off").resolve()
+        for d in (r_active, r_paused, r_off):
+            d.mkdir()
+
+        self.run_cli("--repo", str(r_active), "--project", "p-act", "init", "--expect", "w1", home=home)
+        self.run_cli("--project", "p-act", "register", "w1", "--host", "local", home=home)
+        self.run_cli("--project", "p-act", "config", "--auto-sync", "on", "--interval", "5", home=home)
+        self.run_cli("--project", "p-act", "send", "--to", "w1", "--message-id", "m1", "--text", "hi", home=home)
+
+        self.run_cli("--repo", str(r_paused), "--project", "p-pau", "init", "--expect", "w1", home=home)
+        self.run_cli("--project", "p-pau", "config", "--auto-sync", "on", home=home)
+        self.run_cli("--project", "p-pau", "pause", home=home)
+
+        self.run_cli("--repo", str(r_off), "--project", "p-off", "init", "--expect", "w1", home=home)
+
+        out = self.run_cli("watch", "--once", home=home)
+        self.assertEqual(list(out["results"]), ["p-act"])
+        self.assertEqual(out["results"]["p-act"]["w1"]["delivered"], 1)
+
+        # Unit test opt-in idle-only wake cooldown, multi-peer broadcast wake, legacy bare mid, and woken bound.
+        ns = runpy.run_path(str(CLI))
+        project = ns["Project"](r_active / ".xmsg", repo=r_active)
+        project.state["routes"]["remote1"] = {"host": "lcdd-server", "box": "xmsg-" + "b" * 32, "terminal": "t9"}
+        project.state["routes"]["remote2"] = {"host": "lcdd-local", "box": "xmsg-" + "c" * 32, "terminal": "t4"}
+        project.state["policy"] = {"auto_sync": True, "sync_interval_s": 5, "wake_enabled": True, "wake_cooldown_s": 60}
+        mock_invoke = unittest.mock.Mock()
+        with patch.dict(project._maybe_wake.__globals__, {"invoke": mock_invoke}):
+            # P1 regression: broadcast msg-1 to 2 peers wakes BOTH without peer-1 starving peer-2.
+            project._maybe_wake({"remote1": ["msg-1"], "remote2": ["msg-1"]}, project.policy())
+            self.assertEqual(mock_invoke.call_count, 2)
+            self.assertEqual([c.args[0] for c in mock_invoke.call_args_list], [
+                ["hc", "send", "--if", "idle", "lcdd-server/t9", "xmsg p-act msg-1"],
+                ["hc", "send", "--if", "idle", "lcdd-local/t4", "xmsg p-act msg-1"],
+            ])
+            saved = json.loads((r_active / ".xmsg/project.json").read_text())
+            self.assertIn("remote1:msg-1", saved["woken"])
+            self.assertIn("remote2:msg-1", saved["woken"])
+            self.assertIn("last_wake_ts", saved["routes"]["remote1"])
+            self.assertIn("last_wake_ts", saved["routes"]["remote2"])
+            # Repeating same msg-1 suppresses both; new msg-2 within cooldown is suppressed.
+            project._maybe_wake({"remote1": ["msg-1", "msg-2"], "remote2": ["msg-1"]}, project.policy())
+            self.assertEqual(mock_invoke.call_count, 2)
+            # After cooldown expires on remote1 only, remote1 wakes for msg-2 while remote2 stays quiet.
+            project.routes["remote1"]["last_wake_ts"] -= 61
+            project._maybe_wake({"remote1": ["msg-2"], "remote2": ["msg-2"]}, project.policy())
+            self.assertEqual(mock_invoke.call_count, 3)
+            self.assertEqual(mock_invoke.call_args.args[0],
+                             ["hc", "send", "--if", "idle", "lcdd-server/t9", "xmsg p-act msg-2"])
+            # Legacy bare mid compatibility: existing bare mid in woken is still respected.
+            project.state["woken"].append("legacy-mid")
+            project.routes["remote1"]["last_wake_ts"] -= 61
+            project._maybe_wake({"remote1": ["legacy-mid"]}, project.policy())
+            self.assertEqual(mock_invoke.call_count, 3)
+            # Bounded woken list: stays <= MAX_WOKEN (512).
+            project.state["woken"] = [f"remote1:old-{i}" for i in range(600)]
+            project.routes["remote1"]["last_wake_ts"] -= 61
+            project._maybe_wake({"remote1": ["msg-bound"]}, project.policy())
+            self.assertEqual(len(project.state["woken"]), ns["MAX_WOKEN"])
+            self.assertEqual(project.state["woken"][-1], "remote1:msg-bound")
+
+        # Defensive history(): leave for absent participant and null audience do not crash.
+        fake_turns = [
+            {"seq": 1, "ts": "2026-12-15T00:00:00Z", "text": "", "room_event": {"kind": "leave", "participant": "ghost"}},
+            {"seq": 2, "ts": "2026-12-15T00:00:01Z", "text": "ok",
+             "room_event": {"kind": "message", "id": "m-null-aud", "sender": "hub", "recipient": "w1",
+                            "message_kind": "note", "audience": None}},
+        ]
+        project.state["view"] = {"joined": ["hub", "w1"], "messages": {}, "offset": 0}
+        with patch.object(project, "_read_room_turns", return_value=fake_turns):
+            hist = project.history()
+            self.assertEqual(hist["messages"][0]["targets"], ["w1"])
+
+    def test_peer_storage_cli_and_bootstrap(self):
         from peer_cli import main
-        import contextlib
-        import io
 
         key = "xmsg-" + "a" * 32
         binding = {"project": "alpha", "room": "room-a", "sender": "member"}
 
         def peer(*args):
-            argv = ["peer_cli.py", "--project", "alpha", "--box", key, *args]
+            argv = ["peer_cli.py", *args]
             with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()) as out:
                 main()
             return json.loads(out.getvalue())
 
         with patch.object(Path, "home", return_value=self.root.resolve()):
+            # Fail closed on 0 mailboxes.
+            with self.assertRaisesRegex(ValueError, "no mailbox"):
+                discover_box("alpha")
+
             with mailbox("alpha", key) as directory:
-                exchange(directory, {"binding": binding, "inbox": {"abc": {"seq": 1}}})
+                exchange(directory, {
+                    "binding": binding,
+                    "meta": {"roster": ["member", "peer2"], "status": "active"},
+                    "inbox": {"abc": {"seq": 1, "id": "abc", "text": "hello"}},
+                })
                 fcntl.flock(directory, fcntl.LOCK_EX)
                 with self.assertRaisesRegex(TimeoutError, "lock deadline"):
-                    peer("inbox")
-            self.assertEqual(peer("inbox"), [{"seq": 1}])
+                    peer("--project", "alpha", "--box", key, "inbox")
+
+            # One-shot bootstrap auto-resolves sole box and supports flags after subcommand.
+            boot = peer("bootstrap", "--project", "alpha")
+            self.assertEqual(boot, {
+                "project": "alpha",
+                "box": key,
+                "room": "room-a",
+                "self": "member",
+                "roster": ["member", "peer2"],
+                "inbox": [{"seq": 1, "id": "abc", "text": "hello"}],
+                "outbox_pending": 0,
+            })
+
+            # Updating mutable meta does not break immutable binding.
+            with mailbox("alpha", key, False) as directory:
+                exchange(directory, {"binding": binding, "meta": {"roster": ["member", "peer2", "peer3"], "status": "active"}})
+            self.assertEqual(peer("bootstrap", "--project", "alpha")["roster"], ["member", "peer2", "peer3"])
+
+            self.assertEqual(peer("--project", "alpha", "--box", key, "inbox"),
+                             [{"seq": 1, "id": "abc", "text": "hello"}])
             with self.assertRaises(ValueError):
-                peer("ack", "other")
-            peer("ack", "abc")
+                peer("--project", "alpha", "--box", key, "ack", "other")
+            peer("--project", "alpha", "--box", key, "ack", "abc")
+
             mid = "12345678-abcd-4000-8000-123456789abc"
             for value in (mid.upper(), mid):
-                peer("reply", "--message-id", value, "--text", "done")
+                peer("--project", "alpha", "--box", key, "reply", "--message-id", value, "--text", "done")
             with self.assertRaises(ValueError):
-                peer("reply", "--message-id", mid[:-1], "--text", "done")
-            peer("handoff", "--message-id", "r2", "--text", "handoff")
+                peer("--project", "alpha", "--box", key, "reply", "--message-id", mid[:-1], "--text", "done")
+            peer("--project", "alpha", "--box", key, "send", "--to", "peer2", "--message-id", "s1", "--text", "dm")
+            peer("--project", "alpha", "--box", key, "handoff", "--to", "all", "--message-id", "r2",
+                 "--task", "step1", "--next", "step2")
+            with self.assertRaises(ValueError):
+                peer("--project", "alpha", "--box", key, "send", "--to", "member", "--message-id", "self1", "--text", "no")
+
             with mailbox("alpha", key, False) as directory:
                 queued = exchange(directory, {})["outbox"]
-                self.assertEqual(set(queued), {"ack.abc", mid, "r2"})
+                self.assertEqual(set(queued), {"ack.abc", mid, "s1", "r2"})
+                self.assertEqual(queued[mid]["to"], "hub")
+                self.assertEqual(queued["s1"]["to"], "peer2")
+                self.assertEqual(queued["r2"]["to"], "all")
+                self.assertEqual(queued["r2"]["text"], "task: step1\nnext: step2")
                 self.assertTrue(all(event["sender"] == "member" for event in queued.values()))
+
+            # Multiple boxes fail closed on auto-discover without --box.
+            key2 = "xmsg-" + "b" * 32
+            with mailbox("alpha", key2):
+                pass
+            with self.assertRaisesRegex(ValueError, "multiple mailboxes"):
+                discover_box("alpha")
+
             projects = Path.home() / ".cache/herdr-xmsg/projects"
             self.assertEqual((projects / "alpha" / key).stat().st_mode & 0o777, 0o700)
             (projects / "beta").symlink_to(projects / "alpha")
             with self.assertRaises(OSError), mailbox("beta", key):
                 self.fail("symlink accepted")
+
+
+if __name__ == "__main__":
+    unittest.main()

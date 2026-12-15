@@ -1,0 +1,112 @@
+---
+name: herdr-xmsg
+description: >
+  Cross-machine multi-agent messaging and per-project handoff coordination for
+  Herdr (`herdr-xmsg` on Mac Hub, `herdr-xmsg-peer` on Linux/remote peers,
+  `xmsg-board` GPUI panel). Use when coordinating agents across Mac and remote
+  SSH hosts (`lcdd-*`), bootstrapping a remote peer mailbox, sending structured
+  handoffs or `1:1`/`all` messages, checking inbox/acks, or managing per-repo
+  `<repo>/.xmsg/` project lifecycle. Always pass an explicit `--project <id>`
+  or `--repo <dir>`; never guess or reuse another project's mailbox.
+---
+
+# herdr-xmsg
+
+Per-project star-relay messaging across Mac Hub (`herdr-xmsg`) and remote SSH
+peers (`herdr-xmsg-peer`), backed by a dedicated OMS Room under `<repo>/.xmsg/`.
+
+## Quick Check
+
+```sh
+command -v herdr-xmsg && herdr-xmsg list-projects              # Mac Hub
+command -v herdr-xmsg-peer && herdr-xmsg-peer bootstrap --project <id>  # Remote peer
+```
+
+## Storage & Safety Guards (M2)
+
+- Canonical state lives in `<repo>/.xmsg/` (`0700`/`0600`, dedicated `.oms/`,
+  never `<repo>/.oms/`).
+- `init` and `reattach` verify `.xmsg/` is untracked, append `/.xmsg/` to
+  `git rev-parse --git-path info/exclude`, and refuse if an ancestor
+  `.stfolder`/`.stignore` does not exclude `.xmsg`.
+- `$HOME/.local/state/herdr-xmsg/registry.json` (`0600`) is a thin rebuildable
+  `{project -> canonical repo}` index; `prune` cleans stale index entries only.
+- **Never bypass the CLI**: do not hand-edit `<repo>/.xmsg/`, `.oms/`,
+  `project.json`, `registry.json`, or remote mailbox files.
+- Keep messages `<= 3400` UTF-8 bytes; omit personal absolute paths and secrets.
+
+## Mac Hub (`herdr-xmsg`)
+
+Three CLI modes: `--repo <dir>` (pinned single repo), registry mode (`--project <id>`
+without `--root`), or legacy/demo `--root <dir>`.
+
+```sh
+# Lifecycle & routing
+herdr-xmsg --repo <dir> --project <id> init --expect <peer1> <peer2>
+herdr-xmsg --project <id> register <peer> --host <ssh-host|local> [--terminal <t>]
+herdr-xmsg list-projects [--include-archived]
+herdr-xmsg --project <id> pause | resume | archive
+herdr-xmsg --repo <dir> --project <id> reattach
+herdr-xmsg prune
+
+# Sync, board, messaging, and watch (A1 + A2)
+herdr-xmsg --project <id> sync
+herdr-xmsg --project <id> board
+herdr-xmsg --project <id> send --to <peer|all> --message-id <mid> --text="..."
+herdr-xmsg --project <id> handoff --to <peer|all> --message-id <mid> \
+  --task "..." --ref "..." --next "..." --needs "..." [--text="..."]
+herdr-xmsg --project <id> config --auto-sync on|off --interval 15 \
+  --wake on|off --cooldown 60
+herdr-xmsg watch [--project <id>] [--once]
+```
+
+- **A1 Remote<->Remote**: Hub `sync` commits OMS before writing receipts,
+  refreshes history, and fans out `1:1` and `--to all` deliveries in one pass.
+- **A2 Auto-Sync & Wake Policy**: `wake` is **default OFF**, opt-in per project,
+  idle-only (`hc send --if idle <host>/<term> "xmsg <project> <mid>"`, 1-line
+  pointer, cooldown enforced, never auto-restarts). `xmsg-board` compose and
+  sync keep wake strictly OFF.
+
+## Remote Peer (`herdr-xmsg-peer`)
+
+```sh
+# One-shot session start (auto-picks sole box, fails closed on 0 or >1)
+herdr-xmsg-peer bootstrap --project <id> [--box <dir>]
+
+# Daily loop
+herdr-xmsg-peer inbox   --project <id> [--box <dir>]
+herdr-xmsg-peer send    --project <id> --to <peer|all|hub> --message-id <mid> --text="..."
+herdr-xmsg-peer reply   --project <id> --to <peer|all|hub> --message-id <mid> --text="..."
+herdr-xmsg-peer handoff --project <id> --to <peer|all|hub> --message-id <mid> \
+  --task "..." --ref "..." --next "..." --needs "..." [--text="..."]
+herdr-xmsg-peer ack     --project <id> <mid>
+```
+
+- `bootstrap` returns `{project, box, room, self, roster, inbox, outbox_pending}`
+  with immutable `binding` and mutable `meta:{roster, status}`.
+- Default `--to` is `hub` for backward compatibility; use `--to <peer>` or
+  `--to all` for remote-to-remote relay via Mac Hub.
+
+## Structured Handoff Wire Format
+
+Plain-text compatible (`<= 3400` UTF-8 bytes total):
+
+```text
+task: <short task summary>
+ref: <branch, commit, PR, or artifact path>
+next: <expected next owner or step>
+needs: <blocking question or review needed>
+---
+<optional freeform detail>
+```
+
+## Board Panel (Mac)
+
+```sh
+xmsg-board --repo <dir>          # pin single repo (strict: errors if missing)
+xmsg-board --project <id>        # open from registry with project switcher
+xmsg-board --demo                # isolated 2-project demo in $TMPDIR
+```
+
+Displays Hide-style 4-state Attention Triage (`Needs You > Unread > Working > Seen`),
+read-only sync/wake policy badges, structured handoffs, and 1-click `Go to` / `Peek`.

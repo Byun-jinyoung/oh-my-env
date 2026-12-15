@@ -18,22 +18,33 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN_LINK = path.resolve(HERE, "../../bin/xmsg-board");
 
-test("installed-mode planOpen defaults root to ~/.local/state/herdr-xmsg, resolves lib/xmsg/herdr-xmsg, and guards flags", () => {
+test("installed-mode planOpen defaults to registry mode, supports --repo pin, resolves lib/xmsg/herdr-xmsg, and guards flags", () => {
   const fakeHome = path.join(os.tmpdir(), "fake-home-rt-xmsg");
   const plan = planOpen(["--dry-run"], { env: {}, userHome: fakeHome });
   assert.equal(plan.installedMode, true);
+  assert.equal(plan.mode, "registry");
   assert.equal(plan.demo, false);
   assert.equal(plan.appHome, path.join(fakeHome, ".config/herdr-app"));
-  assert.equal(plan.root, path.join(fakeHome, ".local/state/herdr-xmsg"));
+  assert.equal(plan.root, null);
+  assert.equal(plan.repo, null);
   assert.match(plan.bin, /runtimes\/herdr-app\/lib\/xmsg\/herdr-xmsg$/);
 
+  const repoPlan = planOpen(["--repo", "/work/demo-repo", "--dry-run"], { env: {}, userHome: fakeHome });
+  assert.equal(repoPlan.mode, "repo");
+  assert.equal(repoPlan.repo, path.resolve("/work/demo-repo"));
+  assert.equal(repoPlan.pinned, true);
+  assert.equal(repoPlan.props.repo, path.resolve("/work/demo-repo"));
+
   const demoPlan = planOpen(["--demo", "--dry-run", "--allow-live"], { env: {}, userHome: fakeHome });
+  assert.equal(demoPlan.mode, "demo");
   assert.equal(demoPlan.demo, true);
   assert.equal(demoPlan.project, "alpha");
   assert.equal(demoPlan.props.demo, true);
 
   assert.throws(() => planOpen(["--uninstall"], { env: {}, userHome: fakeHome }), /setup\.sh sync/);
   assert.throws(() => planOpen(["--dry-run", "--uninstall"], { env: {}, userHome: fakeHome }), /Cannot combine --dry-run/);
+  assert.throws(() => planOpen(["--repo", "./r", "--demo"], { env: {}, userHome: fakeHome }), /Cannot combine --repo with --demo/);
+  assert.throws(() => planOpen(["--repo", "./r", "--root", "./s"], { env: {}, userHome: fakeHome }), /Cannot combine --repo with --root/);
   assert.throws(() => planOpen(["--demo", "--root", "./r"], { env: {}, userHome: fakeHome }), /Cannot combine --demo/);
 });
 
@@ -43,11 +54,9 @@ test("runtime open.mjs requires complete 3-file plain synced mod (never stages e
   const sentinelFile = path.join(sentinelDir, "keep.txt");
   fs.writeFileSync(sentinelFile, "precious");
   try {
-    // 1. Missing installed mod fails clearly without writing into mods/.
     assert.throws(() => main(["--root", scratch], { HERDR_APP_HOME: scratch }), /incomplete or not installed/);
     assert.equal(fs.existsSync(path.join(scratch, "mods")), false);
 
-    // 2. Incomplete mod (main.js only) fails even with --allow-live and never overwrites or creates mod.json.
     const modDir = path.join(scratch, "mods/xmsg-board");
     fs.mkdirSync(modDir, { recursive: true });
     fs.writeFileSync(path.join(modDir, "main.js"), "// custom");
@@ -55,11 +64,9 @@ test("runtime open.mjs requires complete 3-file plain synced mod (never stages e
     assert.equal(fs.readFileSync(path.join(modDir, "main.js"), "utf8"), "// custom");
     assert.equal(fs.existsSync(path.join(modDir, "mod.json")), false);
 
-    // 3. Complete 3-file plain synced mod passes assertCompleteInstalledMod.
     for (const f of ["state.js", "mod.json"]) fs.writeFileSync(path.join(modDir, f), "{}");
     assertCompleteInstalledMod(scratch);
 
-    // 4. Symlinked xmsg-board target parent refused before writeTargetJson.
     fs.symlinkSync(sentinelDir, path.join(scratch, "xmsg-board"));
     assert.throws(() => writeTargetJson(scratch, { root: "/example/root" }), /Refusing symlinked descendant/);
     assert.equal(fs.readFileSync(sentinelFile, "utf8"), "precious");
@@ -69,7 +76,7 @@ test("runtime open.mjs requires complete 3-file plain synced mod (never stages e
   }
 });
 
-test("bin/xmsg-board symlink runs cleanly from cwd=/ in --dry-run mode (0 GUI calls)", () => {
+test("bin/xmsg-board symlink runs cleanly from cwd=/ in --dry-run mode for --demo and --repo (0 GUI calls)", () => {
   const stdout = execFileSync(BIN_LINK, ["--demo", "--dry-run"], {
     cwd: "/",
     encoding: "utf8",
@@ -80,6 +87,15 @@ test("bin/xmsg-board symlink runs cleanly from cwd=/ in --dry-run mode (0 GUI ca
   assert.equal(parsed.installedMode, true);
   assert.equal(parsed.demo, true);
   assert.equal(parsed.project, "alpha");
+
+  const repoOut = execFileSync(BIN_LINK, ["--repo", "/tmp", "--dry-run"], {
+    cwd: "/",
+    encoding: "utf8",
+  });
+  const repoParsed = JSON.parse(repoOut);
+  assert.equal(repoParsed.ok, true);
+  assert.equal(repoParsed.mode, "repo");
+  assert.equal(repoParsed.pinned, true);
 });
 
 test("extractHerdrError & splitPaneWithRetry handle mod discovery race and preserve real errors", () => {
