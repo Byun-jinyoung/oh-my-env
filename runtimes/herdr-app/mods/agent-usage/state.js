@@ -16,7 +16,7 @@ export function formatResetCountdown(resetsMs, nowMs = Date.now()) {
   if (mins < 60) return `${mins}m`;
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
-  if (hrs < 24) return `${hrs}h${String(remMins).padStart(2, "0")}m`.replace(/00m$/, "00m");
+  if (hrs < 24) return remMins ? `${hrs}h${String(remMins).padStart(2, "0")}m` : `${hrs}h`;
   const days = Math.floor(hrs / 24);
   return `${days}d${hrs % 24}h`;
 }

@@ -225,3 +225,60 @@ test("buildAccountLaunchEnv & runLaunch isolate home env, scrub conflicting over
   assert.deepEqual(spawned.args, ["--version"]);
   assert.equal(spawned.env.CLAUDE_CONFIG_DIR, join(userHome, ".claude/accounts/alt"));
 });
+
+test("recentSessionFiles ignores symlinked year, month and day directories", (t) => {
+  const { root, userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const now = Date.parse("2026-12-16T05:00:00Z");
+  const line = JSON.stringify({
+    timestamp: "2026-12-16T04:55:00Z",
+    payload: { rate_limits: { primary: { used_percent: 50, window_minutes: 300, resets_at: now / 1000 + 3600 } } },
+  });
+  const outside = join(root, "outside");
+  mkdirSync(join(outside, "2026/12/16"), { recursive: true });
+  writeFileSync(join(outside, "2026/12/16/rollout-x.jsonl"), line + "\n");
+  const sessions = join(userHome, ".codex/accounts/alt/sessions");
+  const read = () => collectQuotas({ omsConfigDir, stateDir, userHome, now, runAgy: () => "{}" })
+    .seats.find((s) => s.key === "codex:alt").fiveHour;
+
+  for (const [link, target] of [["2026", "2026"], ["2026/12", "2026/12"], ["2026/12/16", "2026/12/16"]]) {
+    rmSync(sessions, { recursive: true, force: true });
+    mkdirSync(join(sessions, link, ".."), { recursive: true });
+    symlinkSync(join(outside, target), join(sessions, link));
+    assert.equal(read(), null, `followed symlinked ${link}`);
+  }
+  rmSync(sessions, { recursive: true, force: true });
+  mkdirSync(join(sessions, "2026/12/16"), { recursive: true });
+  writeFileSync(join(sessions, "2026/12/16/rollout-x.jsonl"), line + "\n");
+  assert.equal(read().pct, 50);
+});
+
+test("an unchanged quota record is not rewritten, including a fresh one from my-statusline", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const now = Date.parse("2026-12-16T05:00:00Z");
+  const file = join(stateDir, "quotas/claude-default.json");
+  mkdirSync(join(stateDir, "quotas"), { recursive: true, mode: 0o700 });
+  const tee = (pct) => JSON.stringify({
+    v: 1, provider: "claude", source: "claude-statusline", account: "default", at: now - 1000,
+    fiveHour: { pct, resets: now + 3600_000 },
+  }) + "\n";
+  const collect = () => collectQuotas({ omsConfigDir, stateDir, userHome, now, runAgy: () => "{}" });
+
+  writeFileSync(file, tee(34.4), { mode: 0o600 });
+  const inode = statSync(file).ino;
+  collect();
+  collect();
+  assert.equal(readFileSync(file, "utf8"), tee(34.4));
+  assert.equal(statSync(file).ino, inode);
+
+  // A newer reading from another source still replaces the record.
+  writeFileSync(join(userHome, ".claude/statusline_cache.json"), JSON.stringify({
+    cached_at: new Date(now).toISOString(),
+    five_hour: { utilization: 70, resets_at: new Date(now + 7200_000).toISOString() },
+  }));
+  collect();
+  const replaced = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(replaced.fiveHour.pct, 70);
+  const after = statSync(file).ino;
+  collect();
+  assert.equal(statSync(file).ino, after);
+});

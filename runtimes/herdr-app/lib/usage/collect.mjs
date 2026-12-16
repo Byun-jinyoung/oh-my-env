@@ -212,14 +212,15 @@ function findRateLimits(obj) {
 function recentSessionFiles(sessionsRoot) {
   if (!isDirNonEmpty(sessionsRoot)) return [];
   const files = [];
+  // Dirent types do not follow links, so a symlinked YYYY, MM or DD directory is skipped.
+  const subdirs = (dir, name) =>
+    readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && name.test(e.name)).map((e) => e.name).sort();
   try {
-    const years = readdirSync(sessionsRoot).filter((x) => /^\d{4}$/.test(x)).sort().slice(-2);
-    for (const y of years) {
+    for (const y of subdirs(sessionsRoot, /^\d{4}$/).slice(-2)) {
       const yDir = join(sessionsRoot, y);
-      const months = readdirSync(yDir).filter((x) => /^\d{2}$/.test(x)).sort().slice(-2);
-      for (const m of months) {
+      for (const m of subdirs(yDir, /^\d{2}$/).slice(-2)) {
         const mDir = join(yDir, m);
-        const days = readdirSync(mDir).filter((x) => /^\d{2}$/.test(x)).sort().slice(-3);
+        const days = subdirs(mDir, /^\d{2}$/).slice(-3);
         for (const d of days) {
           const dDir = join(mDir, d);
           for (const f of readdirSync(dDir)) {
@@ -376,6 +377,14 @@ function decorateSeat(seat, reading, now) {
   };
 }
 
+// True when the stored record already carries this reading (e.g. just written by my-statusline).
+function sameQuota(stored, reading) {
+  // `at` may be a fractional mtime, so both sides are rounded the same way.
+  if (stored?.v !== 1 || (reading.at !== null && parseEpochMs(stored.at) !== parseEpochMs(reading.at))) return false;
+  const key = (w) => (w ? `${clampPct(w.pct)}@${parseEpochMs(w.resets)}` : "");
+  return key(stored.fiveHour) === key(reading.fiveHour) && key(stored.week) === key(reading.week);
+}
+
 export function collectQuotas({
   userHome = homedir(),
   omsConfigDir,
@@ -398,8 +407,9 @@ export function collectQuotas({
           ? readCodexSeat(seat, now)
           : readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy });
 
-    if (writeQuotas && (reading.fiveHour || reading.week)) {
-      writePrivateJsonAtomic(quotasDir, `${seat.provider}-${seat.id}.json`, {
+    const quotaFile = `${seat.provider}-${seat.id}.json`;
+    if (writeQuotas && (reading.fiveHour || reading.week) && !sameQuota(readJson(join(quotasDir, quotaFile)), reading)) {
+      writePrivateJsonAtomic(quotasDir, quotaFile, {
         v: 1,
         provider: seat.provider,
         source: reading.source,

@@ -162,7 +162,7 @@ export async function startCdpEngine({
   function armIdle() {
     clearTimeout(idleTimer);
     if (!page || IDLE_SLEEP <= 0) return;
-    idleTimer = setTimeout(() => { sleepChrome("idle").catch(() => {}); }, IDLE_SLEEP);
+    idleTimer = setTimeout(() => { sleep().catch(() => {}); }, IDLE_SLEEP);
     idleTimer.unref?.();
   }
 
@@ -187,6 +187,9 @@ export async function startCdpEngine({
     const saved = await readIframeHash(closing);
     if (saved) sleepingHash = saved;
     page = null;
+    // Input aimed at the old document must not be replayed into the reloaded one.
+    inputs.length = 0;
+    pressed = held = false;
     clearTimeout(stillTimer);
     try { server?.close(); } catch {}
     server = null;
@@ -226,6 +229,8 @@ export async function startCdpEngine({
     if (!everConnected && !views.size) armGrace(INITIAL_GRACE);
     return (opening = opening.catch(() => {}).then(() => load(target, opts)));
   };
+  // Queued with loads, so a sleep never closes a page mid-launch or releases the slot a load just took.
+  const sleep = () => (opening = opening.catch(() => {}).then(sleepChrome));
   async function load(target, { isReload = false } = {}) {
     const asked = target.machine ? target.path : target.file;
     const ext = extname(asked).toLowerCase();
@@ -261,7 +266,10 @@ export async function startCdpEngine({
       await page.send("Page.navigate", { url: next.url });
     } else {
       await acquireChromeSlot({ appHome: HOME, subdir: cacheSubdir, port: listener.address()?.port ?? 0 });
-      await launch(next.url);
+      await launch(next.url).catch((e) => {
+        releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
+        throw e;
+      });
     }
     oldServer?.close();
     const state = await settled(page, next.url).catch((e) => {
@@ -304,6 +312,7 @@ export async function startCdpEngine({
     opened.exited.then(() => {
       if (page !== opened) return;
       page = null;
+      releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
       tell({ t: "state", note: note = "The browser stopped. Open the file again." });
     });
   }
@@ -334,6 +343,7 @@ export async function startCdpEngine({
     sending = true;
     while (inputs.length && page) {
       await sharpening;
+      if (!page || !inputs.length) break; // a sleep emptied the queue while we waited
       const { method, event } = inputs.shift();
       if (method === "Input.dispatchKeyEvent" || event.buttons || event.type === "mouseWheel") inputAt ??= performance.now();
       if (method === "Input.dispatchMouseEvent" && event.type === "mousePressed") held = true;
@@ -392,7 +402,7 @@ export async function startCdpEngine({
     },
     views(_m, socket) { socket.end(JSON.stringify({ ok: true, views: views.size }) + "\n"); },
     sleep(_m, socket) {
-      sleepChrome().then(
+      sleep().then(
         (r) => socket.end(JSON.stringify(r) + "\n"),
         (e) => socket.end(JSON.stringify({ ok: false, error: e.message }) + "\n"),
       );

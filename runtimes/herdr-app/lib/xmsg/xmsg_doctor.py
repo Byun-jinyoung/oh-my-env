@@ -557,6 +557,9 @@ def _collect_mem_report(targets, projects, *, local_only, invoke_fn, deadline):
                 lim = st.get("limits") if isinstance(st, dict) else None
                 if isinstance(lim, dict) and isinstance(lim.get("denied_hosts"), list):
                     denied.update(h for h in lim["denied_hosts"] if isinstance(h, str) and h)
+                if isinstance(lim, dict) and isinstance(lim.get("hosts"), dict):
+                    denied.update(h for h, rule in lim["hosts"].items()
+                                  if isinstance(rule, dict) and rule.get("enabled") is False)
             except (OSError, ValueError):
                 pass
 

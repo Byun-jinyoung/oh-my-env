@@ -393,7 +393,8 @@ class Project:
         receipts = set()
         posts = []
         rejected = set()
-        readonly = route.get("role") == "readonly"
+        # A host flipped to :ro also silences members that registered as writers before the change.
+        readonly = route.get("role") == "readonly" or not host_rule(self.limits(), route["host"])["allow_write"]
         for key, event in pending.items():
             if (event.get("sender") != name or event.get("room") != self.state["room"]
                     or event.get("project") != self.project_id):

@@ -43,7 +43,9 @@ without `--root`), or legacy/demo `--root <dir>`.
 ```sh
 # Lifecycle & routing
 herdr-xmsg --repo <dir> --project <id> init --expect <peer1> <peer2>
-herdr-xmsg --project <id> register <peer> --host <ssh-host|local> [--terminal <t>]
+herdr-xmsg --project <id> register <peer> --host <ssh-host|local> [--terminal <t>] \
+  [--role worker|reviewer|readonly] [--account <claude|codex|agy>:<id>]
+herdr-xmsg --project <id> unregister --name <peer>
 herdr-xmsg list-projects [--include-archived]
 herdr-xmsg --project <id> pause | resume | archive
 herdr-xmsg --repo <dir> --project <id> reattach
@@ -58,6 +60,12 @@ herdr-xmsg --project <id> handoff --to <peer|all> --message-id <mid> \
 herdr-xmsg --project <id> config --auto-sync on|off --interval 15 \
   --wake on|off --cooldown 60
 herdr-xmsg watch [--project <id>] [--once]
+
+# Capacity, permissions, and hygiene
+herdr-xmsg --project <id> config --max-members <n> --host-cap <host>:<n>[:rw|ro] \
+  --deny-host <host> --allow-host <host> --strict-hosts on|off
+herdr-xmsg --project <id> compact [--max-messages 500]
+herdr-xmsg doctor [--project <id>] [--local-only] [--mem] [--json]
 ```
 
 - **A1 Remote<->Remote**: Hub `sync` commits OMS before writing receipts,
@@ -66,6 +74,23 @@ herdr-xmsg watch [--project <id>] [--once]
   idle-only (`hc send --if idle <host>/<term> "xmsg <project> <mid>"`, 1-line
   pointer, cooldown enforced, never auto-restarts). `xmsg-board` compose and
   sync keep wake strictly OFF.
+
+### Host limits, roles, and retention
+
+- Defaults: 8 members, 2 per host (4 for `local`), `lcdd-master` denied,
+  `strict_hosts` off. An unknown key or bad type in `limits` fails closed.
+- Denied or disabled hosts (and unlisted ones under `--strict-hosts on`) are
+  never registered, synced, or woken, and `doctor` does not probe their routes.
+  `sync` exits non-zero while such a route remains.
+- `readonly` members, and every member on an `:ro` host, receive and ack but
+  cannot write: queued writes stay in their outbox and `sync` exits non-zero
+  until `unregister` (or, for an `:ro` host, until it is `:rw` again).
+- Role or account changes need `unregister` then `register` (new mailbox).
+  `unregister` leaves the old mailbox on disk; its unsent events are not read.
+- `compact` keeps every unacked message plus the newest settled ones; a mailbox
+  is capped at 512 KiB.
+- `doctor` reports over-capacity, denied, and read-only violations; `--mem` adds
+  local viewer/cache and remote host memory use.
 
 ## Remote Peer (`herdr-xmsg-peer`)
 

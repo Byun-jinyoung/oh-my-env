@@ -339,3 +339,100 @@ test("S2.1 idle sleep/wake RPC & unauthenticated socket handshake timeout preser
   const hash = (await sAsk({ t: "eval", js: "new URL(document.querySelector('iframe').src).hash" })).value;
   assert.equal(hash, "#2");
 });
+
+// Isolated engine plus a launcher `ask` and a view client, for the sleep/slot regressions below.
+async function isolatedEngine(t, extraEnv = {}) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-html-slot-"));
+  const infoPath = join(dir, "viewer-cache/html/engine.json");
+  const proc = spawn(process.execPath, [here("engine.mjs")], {
+    env: { ...process.env, HERDR_APP_HOME: dir, VIEWER_IDLE_SLEEP_MS: "0", ...extraEnv },
+    stdio: "inherit",
+  });
+  t.after(async () => {
+    if (proc.exitCode === null) {
+      proc.kill();
+      await new Promise((ok) => proc.once("exit", ok));
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await until(() => existsSync(infoPath), "isolated engine.json");
+  const creds = JSON.parse(readFileSync(infoPath, "utf8"));
+  const connect = (role) => {
+    const messages = [], s = net.connect(creds.port, "127.0.0.1");
+    let rest = "";
+    s.setEncoding("utf8").on("error", () => {}).on("data", (d) => {
+      const l = (rest + d).split("\n");
+      rest = l.pop();
+      messages.push(...l.filter(Boolean).map((x) => JSON.parse(x)));
+    });
+    const send = (m) => s.write(JSON.stringify(m) + "\n");
+    send({ t: "hello", role, token: creds.token });
+    t.after(() => s.destroy());
+    return { messages, send, closed: new Promise((ok) => s.on("close", ok)) };
+  };
+  const ask = async (m) => { const c = connect("launcher"); c.send(m); await c.closed; return c.messages[0]; };
+  const slot = () => {
+    const file = join(dir, "viewer-cache/chrome-slots.json");
+    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).slots.html : undefined;
+  };
+  return { dir, ask, connect, slot };
+}
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("a sleep RPC arriving mid-launch waits for the load, and a dead or failed Chrome frees its slot", async (t) => {
+  const engine = await isolatedEngine(t);
+  const deck = join(engine.dir, "deck.html");
+  writeFileSync(deck, DECK_HTML(1));
+  const opening = engine.ask({ t: "open", file: deck, watch: false, assets: false });
+  await pause(60);
+  const slept = await engine.ask({ t: "sleep" });
+  assert.equal((await opening).ok, true);
+  assert.equal(slept.hadChrome, true, "sleep ran before the Chrome it was meant to stop existed");
+  const asleep = await engine.ask({ t: "stats" });
+  assert.equal(asleep.chromePid, null);
+  assert.equal(engine.slot(), undefined);
+
+  assert.equal((await engine.ask({ t: "open", file: deck, watch: false, assets: false })).ok, true);
+  assert.ok(engine.slot(), "running Chrome holds a slot");
+  process.kill((await engine.ask({ t: "stats" })).chromePid, "SIGKILL");
+  await until(async () => (await engine.ask({ t: "stats" })).chromePid === null, "engine notices Chrome exit");
+  await until(() => engine.slot() === undefined, "slot released after Chrome exit", 3000);
+
+  const broken = await isolatedEngine(t, { VIEWER_CHROME: "/usr/bin/false" });
+  const failed = await broken.ask({ t: "open", file: deck, watch: false, assets: false });
+  assert.equal(failed.ok, false);
+  assert.equal(broken.slot(), undefined, "failed launch kept its slot");
+});
+
+test("inputs still queued when Chrome sleeps are not replayed into the woken page", async (t) => {
+  const engine = await isolatedEngine(t);
+  const deck = join(engine.dir, "slow.html");
+  // Every ArrowRight blocks the renderer, so later key events are still queued in the engine at sleep time.
+  writeFileSync(deck, `<!doctype html><body><script>
+    let n = Number(location.hash.slice(1)) || 1;
+    location.hash = "#" + n;
+    addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight") return;
+      for (const end = Date.now() + 700; Date.now() < end; );
+      location.hash = "#" + (++n);
+    });
+  </script></body>`);
+  const view = engine.connect("view");
+  assert.equal((await engine.ask({ t: "open", file: deck, watch: false, assets: false })).ok, true);
+  // The iframe src only carries the live #hash after a reload, so reload before reading it.
+  const reloadedHash = async () => {
+    const seq = (await engine.ask({ t: "stats" })).reloadSeq;
+    view.send({ t: "reload" });
+    await until(() => view.messages.findLast((m) => m.t === "meta" && m.reloadSeq > seq), "reload meta", 8000);
+    return (await engine.ask({ t: "eval", js: "new URL(document.querySelector('iframe').src).hash" })).value;
+  };
+  for (let i = 0; i < 4; i++) view.send({ t: "nav", dir: "next" });
+  await pause(150);
+  assert.equal((await engine.ask({ t: "sleep" })).hadChrome, true);
+  const woken = await reloadedHash();
+  view.send({ t: "key", type: "keyDown", key: "a", keyChar: "a" });
+  view.send({ t: "key", type: "keyUp", key: "a" });
+  await pause(3000);
+  assert.equal(await reloadedHash(), woken, "pre-sleep arrow keys reached the reloaded page");
+});

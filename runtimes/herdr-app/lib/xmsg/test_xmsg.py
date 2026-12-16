@@ -1116,5 +1116,40 @@ time.sleep(60)
         self.assertEqual(boards["two"]["limits"]["denied_hosts"], ["lcdd-master"])
         self.assertNotIn("limits", json.loads((repos["two"] / ".xmsg/project.json").read_text()))
 
+    def test_s32_host_flipped_to_readonly_blocks_existing_worker_writes(self):
+        self.cli("init-project", "--expect", "w1")
+        route = self.cli("register", "w1", "--host", "local")
+        box = self.root / "alpha" / route["box"]
+        self.cli("sync")
+        self.cli("config", "--host-cap", "local:4:ro")
+        exchange(box, {"outbox": {"n1": dict(exchange(box, {})["binding"], kind="note", to="hub", text="late write")}})
+        self.cli("sync", error="1 outbox write(s) rejected")
+        self.assertEqual(self.cli("status")["messages"], 0)
+        self.assertEqual(list(exchange(box, {})["outbox"]), ["n1"])
+        # Restoring write access delivers the held event.
+        self.cli("config", "--host-cap", "local:4:rw")
+        self.cli("sync")
+        self.assertEqual(self.cli("status")["messages"], 1)
+
+    def test_s34_doctor_mem_skips_disabled_hosts(self):
+        from types import SimpleNamespace
+        from xmsg_doctor import run_doctor
+
+        self.cli("init-project", "--expect", "w1")
+        self._edit_state(lambda st: st.update(limits={"hosts": {"lcdd-server": {"enabled": False}}}))
+        probed = []
+
+        def fake_invoke(cmd, limit=None):
+            if cmd[:2] == ["hc", "exec"]:
+                probed.append(cmd[cmd.index("--on") + 1])
+                return b"1 1 0.1 v24.1.0 1\n"
+            return b""
+
+        args = SimpleNamespace(repo=None, project="alpha", root=self.root, local_only=False, mem=True)
+        with patch.dict(os.environ, {"HOME": str(self.root.resolve()), "HERDR_XMSG_MEM_HOSTS": ""}):
+            report, _code = run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
+        self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local"])
+        self.assertIn("lcdd-server", report["mem"]["skipped_hosts"])
+
 if __name__ == "__main__":
     unittest.main()

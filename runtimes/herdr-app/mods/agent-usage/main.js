@@ -268,7 +268,9 @@ export default class AgentUsage extends View {
       window()?.visible !== false &&
       now - Math.max(this.lastPollAt, snap?.at ?? 0) >= POLL_MS
     ) {
-      this.refresh(cx, false);
+      // Never notify inside render; stamping lastPollAt keeps later renders from queueing more.
+      this.lastPollAt = now;
+      cx.spawn((cx) => this.refresh(cx, false));
     }
     return this.role === "side" ? this.renderSidebar(cx, t, snap, now) : this.renderDialog(cx, t, snap, now);
   }
