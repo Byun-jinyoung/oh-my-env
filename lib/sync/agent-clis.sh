@@ -231,12 +231,15 @@ install_herdr_files() {
   local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view herdr-xmsg-peer)
   local -a dirs=("$HOME/.local" "$bin") files=()
   if command -v herdr-app >/dev/null 2>&1; then
-    commands+=(herdr-keep-missing viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board)
+    commands+=(herdr-keep-missing viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board herdr-usage)
     dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-3d"
-           "$app/mods/viewer-html" "$app/mods/xmsg-board" "$app/layouts")
+           "$app/mods/viewer-html" "$app/mods/xmsg-board" "$app/mods/agent-usage" "$app/mods/go-to" "$app/layouts")
     files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json}
             mods/viewer-3d/{main.js,link.js,mod.json} mods/viewer-html/{main.js,link.js,mod.json}
-            mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json} layouts/my-layout.json)
+            mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json}
+            mods/agent-usage/{main.js,state.js,mod.json}
+            mods/go-to/{alias.js,attention.js,fieldkeys.js,main.js,mod.json,preview.js,rows.js,LICENSE,NOTICE}
+            layouts/my-layout.json)
   fi
   for dst in "${dirs[@]}"; do
     if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -d "$dst" ]; }; then
@@ -278,6 +281,71 @@ install_herdr_files() {
   done
 }
 
+# Idempotently merge Stage 1 Herdr keybindings (cmd-g -> go-to, cmd-shift-u -> agent-usage,
+# mod:go-to > Input up/down) into keys.json while preserving existing bindings (e.g. cmd-p -> picker).
+merge_herdr_keys() {
+  local target="$1"
+  python3 - "$target" <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+if target.is_symlink() or (target.exists() and not target.is_file()):
+    sys.exit(f"    [FAIL] unsafe symlink or non-file keys.json: {target}")
+try:
+    text = target.read_text(encoding="utf-8") if target.exists() else ""
+    data = json.loads(text) if text.strip() else {}
+except Exception as exc:
+    sys.exit(f"    [FAIL] unreadable keys.json ({target}): {exc}")
+if not isinstance(data, dict):
+    sys.exit(f"    [FAIL] {target} is not a JSON object")
+
+desired = {
+    "global": {
+        "cmd-g": "mod.open:go-to",
+        "cmd-shift-u": "mod.open:agent-usage",
+    },
+    "mod:go-to > Input": {
+        "up": "go-to.up",
+        "down": "go-to.down",
+    },
+}
+
+changed = False
+for section, bindings in desired.items():
+    cur = data.get(section)
+    if cur is None:
+        cur = {}
+        data[section] = cur
+        changed = True
+    elif not isinstance(cur, dict):
+        sys.exit(f"    [FAIL] {target} section {section!r} is not a JSON object")
+    for k, v in bindings.items():
+        if cur.get(k) != v:
+            cur[k] = v
+            changed = True
+
+if not changed:
+    print(f"    [OK] {target} herdr-app keys already current")
+    sys.exit(0)
+
+target.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+print(f"    [OK] merged herdr-app keys into {target}")
+PY
+}
+
 sync_herdr_app() {
   # herdr-app (Mac GUI + `hc` on every machine) status helpers from runtimes/herdr-app:
   #   bin         -> ~/.local/bin links (repo stays the single source)
@@ -290,6 +358,12 @@ sync_herdr_app() {
     log_and_print "    [FAIL] herdr-app command/mod/layout install"
     ERRORS=$((ERRORS+1))
     return 0
+  fi
+  if command -v herdr-app >/dev/null 2>&1; then
+    if ! merge_herdr_keys "$app_dir/keys.json"; then
+      log_and_print "    [FAIL] herdr-app keys.json merge"
+      ERRORS=$((ERRORS+1))
+    fi
   fi
 
   if [ -d "$HOME/.gemini" ]; then

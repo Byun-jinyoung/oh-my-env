@@ -23,13 +23,19 @@
  *   { "type": "command", "command": "node $HOME/.claude/hud/my-statusline.mjs" }
  */
 
-import { readFileSync, openSync, readSync, closeSync } from "node:fs";
+import { readFileSync, openSync, readSync, closeSync, mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { execSync, spawn } from "node:child_process";
 
 const HOME = homedir();
-const CACHE_FILE = join(HOME, ".claude", "statusline_cache.json");
+const canonical = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+const DEFAULT_CLAUDE_DIR = resolve(join(HOME, ".claude"));
+const CLAUDE_DIR = resolve(process.env.CLAUDE_CONFIG_DIR?.trim() || DEFAULT_CLAUDE_DIR);
+const IS_DEFAULT_HOME = canonical(CLAUDE_DIR) === canonical(DEFAULT_CLAUDE_DIR);
+const CACHE_FILE = join(CLAUDE_DIR, "statusline_cache.json");
+const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 // --- Colors (Catppuccin-ish, matching the prior HUD palette) ---
 const rgb = (r, g, b) => `\x1b[38;2;${r};${g};${b}m`;
@@ -134,9 +140,83 @@ function bar(pct, n) {
   return "[" + "█".repeat(filled) + "░".repeat(n - filled) + "]";
 }
 
+function toEpochMs(v) {
+  if (v == null) return null;
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? (v < 1e12 ? Math.round(v * 1000) : Math.round(v)) : null;
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function resolveAccountId(claudeDir) {
+  const envAcc = process.env.HERDR_USAGE_ACCOUNT?.trim().replace(/^claude:/i, "").toLowerCase();
+  if (envAcc && ACCOUNT_ID_RE.test(envAcc)) return envAcc;
+  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+  const cfgRoot = xdg && isAbsolute(xdg) ? xdg : join(HOME, ".config");
+  const want = canonical(claudeDir);
+  for (const [rel, pick] of [
+    ["oh-my-setting/provider-accounts.claude.json", (d) => d?.accounts],
+    ["oh-my-setting/provider-accounts.json", (d) => d?.providers?.claude?.accounts],
+  ]) {
+    try {
+      const list = pick(JSON.parse(readFileSync(join(cfgRoot, rel), "utf8")));
+      if (Array.isArray(list)) {
+        for (const row of list) {
+          if (typeof row?.id === "string" && typeof row?.home === "string" && ACCOUNT_ID_RE.test(row.id) && canonical(row.home) === want) {
+            return row.id;
+          }
+        }
+      }
+    } catch {}
+  }
+  if (IS_DEFAULT_HOME) return "default";
+  const base = basename(claudeDir).toLowerCase();
+  return ACCOUNT_ID_RE.test(base) ? base : "custom";
+}
+
+function normWindow(w) {
+  const pct = w?.used_percentage;
+  if (typeof pct !== "number" || !Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+  return { pct: Math.round(pct * 100) / 100, resets: toEpochMs(w.resets_at) };
+}
+
+function teeQuotaSnapshot(rateLimits, account) {
+  if (!rateLimits || typeof rateLimits !== "object") return;
+  const fiveHour = normWindow(rateLimits.five_hour);
+  const week = normWindow(rateLimits.seven_day);
+  if (!fiveHour && !week) return;
+  const stateDir = process.env.HERDR_USAGE_STATE_DIR?.trim();
+  const quotasDir = stateDir && isAbsolute(stateDir)
+    ? join(stateDir, "quotas")
+    : join(HOME, ".local", "state", "herdr-usage", "quotas");
+  const target = join(quotasDir, `claude-${account}.json`);
+  const tmp = join(quotasDir, `.claude-${account}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  const doc = {
+    v: 1,
+    provider: "claude",
+    source: "claude-statusline",
+    account,
+    at: Date.now(),
+    ...(fiveHour && { fiveHour }),
+    ...(week && { week }),
+  };
+  try {
+    mkdirSync(quotasDir, { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, JSON.stringify(doc) + "\n", { flag: "wx", mode: 0o600 });
+    renameSync(tmp, target);
+  } catch {
+    try { unlinkSync(tmp); } catch {}
+  }
+}
+
 function resetTxt(resetsAt) {
-  if (!resetsAt) return "";
-  const secs = Math.floor((new Date(resetsAt).getTime() - Date.now()) / 1000);
+  const ms = toEpochMs(resetsAt);
+  if (!ms) return "";
+  const secs = Math.floor((ms - Date.now()) / 1000);
   if (secs < 60) return ""; // expired / stale source — omit instead of "(0m)"
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
@@ -150,7 +230,7 @@ function resetTxt(resetsAt) {
 // fetched. Pick whichever resets furthest in the future so the freshest snapshot
 // (percentage + countdown) wins. Missing resets_at sorts oldest.
 function pickWindow(a, b) {
-  const t = (w) => (w && w.resets_at ? new Date(w.resets_at).getTime() : 0);
+  const t = (w) => toEpochMs(w?.resets_at) ?? 0;
   if (!a) return b;
   if (!b) return a;
   return t(a) >= t(b) ? a : b;
@@ -182,6 +262,7 @@ function main() {
 
   // Rate limits: take the freshest of {payload, cc-alchemy cache} per window
   // (payload resets_at can be stale on long sessions; cache is freshly fetched).
+  teeQuotaSnapshot(data.rate_limits, resolveAccountId(CLAUDE_DIR));
   const cache = readCache();
   const five = pickWindow(data.rate_limits?.five_hour, cache.five_hour);
   const week = pickWindow(data.rate_limits?.seven_day, cache.seven_day);
@@ -207,7 +288,7 @@ function main() {
   }
 
   console.log(line1.join(SEP) + "\n" + line2.join(SEP));
-  refreshCache();
+  if (IS_DEFAULT_HOME) refreshCache();
 }
 
 main();

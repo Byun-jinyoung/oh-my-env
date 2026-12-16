@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Agent Usage",
+  "overlay": {
+    "kind": "dialog",
+    "width": 640
+  },
+  "palette": [
+    {
+      "title": "Agent Usage",
+      "command": "mod.open",
+      "args": {
+        "name": "agent-usage"
+      },
+      "group": "Usage",
+      "words": "quota limits usage accounts claude codex antigravity agy"
+    }
+  ]
+}

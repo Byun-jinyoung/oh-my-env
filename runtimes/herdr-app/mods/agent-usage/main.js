@@ -1,0 +1,275 @@
+// Lean 5-seat Agent Usage mod for Herdr (sidebar 3-row glance + Cmd+Shift+U 640px dialog).
+// Leak-free: checking() guard, close() lifecycle flag, single-flight, and visible-only 120s poll.
+
+import { View, div } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { checking, closeOverlay, exec, home, layout, props, run, setShared, shared, theme, window } from "herdr";
+import {
+  EXEC_TIMEOUT_MS,
+  POLL_MS,
+  buildDialogRows,
+  buildSidebarRows,
+  parseUsageSnapshot,
+  resolveUsageBin,
+} from "./state.js";
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+const isNarrowSidebar = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+
+function riskColor(t, level) {
+  if (level === "critical") return t.blocked;
+  if (level === "warn") return t.working;
+  return t.done;
+}
+
+export default class AgentUsage extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.role = p.role === "side" ? "side" : "dialog";
+    this.overlay = p.overlay ?? null;
+    this.closed = false;
+    this.inFlight = false;
+    this.error = null;
+    this.lastPollAt = 0;
+
+    if (checking()) return;
+
+    const existing = shared("usage.snapshot");
+    if (!existing || (this.role === "dialog" && Date.now() - (existing.at ?? 0) > 60_000)) {
+      this.refresh(cx, false);
+    }
+    cx.timer.every(POLL_MS, (cx) => {
+      if (this.closed || window()?.visible === false) return;
+      this.refresh(cx, false);
+    });
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  async refresh(cx, force = false) {
+    if (this.closed || this.inFlight) return;
+    this.inFlight = true;
+    this.lastPollAt = Date.now();
+    cx?.notify();
+    try {
+      const bin = resolveUsageBin(home(), shared("usage.bin"));
+      const args = force ? ["--refresh"] : [];
+      const res = await exec(bin, args, { timeout: EXEC_TIMEOUT_MS });
+      if (this.closed) return;
+      if (res.code !== 0) {
+        throw new Error((res.stderr || res.stdout || `herdr-usage exited ${res.code}`).trim());
+      }
+      const snap = parseUsageSnapshot(res.stdout);
+      this.error = null;
+      setShared("usage.snapshot", snap);
+    } catch (e) {
+      if (!this.closed) this.error = String(e?.message ?? e).slice(0, 140);
+    } finally {
+      this.inFlight = false;
+      if (!this.closed) cx?.notify();
+    }
+  }
+
+  renderSidebar(cx, t, snap, now) {
+    const rows = buildSidebarRows(snap, now);
+    const narrow = isNarrowSidebar();
+    if (narrow) {
+      return v_flex()
+        .id("usage-side-rail")
+        .size_full()
+        .px(4)
+        .py(4)
+        .gap(2)
+        .justify_center()
+        .bg(t.chrome)
+        .border_b(1)
+        .border_color(t.border)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => run("mod.open", { name: "agent-usage" }))
+        .children(
+          rows.map((r) =>
+            div()
+              .text_size(10)
+              .text_center()
+              .truncate()
+              .text_color(r.pct != null ? riskColor(t, r.level) : t.dim)
+              .child(r.railText),
+          ),
+        );
+    }
+
+    return v_flex()
+      .id("usage-side-box")
+      .size_full()
+      .px(10)
+      .py(5)
+      .gap(3)
+      .justify_center()
+      .bg(t.chrome)
+      .border_b(1)
+      .border_color(t.border)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => run("mod.open", { name: "agent-usage" }))
+      .children(
+        rows.map((r) =>
+          h_flex()
+            .id(`usage-row-${r.id}`)
+            .h(19)
+            .gap(6)
+            .items_center()
+            .child(div().size(6).rounded(3).flex_none().bg(r.pct != null ? riskColor(t, r.level) : t.dim))
+            .child(div().w(44).flex_none().text_size(11).font_semibold().text_color(t.foreground).child(r.label))
+            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(r.summary))
+            .when(Boolean(r.reset), (el) =>
+              el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(r.reset)),
+            ),
+        ),
+      );
+  }
+
+  renderDialog(cx, t, snap, now) {
+    const rows = buildDialogRows(snap, now);
+    const ageSec = snap?.at ? Math.max(0, Math.floor((now - snap.at) / 1000)) : null;
+    const ageLabel = ageSec == null ? "never" : ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m ago`;
+
+    return v_flex()
+      .id("usage-dialog")
+      .w_full()
+      .p(16)
+      .gap(12)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(10)
+          .child(div().text_size(15).font_semibold().child("Agent Quota & Multi-Account Status"))
+          .child(div().flex_1())
+          .child(div().text_size(11.5).text_color(t.dim).child(this.inFlight ? "Refreshing…" : `Updated ${ageLabel}`))
+          .child(
+            div()
+              .id("usage-refresh-btn")
+              .px(9)
+              .py(4)
+              .rounded(6)
+              .bg(t.raised)
+              .text_size(12)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.refresh(cx, true))
+              .child("↻ Refresh"),
+          )
+          .when(Boolean(this.overlay), (el) =>
+            el.child(
+              div()
+                .id("usage-close-btn")
+                .px(8)
+                .py(4)
+                .rounded(6)
+                .text_size(12)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => closeOverlay(this.overlay))
+                .child("✕"),
+            ),
+          ),
+      )
+      .when(Boolean(this.error), (el) =>
+        el.child(div().px(10).py(6).rounded(6).bg(t.surface).text_size(11.5).text_color(t.blocked).child(this.error)),
+      )
+      .child(
+        h_flex()
+          .px(10)
+          .text_size(11)
+          .text_color(t.dim)
+          .child(div().flex_1().child("Account / Bucket"))
+          .child(div().w(120).child("5-Hour"))
+          .child(div().w(120).child("Weekly"))
+          .child(div().w(96).text_right().child("State")),
+      )
+      .children(
+        rows.map((r) => {
+          const badge =
+            r.status === "login-pending"
+              ? "login-pending"
+              : r.status === "unavailable"
+                ? "unavailable"
+                : r.stale
+                  ? "stale *"
+                  : "ready";
+          const badgeColor =
+            r.status === "login-pending"
+              ? t.working
+              : r.status === "unavailable"
+                ? t.dim
+                : riskColor(t, r.level);
+          return v_flex()
+            .id(`dialog-row-${r.key}`)
+            .px(10)
+            .py(8)
+            .gap(5)
+            .rounded(8)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .items_center()
+                .gap(8)
+                .child(div().flex_1().text_size(12.5).font_semibold().child(r.title))
+                .child(div().w(120).text_size(12).text_color(t.muted).child(r.fiveHourText))
+                .child(div().w(120).text_size(12).text_color(t.muted).child(r.weekText))
+                .child(div().w(96).text_size(11.5).text_right().text_color(badgeColor).child(badge)),
+            )
+            .when(r.status === "ready", (el) =>
+              el.child(
+                div()
+                  .w_full()
+                  .h(4)
+                  .rounded(2)
+                  .bg(t.border)
+                  .child(
+                    div()
+                      .h(4)
+                      .rounded(2)
+                      .w_relative(Math.max(0.02, Math.min(1, r.barPct / 100)))
+                      .bg(riskColor(t, r.level)),
+                  ),
+              ),
+            )
+            .when(Boolean(r.hint), (el) =>
+              el.child(div().text_size(11).text_color(t.dim).child(`One-time login: ${r.hint}`)),
+            );
+        }),
+      );
+  }
+
+  render(cx) {
+    const t = theme();
+    const now = Date.now();
+    const snap = shared("usage.snapshot") ?? null;
+    if (
+      !checking() &&
+      !this.closed &&
+      !this.inFlight &&
+      window()?.visible !== false &&
+      now - Math.max(this.lastPollAt, snap?.at ?? 0) >= POLL_MS
+    ) {
+      this.refresh(cx, false);
+    }
+    return this.role === "side" ? this.renderSidebar(cx, t, snap, now) : this.renderDialog(cx, t, snap, now);
+  }
+}

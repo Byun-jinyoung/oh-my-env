@@ -1,0 +1,513 @@
+#!/usr/bin/env node
+// Lean 5-seat multi-account quota collector & isolated account launcher for Herdr + OMS 0.7.0.
+// Supports Claude x2 (`CLAUDE_CONFIG_DIR`), Codex x2 (`CODEX_HOME`), and AGY x1 (`agy usage --json`),
+// writing standard `~/.local/state/herdr-usage/quotas/<provider>-<id>.json` (`v: 1`) files.
+
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const VALID_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const STALE_MS = 600_000;
+const AGY_CACHE_MS = 120_000;
+const TAIL_BYTES = 512 * 1024;
+
+const CLAUDE_SCRUB = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+];
+const CODEX_SCRUB = ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL"];
+
+const clampPct = (n) => Math.max(0, Math.min(100, Math.round(Number(n))));
+const readJson = (p) => {
+  try {
+    const st = lstatSync(p);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return JSON.parse(readFileSync(p, "utf8"));
+  } catch {
+    return null;
+  }
+};
+
+function ensurePrivateDir(dir) {
+  const parts = [];
+  let cur = dir;
+  while (!existsSync(cur)) {
+    parts.unshift(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const stCur = lstatSync(cur);
+  if (stCur.isSymbolicLink() || !stCur.isDirectory()) throw new Error(`Refusing symlink or non-directory: ${cur}`);
+  for (const p of parts) {
+    mkdirSync(p, { mode: 0o700 });
+  }
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`Refusing symlinked directory: ${dir}`);
+}
+
+function writePrivateJsonAtomic(dir, filename, obj) {
+  ensurePrivateDir(dir);
+  const target = join(dir, filename);
+  try {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink()) throw new Error(`Refusing symlinked quota file: ${target}`);
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+  const tmp = join(dir, `.${filename}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmp, JSON.stringify(obj) + "\n", { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, target);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+function parseEpochMs(val) {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+  }
+  if (typeof val === "string" && val.trim()) {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+    const t = Date.parse(val);
+    if (Number.isFinite(t) && t > 0) return t;
+  }
+  return null;
+}
+
+function validWindow(pctRaw, resetsRaw, now) {
+  const pct = Number(pctRaw);
+  const resets = parseEpochMs(resetsRaw);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100 || !resets || resets <= now) return null;
+  return { pct: clampPct(pct), resets };
+}
+
+function pickWindow(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return a.resets >= b.resets ? a : b;
+}
+
+export function discoverAccounts({
+  userHome = homedir(),
+  omsConfigDir = join(
+    process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME)
+      ? process.env.XDG_CONFIG_HOME
+      : join(userHome, ".config"),
+    "oh-my-setting",
+  ),
+} = {}) {
+  const shared = readJson(join(omsConfigDir, "provider-accounts.json"));
+  const claudeOnly = readJson(join(omsConfigDir, "provider-accounts.claude.json"));
+  const out = [];
+
+  for (const [provider, defRel] of [
+    ["claude", ".claude"],
+    ["codex", ".codex"],
+  ]) {
+    const defHome = join(userHome, defRel);
+    let rows = shared?.providers?.[provider]?.accounts;
+    if (!Array.isArray(rows) || !rows.length) {
+      if (provider === "claude" && Array.isArray(claudeOnly?.accounts) && claudeOnly.accounts.length) {
+        rows = [{ id: "default", home: defHome }, ...claudeOnly.accounts];
+      } else {
+        rows = [{ id: "default", home: defHome }];
+      }
+    }
+    const seen = new Set();
+    for (const r of rows) {
+      if (typeof r?.id === "string" && VALID_ID.test(r.id) && typeof r?.home === "string" && isAbsolute(r.home) && !seen.has(r.id)) {
+        seen.add(r.id);
+        out.push({ provider, id: r.id, home: r.home });
+      }
+    }
+  }
+  out.push({ provider: "agy", id: "default", home: join(userHome, ".gemini") });
+  return out;
+}
+
+function isDirNonEmpty(p) {
+  try {
+    const st = lstatSync(p);
+    return st.isDirectory() && !st.isSymbolicLink() && readdirSync(p).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isRegFile(p) {
+  try {
+    const st = lstatSync(p);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function readClaudeSeat(seat, stateDir, now) {
+  const qDoc = readJson(join(stateDir, "quotas", `claude-${seat.id}.json`));
+  const sDoc = readJson(join(seat.home, "statusline_cache.json"));
+  const uDoc = readJson(join(seat.home, "statusline/.usage-cache.json"));
+
+  const q5 = qDoc?.fiveHour ? validWindow(qDoc.fiveHour.pct, qDoc.fiveHour.resets, now) : null;
+  const qw = qDoc?.week ? validWindow(qDoc.week.pct, qDoc.week.resets, now) : null;
+  const s5 = validWindow(sDoc?.five_hour?.used_percentage ?? sDoc?.five_hour?.utilization, sDoc?.five_hour?.resets_at, now);
+  const sw = validWindow(sDoc?.seven_day?.used_percentage ?? sDoc?.seven_day?.utilization, sDoc?.seven_day?.resets_at, now);
+  const u5 = validWindow(uDoc?.fiveHour, uDoc?.fiveHourResets, now);
+  const uw = validWindow(uDoc?.sevenDay, uDoc?.sevenDayResets, now);
+
+  const fiveHour = pickWindow(pickWindow(q5, s5), u5);
+  const week = pickWindow(pickWindow(qw, sw), uw);
+  const timestamps = [
+    parseEpochMs(qDoc?.at),
+    parseEpochMs(sDoc?.cached_at),
+    isRegFile(join(seat.home, "statusline_cache.json")) ? statSync(join(seat.home, "statusline_cache.json")).mtimeMs : null,
+  ].filter(Boolean);
+  const at = timestamps.length ? Math.max(...timestamps) : null;
+  const loggedIn =
+    Boolean(fiveHour || week || at) ||
+    isDirNonEmpty(join(seat.home, "projects")) ||
+    isRegFile(join(seat.home, ".credentials.json")) ||
+    isRegFile(join(seat.home, ".claude.json"));
+
+  return { status: loggedIn ? "ready" : "login-pending", source: "statusline", at, fiveHour, week };
+}
+
+function findRateLimits(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  if (obj.rate_limits && typeof obj.rate_limits === "object") return obj.rate_limits;
+  if (obj.payload && typeof obj.payload === "object") return findRateLimits(obj.payload);
+  return null;
+}
+
+function recentSessionFiles(sessionsRoot) {
+  if (!isDirNonEmpty(sessionsRoot)) return [];
+  const files = [];
+  try {
+    const years = readdirSync(sessionsRoot).filter((x) => /^\d{4}$/.test(x)).sort().slice(-2);
+    for (const y of years) {
+      const yDir = join(sessionsRoot, y);
+      const months = readdirSync(yDir).filter((x) => /^\d{2}$/.test(x)).sort().slice(-2);
+      for (const m of months) {
+        const mDir = join(yDir, m);
+        const days = readdirSync(mDir).filter((x) => /^\d{2}$/.test(x)).sort().slice(-3);
+        for (const d of days) {
+          const dDir = join(mDir, d);
+          for (const f of readdirSync(dDir)) {
+            if (!f.endsWith(".jsonl")) continue;
+            const full = join(dDir, f);
+            try {
+              const st = lstatSync(full);
+              if (st.isFile() && !st.isSymbolicLink()) files.push({ full, mtimeMs: st.mtimeMs, size: st.size });
+            } catch {}
+          }
+        }
+      }
+    }
+  } catch {}
+  return files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 6);
+}
+
+function readCodexSeat(seat, now) {
+  const sessionsRoot = join(seat.home, "sessions");
+  const files = recentSessionFiles(sessionsRoot);
+  const loggedIn = isRegFile(join(seat.home, "auth.json")) || files.length > 0;
+  let fiveHour = null;
+  let week = null;
+  let at = null;
+
+  for (const { full, mtimeMs, size } of files) {
+    let fd;
+    try {
+      fd = openSync(full, "r");
+      const len = Math.min(size, TAIL_BYTES);
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, Math.max(0, size - len));
+      const lines = buf.toString("utf8").trim().split("\n");
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line.includes('"rate_limits"')) continue;
+        let parsed;
+        try { parsed = JSON.parse(line); } catch { continue; }
+        const rl = findRateLimits(parsed);
+        if (!rl) continue;
+        for (const [slotName, win] of [
+          ["primary", rl.primary],
+          ["secondary", rl.secondary],
+        ]) {
+          if (!win || typeof win !== "object") continue;
+          const w = validWindow(win.used_percent, win.resets_at, now);
+          if (!w) continue;
+          const mins = Number(win.window_minutes);
+          if (mins >= 1440 || (!Number.isFinite(mins) && slotName === "secondary")) week = pickWindow(week, w);
+          else fiveHour = pickWindow(fiveHour, w);
+        }
+        at = parseEpochMs(parsed.timestamp) ?? Math.round(mtimeMs);
+        break;
+      }
+    } catch {} finally {
+      if (fd !== undefined) try { closeSync(fd); } catch {}
+    }
+    if (fiveHour || week || at) break;
+  }
+
+  return { status: loggedIn ? "ready" : "login-pending", source: "session-log", at, fiveHour, week };
+}
+
+function defaultRunAgy() {
+  return execFileSync("agy", ["usage", "--json"], {
+    timeout: 4000,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function parseAgyPayload(raw, now) {
+  const groups = JSON.parse(raw)?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+  const extract = (matchRe) => {
+    const g = groups.find((x) => matchRe.test(String(x?.name ?? "")));
+    let fiveHour = null;
+    let week = null;
+    for (const b of g?.buckets ?? []) {
+      const rem = Number(b?.remaining_fraction);
+      if (!Number.isFinite(rem)) continue;
+      const w = validWindow((1 - rem) * 100, b?.reset_time, now);
+      if (!w) continue;
+      if (b.window === "5h") fiveHour = w;
+      else if (b.window === "weekly") week = w;
+    }
+    return { fiveHour, week };
+  };
+  const gemini = extract(/gemini/i);
+  const thirdParty = extract(/claude|gpt/i);
+  return { gemini, thirdParty };
+}
+
+function readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy }) {
+  const cacheFile = join(stateDir, "agy-cache.json");
+  const cached = readJson(cacheFile);
+  let raw = null;
+  let at = null;
+  if (!forceRefresh && cached?.raw && typeof cached.at === "number" && now - cached.at < agyCacheMs) {
+    raw = cached.raw;
+    at = cached.at;
+  } else {
+    try {
+      raw = runAgy();
+      at = now;
+      writePrivateJsonAtomic(stateDir, "agy-cache.json", { at, raw });
+    } catch {
+      if (cached?.raw && typeof cached.at === "number") {
+        raw = cached.raw;
+        at = cached.at;
+      }
+    }
+  }
+  if (!raw) return { status: "unavailable", source: "agy-cli", at: null, fiveHour: null, week: null, subgroups: null };
+  const parsed = parseAgyPayload(raw, now);
+  if (!parsed) return { status: "unavailable", source: "agy-cli", at: null, fiveHour: null, week: null, subgroups: null };
+  return {
+    status: "ready",
+    source: "agy-cli",
+    at,
+    fiveHour: parsed.gemini.fiveHour,
+    week: parsed.gemini.week,
+    subgroups: parsed,
+  };
+}
+
+function decorateSeat(seat, reading, now) {
+  const { status, source, at, fiveHour, week, subgroups } = reading;
+  const stale = typeof at === "number" ? now - at > STALE_MS : false;
+  let tightest = null;
+  let maxPct = -1;
+  if (fiveHour && fiveHour.pct > maxPct) {
+    maxPct = fiveHour.pct;
+    tightest = "5h";
+  }
+  if (week && week.pct >= maxPct && week.pct >= 0) {
+    maxPct = week.pct;
+    tightest = "week";
+  }
+  const level = maxPct >= 90 ? "critical" : maxPct >= 75 ? "warn" : "ok";
+  return {
+    key: `${seat.provider}:${seat.id}`,
+    provider: seat.provider,
+    account: seat.id,
+    status,
+    source,
+    at,
+    stale,
+    tightest,
+    level,
+    fiveHour: fiveHour ?? null,
+    week: week ?? null,
+    ...(subgroups ? { subgroups } : {}),
+  };
+}
+
+export function collectQuotas({
+  userHome = homedir(),
+  omsConfigDir,
+  stateDir = join(userHome, ".local/state/herdr-usage"),
+  now = Date.now(),
+  agyCacheMs = AGY_CACHE_MS,
+  forceRefresh = false,
+  writeQuotas = true,
+  runAgy = defaultRunAgy,
+} = {}) {
+  const accounts = discoverAccounts({ userHome, ...(omsConfigDir ? { omsConfigDir } : {}) });
+  const quotasDir = join(stateDir, "quotas");
+  if (writeQuotas) ensurePrivateDir(quotasDir);
+
+  const seats = accounts.map((seat) => {
+    const reading =
+      seat.provider === "claude"
+        ? readClaudeSeat(seat, stateDir, now)
+        : seat.provider === "codex"
+          ? readCodexSeat(seat, now)
+          : readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy });
+
+    if (writeQuotas && (reading.fiveHour || reading.week)) {
+      writePrivateJsonAtomic(quotasDir, `${seat.provider}-${seat.id}.json`, {
+        v: 1,
+        provider: seat.provider,
+        source: reading.source,
+        account: seat.id,
+        at: reading.at ?? now,
+        ...(reading.fiveHour ? { fiveHour: reading.fiveHour } : {}),
+        ...(reading.week ? { week: reading.week } : {}),
+      });
+    }
+    return decorateSeat(seat, reading, now);
+  });
+
+  return { ok: true, at: now, seats };
+}
+
+export function buildAccountLaunchEnv({
+  accountSpec,
+  userHome = homedir(),
+  omsConfigDir,
+  baseEnv = process.env,
+} = {}) {
+  const [provider, id] = String(accountSpec ?? "").split(":");
+  if (!provider || !id || !VALID_ID.test(id)) {
+    throw new Error(`Invalid --account '${accountSpec}' (expected <claude|codex|agy>:<id>)`);
+  }
+  const accounts = discoverAccounts({ userHome, ...(omsConfigDir ? { omsConfigDir } : {}) });
+  const seat = accounts.find((s) => s.provider === provider && s.id === id);
+  if (!seat) {
+    throw new Error(`Account '${provider}:${id}' is not registered in OMS provider-accounts`);
+  }
+  const env = { ...baseEnv, HERDR_ACCOUNT: `${provider}:${id}` };
+  const scrubbed = [];
+  if (provider === "claude") {
+    for (const k of CLAUDE_SCRUB) {
+      if (k in env) { delete env[k]; scrubbed.push(k); }
+    }
+    env.CLAUDE_CONFIG_DIR = seat.home;
+  } else if (provider === "codex") {
+    for (const k of CODEX_SCRUB) {
+      if (k in env) { delete env[k]; scrubbed.push(k); }
+    }
+    env.CODEX_HOME = seat.home;
+  }
+  return { seat, env, scrubbed };
+}
+
+export function runLaunch(
+  argv,
+  {
+    userHome = homedir(),
+    omsConfigDir,
+    baseEnv = process.env,
+    runHc = (args, env) => spawnSync("hc", args, { env, stdio: "ignore" }),
+    spawnFn = (cmd, args, opts) => spawnSync(cmd, args, opts),
+  } = {},
+) {
+  let accountSpec = null;
+  let cmdStart = -1;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--account") accountSpec = argv[++i];
+    else if (argv[i].startsWith("--account=")) accountSpec = argv[i].slice(10);
+    else if (argv[i] === "--") { cmdStart = i + 1; break; }
+    else { cmdStart = i; break; }
+  }
+  const cmdArgs = cmdStart >= 0 ? argv.slice(cmdStart) : [];
+  if (!accountSpec || !cmdArgs.length) {
+    throw new Error("Usage: herdr-usage launch --account <claude|codex>:<id> -- <command> [args...]");
+  }
+  const { seat, env } = buildAccountLaunchEnv({ accountSpec, userHome, omsConfigDir, baseEnv });
+  const termId = typeof env.HC_TERMINAL_ID === "string" ? env.HC_TERMINAL_ID.trim() : "";
+  if (termId) {
+    try { runHc(["label", termId, `herdr.account=${seat.provider}:${seat.id}`], env); } catch {}
+  }
+  const res = spawnFn(cmdArgs[0], cmdArgs.slice(1), { env, stdio: "inherit" });
+  if (res.error) throw res.error;
+  return res.status ?? 1;
+}
+
+export function main(argv = process.argv.slice(2)) {
+  if (argv[0] === "launch") {
+    process.exitCode = runLaunch(argv.slice(1));
+    return;
+  }
+  if (argv[0] === "env") {
+    const idx = argv.indexOf("--account");
+    const spec = idx >= 0 ? argv[idx + 1] : argv.find((a) => a.startsWith("--account="))?.slice(10);
+    const { seat, scrubbed } = buildAccountLaunchEnv({ accountSpec: spec });
+    const homeEnv = seat.provider === "claude" ? "CLAUDE_CONFIG_DIR" : seat.provider === "codex" ? "CODEX_HOME" : null;
+    console.log(JSON.stringify({ ok: true, account: `${seat.provider}:${seat.id}`, homeEnv, home: seat.home, scrubbed }));
+    return;
+  }
+  const forceRefresh = argv.includes("--refresh");
+  const pretty = argv.includes("--pretty");
+  const writeQuotas = !argv.includes("--no-write");
+  if (argv.includes("--help") || argv.includes("-h")) {
+    console.log("Usage: herdr-usage [--refresh] [--pretty] [--no-write] | launch --account <p>:<id> -- <cmd> [...] | env --account <p>:<id>");
+    return;
+  }
+  const out = collectQuotas({ forceRefresh, writeQuotas });
+  console.log(JSON.stringify(out, null, pretty ? 2 : 0));
+}
+
+const selfPath = fileURLToPath(import.meta.url);
+if (process.argv[1]) {
+  try {
+    if (realpathSync(process.argv[1]) === realpathSync(selfPath)) main();
+  } catch (e) {
+    console.error(e?.message ?? String(e));
+    process.exitCode = 1;
+  }
+}

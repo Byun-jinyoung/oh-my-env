@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { buildAccountLaunchEnv, collectQuotas, discoverAccounts, runLaunch } from "./collect.mjs";
+
+function makeFixture(t) {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-usage-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const userHome = join(root, "home");
+  const omsConfigDir = join(userHome, ".config/oh-my-setting");
+  const stateDir = join(userHome, ".local/state/herdr-usage");
+  mkdirSync(omsConfigDir, { recursive: true });
+  mkdirSync(join(userHome, ".claude/projects"), { recursive: true });
+  mkdirSync(join(userHome, ".claude/accounts/alt"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(userHome, ".codex/sessions/2026/12/16"), { recursive: true });
+  mkdirSync(join(userHome, ".codex/accounts/alt"), { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(omsConfigDir, "provider-accounts.json"),
+    JSON.stringify({
+      schema: 1,
+      providers: {
+        claude: {
+          policy: "ordered",
+          accounts: [
+            { id: "default", home: join(userHome, ".claude") },
+            { id: "alt", home: join(userHome, ".claude/accounts/alt") },
+          ],
+        },
+        codex: {
+          policy: "ordered",
+          accounts: [
+            { id: "default", home: join(userHome, ".codex") },
+            { id: "alt", home: join(userHome, ".codex/accounts/alt") },
+          ],
+        },
+      },
+    }),
+  );
+  return { root, userHome, omsConfigDir, stateDir };
+}
+
+test("discoverAccounts resolves 5 canonical seats from OMS registries and falls back cleanly when absent", (t) => {
+  const { userHome, omsConfigDir } = makeFixture(t);
+  const seats = discoverAccounts({ omsConfigDir, userHome });
+  assert.deepEqual(
+    seats.map((s) => `${s.provider}:${s.id}`),
+    ["claude:default", "claude:alt", "codex:default", "codex:alt", "agy:default"],
+  );
+
+  const fallback = discoverAccounts({ omsConfigDir: join(userHome, "missing-oms"), userHome });
+  assert.deepEqual(
+    fallback.map((s) => `${s.provider}:${s.id}`),
+    ["claude:default", "codex:default", "agy:default"],
+  );
+});
+
+test("collectQuotas aggregates Claude cache/quotas, Codex session rate_limits, and agy usage --json with login-pending detection and atomic v:1 quota files", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const now = Date.parse("2026-12-16T05:00:00Z");
+
+  // 1. Claude default has statusline_cache.json; claude:alt is untouched -> login-pending.
+  writeFileSync(
+    join(userHome, ".claude/statusline_cache.json"),
+    JSON.stringify({
+      cached_at: "2026-12-16T04:58:00Z",
+      five_hour: { utilization: 34.4, resets_at: "2026-12-16T08:00:00Z" },
+      seven_day: { utilization: 91.6, resets_at: "2026-12-20T05:00:00Z" },
+    }),
+  );
+
+  // 2. Codex default has auth.json + session jsonl with weekly (10080m) & 5h (300m) windows; codex:alt has neither -> login-pending.
+  writeFileSync(join(userHome, ".codex/auth.json"), "{}");
+  writeFileSync(
+    join(userHome, ".codex/sessions/2026/12/16/rollout-1.jsonl"),
+    [
+      JSON.stringify({ timestamp: "2026-12-16T04:50:00Z", type: "meta" }),
+      JSON.stringify({
+        timestamp: "2026-12-16T04:55:00Z",
+        payload: {
+          rate_limits: {
+            primary: { used_percent: 20.2, window_minutes: 10080, resets_at: Math.floor((now + 5 * 86400_000) / 1000) },
+            secondary: { used_percent: 62.8, window_minutes: 300, resets_at: Math.floor((now + 2 * 3600_000) / 1000) },
+          },
+        },
+      }),
+    ].join("\n") + "\n",
+  );
+
+  // 3. Mock `agy usage --json` output matching live schema + verify 120s cache avoids duplicate calls.
+  let agyCalls = 0;
+  const fakeAgyJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.054, reset_time: "2026-12-20T10:18:26Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.87, reset_time: "2026-12-16T07:00:00Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.75, reset_time: "2026-12-23T04:31:17Z" },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1.0, reset_time: "2026-12-16T09:31:17Z" },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const runAgy = () => {
+    agyCalls += 1;
+    return fakeAgyJson;
+  };
+
+  const snap = collectQuotas({ omsConfigDir, stateDir, userHome, now, runAgy });
+  assert.equal(snap.ok, true);
+  assert.equal(agyCalls, 1);
+  assert.equal(snap.seats.length, 5);
+
+  const byKey = Object.fromEntries(snap.seats.map((s) => [s.key, s]));
+  assert.equal(byKey["claude:default"].status, "ready");
+  assert.equal(byKey["claude:default"].fiveHour.pct, 34);
+  assert.equal(byKey["claude:default"].week.pct, 92);
+  assert.equal(byKey["claude:default"].tightest, "week");
+  assert.equal(byKey["claude:default"].level, "critical");
+
+  assert.equal(byKey["claude:alt"].status, "login-pending");
+  assert.equal(byKey["claude:alt"].fiveHour, null);
+
+  assert.equal(byKey["codex:default"].status, "ready");
+  assert.equal(byKey["codex:default"].week.pct, 20);
+  assert.equal(byKey["codex:default"].fiveHour.pct, 63);
+  assert.equal(byKey["codex:default"].tightest, "5h");
+
+  assert.equal(byKey["codex:alt"].status, "login-pending");
+
+  assert.equal(byKey["agy:default"].status, "ready");
+  assert.equal(byKey["agy:default"].week.pct, 95); // 1 - 0.054 = 94.6 -> 95%
+  assert.equal(byKey["agy:default"].fiveHour.pct, 13);
+  assert.equal(byKey["agy:default"].subgroups.thirdParty.week.pct, 25);
+  assert.equal(byKey["agy:default"].subgroups.thirdParty.fiveHour.pct, 0);
+
+  // Cached second call within 120s must not re-invoke agy unless forceRefresh=true.
+  collectQuotas({ omsConfigDir, stateDir, userHome, now: now + 30_000, runAgy });
+  assert.equal(agyCalls, 1);
+  collectQuotas({ omsConfigDir, stateDir, userHome, now: now + 30_000, runAgy, forceRefresh: true });
+  assert.equal(agyCalls, 2);
+
+  // Verify v:1 quota files written with 0600 permissions.
+  const qClaude = join(stateDir, "quotas/claude-default.json");
+  assert.equal(statSync(qClaude).mode & 0o777, 0o600);
+  const parsedQ = JSON.parse(readFileSync(qClaude, "utf8"));
+  assert.equal(parsedQ.v, 1);
+  assert.equal(parsedQ.provider, "claude");
+  assert.equal(parsedQ.account, "default");
+  assert.equal(parsedQ.week.pct, 92);
+
+  // Reject symlinked quotas dir.
+  rmSync(join(stateDir, "quotas"), { recursive: true, force: true });
+  symlinkSync(userHome, join(stateDir, "quotas"));
+  assert.throws(() => collectQuotas({ omsConfigDir, stateDir, userHome, now, runAgy }), /symlink/i);
+});
+
+test("buildAccountLaunchEnv & runLaunch isolate home env, scrub conflicting overrides, and tag hc label herdr.account", (t) => {
+  const { userHome, omsConfigDir } = makeFixture(t);
+  const baseEnv = {
+    PATH: "/usr/bin",
+    HC_TERMINAL_ID: "t11v",
+    ANTHROPIC_API_KEY: "override-1",
+    CLAUDE_CODE_OAUTH_TOKEN: "override-2",
+    OPENAI_API_KEY: "override-3",
+  };
+
+  const claudeLaunch = buildAccountLaunchEnv({
+    accountSpec: "claude:alt",
+    omsConfigDir,
+    userHome,
+    baseEnv,
+  });
+  assert.equal(claudeLaunch.env.CLAUDE_CONFIG_DIR, join(userHome, ".claude/accounts/alt"));
+  assert.equal(claudeLaunch.env.HERDR_ACCOUNT, "claude:alt");
+  assert.equal("ANTHROPIC_API_KEY" in claudeLaunch.env, false);
+  assert.equal("CLAUDE_CODE_OAUTH_TOKEN" in claudeLaunch.env, false);
+  assert.equal(claudeLaunch.env.OPENAI_API_KEY, "override-3");
+
+  const codexLaunch = buildAccountLaunchEnv({
+    accountSpec: "codex:alt",
+    omsConfigDir,
+    userHome,
+    baseEnv,
+  });
+  assert.equal(codexLaunch.env.CODEX_HOME, join(userHome, ".codex/accounts/alt"));
+  assert.equal("OPENAI_API_KEY" in codexLaunch.env, false);
+
+  assert.throws(
+    () => buildAccountLaunchEnv({ accountSpec: "claude:nonexistent", omsConfigDir, userHome, baseEnv }),
+    /not registered/i,
+  );
+
+  const hcCalls = [];
+  let spawned = null;
+  const code = runLaunch(
+    ["--account", "claude:alt", "--", "claude", "--version"],
+    {
+      omsConfigDir,
+      userHome,
+      baseEnv,
+      runHc: (args) => hcCalls.push(args),
+      spawnFn: (cmd, args, opts) => {
+        spawned = { cmd, args, env: opts.env };
+        return { status: 0 };
+      },
+    },
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(hcCalls, [["label", "t11v", "herdr.account=claude:alt"]]);
+  assert.equal(spawned.cmd, "claude");
+  assert.deepEqual(spawned.args, ["--version"]);
+  assert.equal(spawned.env.CLAUDE_CONFIG_DIR, join(userHome, ".claude/accounts/alt"));
+});

@@ -2,6 +2,82 @@
 # Sourced by lib/sync.sh; not standalone.
 # shellcheck shell=bash   # sourced fragment: no shebang by design
 
+sync_claude_statusline() {
+  local sl_src="$SCRIPT_DIR/ui/statusline/my-statusline.mjs"
+  [ -f "$sl_src" ] || return 0
+  local -a claude_homes=("$CONFIG_DIR")
+  if command -v python3 &>/dev/null; then
+    local extra_home
+    while IFS= read -r extra_home; do
+      [ -n "$extra_home" ] && claude_homes+=("$extra_home")
+    done < <(python3 - "$CONFIG_DIR" << 'PYEOF'
+import json, os, sys
+primary = os.path.realpath(sys.argv[1])
+home = os.path.expanduser("~")
+xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+cfg_root = xdg if os.path.isabs(xdg) else os.path.join(home, ".config")
+seen = {primary}
+sources = [
+    (os.path.join(cfg_root, "oh-my-setting", "provider-accounts.claude.json"), lambda d: d.get("accounts")),
+    (os.path.join(cfg_root, "oh-my-setting", "provider-accounts.json"), lambda d: (d.get("providers") or {}).get("claude", {}).get("accounts")),
+]
+for path, pick in sources:
+    if not os.path.isfile(path) or os.path.islink(path):
+        continue
+    try:
+        rows = pick(json.load(open(path, encoding="utf-8")))
+    except Exception:
+        continue
+    if not isinstance(rows, list):
+        continue
+    for row in rows:
+        h = row.get("home") if isinstance(row, dict) else None
+        if not isinstance(h, str) or not os.path.isabs(h) or os.path.islink(h) or not os.path.isdir(h):
+            continue
+        rp = os.path.realpath(h)
+        if rp not in seen:
+            seen.add(rp)
+            print(h)
+PYEOF
+    )
+  fi
+
+  local cdir _sl_cmd
+  for cdir in "${claude_homes[@]}"; do
+    if [ ! -L "$cdir/hud" ]; then
+      mkdir -p "$cdir/hud"
+      make_link "$sl_src" "$cdir/hud/my-statusline.mjs"
+    fi
+    if [ "$cdir" = "$HOME/.claude" ]; then
+      _sl_cmd='node $HOME/.claude/hud/my-statusline.mjs'
+    else
+      _sl_cmd="node $cdir/hud/my-statusline.mjs"
+    fi
+    python3 - "$cdir/settings.json" "$_sl_cmd" << 'PYEOF'
+import json, os, sys, tempfile
+p, cmd = sys.argv[1], sys.argv[2]
+if os.path.islink(p):
+    print(f"    [WARN] {p} is a symlink; statusLine skipped"); sys.exit(0)
+try:
+    d = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
+except Exception as e:
+    print(f"    [WARN] {p} unreadable ({e}); statusLine not set"); sys.exit(0)
+if not isinstance(d, dict):
+    print(f"    [WARN] {p} is not a JSON object; statusLine not set"); sys.exit(0)
+want = {"type": "command", "command": cmd}
+if d.get("statusLine") == want:
+    print(f"    [OK] statusLine already registered ({p})"); sys.exit(0)
+d["statusLine"] = want
+os.makedirs(os.path.dirname(p), exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), suffix=".tmp")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2, ensure_ascii=False); f.write("\n")
+os.replace(tmp, p)
+print(f"    [OK] statusLine registered ({p}) -> {cmd}")
+PYEOF
+  done
+}
+
 # [5][6] Shared skills (registry.yaml) + statusline
 sync_skills_statusline() {
   # Shared skills (from registry.yaml)
@@ -80,36 +156,5 @@ PYEOF
 
   # Statusline
   echo "[6] Statusline"
-  if [ -f "$SCRIPT_DIR/ui/statusline/my-statusline.mjs" ]; then
-    mkdir -p "$CONFIG_DIR/hud"
-    make_link "$SCRIPT_DIR/ui/statusline/my-statusline.mjs" "$CONFIG_DIR/hud/my-statusline.mjs"
-    # Register the global statusLine in settings.json. Previously sync only
-    # created the symlink and the statusLine key was a manual step — so on a
-    # fresh `clone → sync` machine the statusline never applied. Always point
-    # it at our script (policy: ours wins) so it's reproducible everywhere.
-    local _sl_cmd
-    if [ "$CONFIG_DIR" = "$HOME/.claude" ]; then
-      _sl_cmd='node $HOME/.claude/hud/my-statusline.mjs'
-    else
-      _sl_cmd="node $CONFIG_DIR/hud/my-statusline.mjs"
-    fi
-    python3 - "$CONFIG_DIR/settings.json" "$_sl_cmd" << 'PYEOF'
-import json, os, sys, tempfile
-p, cmd = sys.argv[1], sys.argv[2]
-try:
-    d = json.load(open(p)) if os.path.exists(p) else {}
-except Exception as e:
-    print(f"    [WARN] settings.json unreadable ({e}); statusLine not set"); sys.exit(0)
-want = {"type": "command", "command": cmd}
-if d.get("statusLine") == want:
-    print("    [OK] statusLine already registered"); sys.exit(0)
-d["statusLine"] = want
-os.makedirs(os.path.dirname(p), exist_ok=True)
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), suffix=".tmp")
-with os.fdopen(fd, "w") as f:
-    json.dump(d, f, indent=2, ensure_ascii=False); f.write("\n")
-os.replace(tmp, p)
-print(f"    [OK] statusLine registered -> {cmd}")
-PYEOF
-  fi
+  sync_claude_statusline
 }
