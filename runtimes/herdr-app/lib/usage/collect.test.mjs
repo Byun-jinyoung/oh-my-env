@@ -282,3 +282,35 @@ test("an unchanged quota record is not rewritten, including a fresh one from my-
   collect();
   assert.equal(statSync(file).ino, after);
 });
+
+test("collectQuotas reads Codex app-server rateLimits for freshly logged-in alt seat with 0 sessions and caches 120s", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const now = Date.parse("2026-12-16T05:00:00Z");
+  writeFileSync(join(userHome, ".codex/accounts/alt/auth.json"), "{}");
+
+  let codexCalls = 0;
+  const runCodex = (home) => {
+    codexCalls += 1;
+    assert.ok(home.endsWith("/.codex/accounts/alt"));
+    return {
+      rateLimits: {
+        primary: { usedPercent: 4, windowDurationMins: 300, resetsAt: Math.floor((now + 3600_000) / 1000) },
+        secondary: { usedPercent: 12, windowDurationMins: 10080, resetsAt: Math.floor((now + 4 * 86400_000) / 1000) },
+      },
+    };
+  };
+
+  const first = collectQuotas({ userHome, omsConfigDir, stateDir, now, runAgy: () => "{}", runCodex });
+  const alt1 = first.seats.find((s) => s.key === "codex:alt");
+  assert.equal(alt1.status, "ready");
+  assert.equal(alt1.source, "codex-app-server");
+  assert.equal(alt1.stale, false);
+  assert.equal(alt1.fiveHour.pct, 4);
+  assert.equal(alt1.week.pct, 12);
+  assert.equal(codexCalls, 1);
+
+  const second = collectQuotas({ userHome, omsConfigDir, stateDir, now: now + 30_000, runAgy: () => "{}", runCodex });
+  const alt2 = second.seats.find((s) => s.key === "codex:alt");
+  assert.equal(alt2.week.pct, 12);
+  assert.equal(codexCalls, 1, "codex app-server quota should reuse 120s cached file");
+});

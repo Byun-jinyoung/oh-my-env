@@ -238,10 +238,86 @@ function recentSessionFiles(sessionsRoot) {
   return files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 6);
 }
 
-function readCodexSeat(seat, now) {
+const CODEX_RPC_SCRIPT = `
+const { spawn } = require("node:child_process");
+const child = spawn("codex", ["app-server"], { stdio: ["pipe", "pipe", "ignore"] });
+let buf = "";
+const done = (out) => { try { child.kill(); } catch {} if (out) process.stdout.write(out); process.exit(out ? 0 : 1); };
+const timer = setTimeout(() => done(""), 3800);
+child.on("error", () => { clearTimeout(timer); done(""); });
+child.on("exit", () => { clearTimeout(timer); done(""); });
+child.stdout.on("data", (d) => {
+  buf += d.toString();
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let m;
+    try { m = JSON.parse(line); } catch { continue; }
+    if (m.id === 1) {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }) + "\\n");
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: {} }) + "\\n");
+    } else if (m.id === 2) {
+      clearTimeout(timer);
+      done(JSON.stringify(m.result ?? null));
+    }
+  }
+});
+child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "herdr-usage", version: "0.1.0" }, capabilities: {} } }) + "\\n");
+`;
+
+function defaultRunCodex(codexHome) {
+  const env = { ...process.env, CODEX_HOME: codexHome };
+  for (const k of ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"]) delete env[k];
+  const raw = execFileSync(process.execPath, ["-e", CODEX_RPC_SCRIPT], {
+    env,
+    timeout: 4500,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return raw.trim() ? JSON.parse(raw) : null;
+}
+
+function parseCodexAppServerLimits(res, now) {
+  const rl = res?.rateLimits;
+  if (!rl || typeof rl !== "object") return null;
+  let fiveHour = null;
+  let week = null;
+  for (const [slotName, win] of [
+    ["primary", rl.primary],
+    ["secondary", rl.secondary],
+  ]) {
+    if (!win || typeof win !== "object") continue;
+    const w = validWindow(win.usedPercent ?? win.used_percent, win.resetsAt ?? win.resets_at, now);
+    if (!w) continue;
+    const mins = Number(win.windowDurationMins ?? win.window_minutes);
+    if (mins >= 1440 || (!Number.isFinite(mins) && slotName === "secondary")) week = pickWindow(week, w);
+    else fiveHour = pickWindow(fiveHour, w);
+  }
+  return fiveHour || week ? { fiveHour, week } : null;
+}
+
+function readCodexSeat(seat, { stateDir, now, codexCacheMs, forceRefresh, runCodex }) {
+  const hasAuth = isRegFile(join(seat.home, "auth.json"));
+  const stored = readJson(join(stateDir, "quotas", `codex-${seat.id}.json`));
+  const storedAt = parseEpochMs(stored?.at);
+  const storedFive = stored?.fiveHour ? validWindow(stored.fiveHour.pct, stored.fiveHour.resets, now) : null;
+  const storedWeek = stored?.week ? validWindow(stored.week.pct, stored.week.resets, now) : null;
+
+  if (
+    hasAuth &&
+    !forceRefresh &&
+    stored?.source === "codex-app-server" &&
+    storedAt &&
+    now - storedAt < codexCacheMs &&
+    (storedFive || storedWeek)
+  ) {
+    return { status: "ready", source: "codex-app-server", at: storedAt, fiveHour: storedFive, week: storedWeek };
+  }
+
   const sessionsRoot = join(seat.home, "sessions");
   const files = recentSessionFiles(sessionsRoot);
-  const loggedIn = isRegFile(join(seat.home, "auth.json")) || files.length > 0;
+  const loggedIn = hasAuth || files.length > 0;
   let fiveHour = null;
   let week = null;
   let at = null;
@@ -281,6 +357,19 @@ function readCodexSeat(seat, now) {
     if (fiveHour || week || at) break;
   }
 
+  const sessionFresh = Boolean(at && now - at <= STALE_MS && fiveHour && week);
+  if (hasAuth && (forceRefresh || !sessionFresh)) {
+    try {
+      const live = parseCodexAppServerLimits(runCodex(seat.home), now);
+      if (live) {
+        return { status: "ready", source: "codex-app-server", at: now, fiveHour: live.fiveHour, week: live.week };
+      }
+    } catch {}
+  }
+
+  if (!fiveHour && !week && (storedFive || storedWeek)) {
+    return { status: "ready", source: stored.source ?? "codex-app-server", at: storedAt, fiveHour: storedFive, week: storedWeek };
+  }
   return { status: loggedIn ? "ready" : "login-pending", source: "session-log", at, fiveHour, week };
 }
 
@@ -394,6 +483,7 @@ export function collectQuotas({
   forceRefresh = false,
   writeQuotas = true,
   runAgy = defaultRunAgy,
+  runCodex = defaultRunCodex,
 } = {}) {
   const accounts = discoverAccounts({ userHome, ...(omsConfigDir ? { omsConfigDir } : {}) });
   const quotasDir = join(stateDir, "quotas");
@@ -404,7 +494,7 @@ export function collectQuotas({
       seat.provider === "claude"
         ? readClaudeSeat(seat, stateDir, now)
         : seat.provider === "codex"
-          ? readCodexSeat(seat, now)
+          ? readCodexSeat(seat, { stateDir, now, codexCacheMs: agyCacheMs, forceRefresh, runCodex })
           : readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy });
 
     const quotaFile = `${seat.provider}-${seat.id}.json`;
