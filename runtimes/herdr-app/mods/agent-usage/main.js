@@ -1,7 +1,7 @@
 // Lean 5-seat Agent Usage mod for Herdr (sidebar 3-row glance + Cmd+Shift+U 640px dialog).
 // Leak-free: checking() guard, close() lifecycle flag, single-flight, and visible-only 120s poll.
 
-import { View, div } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, exec, home, layout, props, run, setShared, shared, theme, window } from "herdr";
 import {
@@ -24,10 +24,17 @@ function findNode(node, id) {
 
 const isNarrowSidebar = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
+// 4-tier usage color scale: green (<50%) -> yellow (50-74%) -> orange (75-89%) -> red (>=90%).
 function riskColor(t, level) {
-  if (level === "critical") return t.blocked;
-  if (level === "warn") return t.working;
-  return t.done;
+  if (level === "critical") return "#f87171";
+  if (level === "warn") return "#fb923c";
+  if (level === "mid") return "#facc15";
+  if (level === "ok") return "#4ade80";
+  return t.dim;
+}
+
+function agentIcon(src, size = 14) {
+  return src ? image(src).w(size).h(size).flex_none() : null;
 }
 
 export default class AgentUsage extends View {
@@ -99,12 +106,18 @@ export default class AgentUsage extends View {
         .on_click(() => run("mod.open", { name: "agent-usage" }))
         .children(
           rows.map((r) =>
-            div()
-              .text_size(10)
-              .text_center()
-              .truncate()
-              .text_color(r.pct != null ? riskColor(t, r.level) : t.dim)
-              .child(r.railText),
+            h_flex()
+              .items_center()
+              .justify_center()
+              .gap(3)
+              .when(Boolean(r.icon), (el) => el.child(agentIcon(r.icon, 12)))
+              .child(
+                div()
+                  .text_size(10)
+                  .truncate()
+                  .text_color(r.pct != null ? riskColor(t, r.level) : t.dim)
+                  .child(r.pct != null ? `${r.pct}%` : "--"),
+              ),
           ),
         );
     }
@@ -127,11 +140,29 @@ export default class AgentUsage extends View {
           h_flex()
             .id(`usage-row-${r.id}`)
             .h(19)
-            .gap(6)
+            .gap(7)
             .items_center()
-            .child(div().size(6).rounded(3).flex_none().bg(r.pct != null ? riskColor(t, r.level) : t.dim))
-            .child(div().w(44).flex_none().text_size(11).font_semibold().text_color(t.foreground).child(r.label))
-            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(r.summary))
+            .when(Boolean(r.icon), (el) => el.child(agentIcon(r.icon, 15)))
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(5)
+                .items_center()
+                .children(
+                  r.items.flatMap((it, idx) => {
+                    const col = riskColor(t, it.level);
+                    const chip = h_flex()
+                      .gap(4)
+                      .items_center()
+                      .child(div().size(6).rounded(3).flex_none().bg(col))
+                      .child(div().text_size(11).text_color(it.level === "none" ? t.dim : col).child(it.text));
+                    return idx === 0
+                      ? [chip]
+                      : [div().text_size(10.5).text_color(t.dim).child("·"), chip];
+                  }),
+                ),
+            )
             .when(Boolean(r.reset), (el) =>
               el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(r.reset)),
             ),
@@ -229,12 +260,31 @@ export default class AgentUsage extends View {
               h_flex()
                 .items_center()
                 .gap(8)
-                .child(div().flex_1().text_size(12.5).font_semibold().child(r.title))
-                .child(div().w(120).text_size(12).text_color(t.muted).child(r.fiveHourText))
-                .child(div().w(120).text_size(12).text_color(t.muted).child(r.weekText))
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(7)
+                    .when(Boolean(r.icon), (el) => el.child(agentIcon(r.icon, 15)))
+                    .child(div().text_size(12.5).font_semibold().child(r.title)),
+                )
+                .child(
+                  div()
+                    .w(120)
+                    .text_size(12)
+                    .text_color(r.fiveHourLevel === "none" ? t.dim : riskColor(t, r.fiveHourLevel))
+                    .child(r.fiveHourText),
+                )
+                .child(
+                  div()
+                    .w(120)
+                    .text_size(12)
+                    .text_color(r.weekLevel === "none" ? t.dim : riskColor(t, r.weekLevel))
+                    .child(r.weekText),
+                )
                 .child(div().w(96).text_size(11.5).text_right().text_color(badgeColor).child(badge)),
             )
-            .when(r.status === "ready", (el) =>
+            .when(r.status === "ready" && r.level !== "none", (el) =>
               el.child(
                 div()
                   .w_full()

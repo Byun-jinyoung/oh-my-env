@@ -47,23 +47,38 @@ function tightestOf(fiveHour, week) {
   return win ? { kind, pct: Math.max(0, Math.min(100, Math.round(win.pct))), resets: win.resets ?? null } : null;
 }
 
-function levelForPct(pct) {
-  if (typeof pct !== "number") return "ok";
-  return pct >= 90 ? "critical" : pct >= 75 ? "warn" : "ok";
+export const AGENT_ICONS = {
+  claude: "icons/claude.svg",
+  codex: "icons/codex.svg",
+  agy: "icons/antigravity.svg",
+};
+
+export function levelForPct(pct) {
+  if (typeof pct !== "number") return "none";
+  if (pct >= 90) return "critical";
+  if (pct >= 75) return "warn";
+  if (pct >= 50) return "mid";
+  return "ok";
 }
 
 function maxLevel(a, b) {
-  const rank = { ok: 0, warn: 1, critical: 2 };
-  return (rank[a] ?? 0) >= (rank[b] ?? 0) ? a : b;
+  const rank = { none: -1, ok: 0, mid: 1, warn: 2, critical: 3 };
+  return (rank[a] ?? -1) >= (rank[b] ?? -1) ? a : b;
 }
 
-function shortSeatToken(prefix, seat) {
-  if (!seat) return `${prefix} —`;
-  if (seat.status === "login-pending") return `${prefix} pending`;
-  if (seat.status === "unavailable") return `${prefix} off`;
+function shortSeatItem(prefix, seat) {
+  if (!seat) return { text: `${prefix} —`, pct: null, level: "none" };
+  if (seat.status === "login-pending") return { text: `${prefix} pending`, pct: null, level: "none" };
+  if (seat.status === "unavailable") return { text: `${prefix} off`, pct: null, level: "none" };
   const t = tightestOf(seat.fiveHour, seat.week);
-  if (!t) return `${prefix} --`;
-  return `${prefix} ${t.pct}%${seat.stale ? "*" : ""}`;
+  if (!t) return { text: `${prefix} --`, pct: null, level: "none" };
+  return { text: `${prefix} ${t.pct}%${seat.stale ? "*" : ""}`, pct: t.pct, level: levelForPct(t.pct) };
+}
+
+function shortBucketItem(prefix, win, unavailable) {
+  if (unavailable) return { text: `${prefix} off`, pct: null, level: "none" };
+  if (!win) return { text: `${prefix} --`, pct: null, level: "none" };
+  return { text: `${prefix} ${win.pct}%`, pct: win.pct, level: levelForPct(win.pct) };
 }
 
 export function buildSidebarRows(snapshot, nowMs = Date.now()) {
@@ -92,35 +107,43 @@ export function buildSidebarRows(snapshot, nowMs = Date.now()) {
   const aMax = Math.max(aTg?.pct ?? -1, aT3?.pct ?? -1);
   const aReset = formatResetCountdown((aTg?.pct ?? -1) >= (aT3?.pct ?? -1) ? aTg?.resets : aT3?.resets, nowMs);
 
+  const cItems = [shortSeatItem("d", claudeDef), shortSeatItem("a", claudeAlt)];
+  const xItems = [shortSeatItem("d", codexDef), shortSeatItem("a", codexAlt)];
+  const aUnavail = agy?.status === "unavailable";
+  const aItems = [shortBucketItem("g", aTg, aUnavail), shortBucketItem("3p", aT3, aUnavail)];
+
   return [
     {
       id: "claude",
+      icon: AGENT_ICONS.claude,
       label: "Claude",
-      summary: `${shortSeatToken("d", claudeDef)} · ${shortSeatToken("a", claudeAlt)}`,
+      items: cItems,
+      summary: `${cItems[0].text} · ${cItems[1].text}`,
       reset: cReset,
       pct: cMax >= 0 ? cMax : null,
-      level: maxLevel(levelForPct(cT1?.pct), levelForPct(cT2?.pct)),
+      level: maxLevel(cItems[0].level, cItems[1].level),
       railText: cMax >= 0 ? `C ${cMax}%` : "C --",
     },
     {
       id: "codex",
+      icon: AGENT_ICONS.codex,
       label: "Codex",
-      summary: `${shortSeatToken("d", codexDef)} · ${shortSeatToken("a", codexAlt)}`,
+      items: xItems,
+      summary: `${xItems[0].text} · ${xItems[1].text}`,
       reset: xReset,
       pct: xMax >= 0 ? xMax : null,
-      level: maxLevel(levelForPct(xT1?.pct), levelForPct(xT2?.pct)),
+      level: maxLevel(xItems[0].level, xItems[1].level),
       railText: xMax >= 0 ? `X ${xMax}%` : "X --",
     },
     {
       id: "agy",
+      icon: AGENT_ICONS.agy,
       label: "AGY",
-      summary:
-        agy?.status === "unavailable"
-          ? "unavailable"
-          : `g ${aTg ? `${aTg.pct}%` : "--"} · 3p ${aT3 ? `${aT3.pct}%` : "--"}`,
+      items: aItems,
+      summary: aUnavail ? "unavailable" : `${aItems[0].text} · ${aItems[1].text}`,
       reset: aReset,
       pct: aMax >= 0 ? aMax : null,
-      level: maxLevel(levelForPct(aTg?.pct), levelForPct(aT3?.pct)),
+      level: maxLevel(aItems[0].level, aItems[1].level),
       railText: aMax >= 0 ? `A ${aMax}%` : "A --",
     },
   ];
@@ -151,22 +174,28 @@ export function buildDialogRows(snapshot, nowMs = Date.now()) {
       const t3 = tightestOf(tp.fiveHour, tp.week);
       rows.push({
         key: "agy:gemini",
-        title: "AGY · Gemini Models",
+        icon: AGENT_ICONS.agy,
+        title: "Gemini Models",
         status: s.status,
         stale: Boolean(s.stale),
         fiveHourText: fmtWin(gem.fiveHour, nowMs),
+        fiveHourLevel: levelForPct(gem.fiveHour?.pct),
         weekText: fmtWin(gem.week, nowMs),
+        weekLevel: levelForPct(gem.week?.pct),
         barPct: tg?.pct ?? 0,
         level: levelForPct(tg?.pct),
         hint: null,
       });
       rows.push({
         key: "agy:3p",
-        title: "AGY · Claude & GPT",
+        icon: AGENT_ICONS.agy,
+        title: "Claude & GPT",
         status: s.status,
         stale: Boolean(s.stale),
         fiveHourText: fmtWin(tp.fiveHour, nowMs),
+        fiveHourLevel: levelForPct(tp.fiveHour?.pct),
         weekText: fmtWin(tp.week, nowMs),
+        weekLevel: levelForPct(tp.week?.pct),
         barPct: t3?.pct ?? 0,
         level: levelForPct(t3?.pct),
         hint: null,
@@ -177,11 +206,14 @@ export function buildDialogRows(snapshot, nowMs = Date.now()) {
     const provLabel = s.provider === "claude" ? "Claude" : s.provider === "codex" ? "Codex" : s.provider;
     rows.push({
       key: s.key,
+      icon: AGENT_ICONS[s.provider] ?? null,
       title: `${provLabel} · ${s.account}`,
       status: s.status,
       stale: Boolean(s.stale),
       fiveHourText: fmtWin(s.fiveHour, nowMs),
+      fiveHourLevel: levelForPct(s.fiveHour?.pct),
       weekText: fmtWin(s.week, nowMs),
+      weekLevel: levelForPct(s.week?.pct),
       barPct: t?.pct ?? 0,
       level: levelForPct(t?.pct),
       hint: s.status === "login-pending" ? loginHintFor(s.provider, s.account) : null,
