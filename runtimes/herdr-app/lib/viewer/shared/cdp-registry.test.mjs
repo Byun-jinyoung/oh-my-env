@@ -51,3 +51,29 @@ test("cdp-registry enforces VIEWER_MAX_CHROME LRU eviction, prunes dead PIDs, an
     /symlink|regular/i,
   );
 });
+
+test("an unconfirmed sleep keeps the victim tracked and refuses the new slot", async (t) => {
+  const appHome = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-cdp-cap-"));
+  t.after(() => rmSync(appHome, { recursive: true, force: true }));
+  const claim = (subdir, now, sendSleep) =>
+    acquireChromeSlot({ appHome, subdir, port: 41000, pid: process.pid, maxChrome: 1, now, sendSleep });
+  await claim("3d", 1000, async () => ({ ok: true }));
+
+  for (const sendSleep of [async () => ({ ok: false }), async () => { throw new Error("socket timeout"); }, async () => undefined]) {
+    const refused = await claim("html", 2000, sendSleep);
+    assert.deepEqual([refused.ok, refused.reason, refused.evicted], [false, "chrome-cap-exhausted", []]);
+    assert.deepEqual(Object.keys(readChromeSlots(appHome)), ["3d"]);
+  }
+
+  // The victim woke again while we were waiting: its "ok" no longer describes the slot we saw.
+  const woke = await claim("html", 3000, async () => {
+    touchChromeSlot({ appHome, subdir: "3d", port: 41000, pid: process.pid, now: 3500 });
+    return { ok: true };
+  });
+  assert.equal(woke.ok, false);
+  assert.deepEqual(Object.keys(readChromeSlots(appHome)), ["3d"]);
+
+  const taken = await claim("html", 4000, async () => ({ ok: true }));
+  assert.deepEqual([taken.ok, taken.evicted], [true, ["3d"]]);
+  assert.deepEqual(Object.keys(readChromeSlots(appHome)), ["html"]);
+});

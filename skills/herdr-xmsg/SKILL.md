@@ -80,8 +80,10 @@ herdr-xmsg doctor [--project <id>] [--local-only] [--mem] [--json]
 - Defaults: 8 members, 2 per host (4 for `local`), `lcdd-master` denied,
   `strict_hosts` off. An unknown key or bad type in `limits` fails closed.
 - Denied or disabled hosts (and unlisted ones under `--strict-hosts on`) are
-  never registered, synced, or woken, and `doctor` does not probe their routes.
-  `sync` exits non-zero while such a route remains.
+  never registered, synced, or woken, and `doctor` (including `--mem`) does not
+  probe them; invalid `limits` stop all `--mem` remote probes. A route with an
+  invalid stored role or account is refused the same way. `sync` exits non-zero
+  while such a route remains.
 - `readonly` members, and every member on an `:ro` host, receive and ack but
   cannot write: queued writes stay in their outbox and `sync` exits non-zero
   until `unregister` (or, for an `:ro` host, until it is `:rw` again).

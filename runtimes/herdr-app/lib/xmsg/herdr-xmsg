@@ -40,6 +40,7 @@ from xmsg_store import (
     registry_read,
     registry_upsert,
     resolve_project_folder,
+    route_error,
 )
 
 DEADLINE = time.monotonic() + 22
@@ -107,6 +108,12 @@ class Project:
 
     def limits(self):
         return merge_limits(self.state.get("limits"))
+
+    def _require_route(self, name):
+        route = self.routes.get(name)
+        bad = route_error(route) if route else None
+        if bad:
+            raise ValueError(f"member {name}: {bad}")
 
     def _require_host(self, host):
         blocked = host_block(self.limits(), host)
@@ -231,6 +238,7 @@ class Project:
         if account is not None and not ACCOUNT_RE.fullmatch(account):
             raise ValueError("invalid account (expected <claude|codex|agy>:<id>)")
         if name in self.routes:
+            self._require_route(name)
             self._require_host(host)
             old = self.routes[name]
             if ((host, terminal) != (old["host"], old["terminal"])
@@ -348,7 +356,9 @@ class Project:
             raise ValueError("invalid body")
         if wake and (to not in self.routes or not self.routes[to]["terminal"]):
             raise ValueError("wake requires one registered terminal")
+        self._require_route(sender)
         if wake:
+            self._require_route(to)
             self._require_host(self.routes[to]["host"])
         identity = [self.state["room"], sender, to, message_key(key)]
         mid = "msg-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
@@ -390,6 +400,7 @@ class Project:
 
     def _commit_peer_outbox(self, name, route, pending, messages, keep):
         """Atomically pre-validate all outbox events before committing to OMS and receipting peer."""
+        self._require_route(name)
         receipts = set()
         posts = []
         rejected = set()
@@ -447,7 +458,7 @@ class Project:
         messages = self.oms("show")["messages"]
         limits, reachable = self.limits(), {}
         for name, route in self.routes.items():
-            blocked = host_block(limits, route["host"])
+            blocked = route_error(route) or host_block(limits, route["host"])
             if blocked:
                 results[name] = {"blocked": blocked}
                 route["last_error"] = blocked

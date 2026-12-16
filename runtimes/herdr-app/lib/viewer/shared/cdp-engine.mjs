@@ -187,15 +187,19 @@ export async function startCdpEngine({
     const saved = await readIframeHash(closing);
     if (saved) sleepingHash = saved;
     page = null;
-    // Input aimed at the old document must not be replayed into the reloaded one.
-    inputs.length = 0;
-    pressed = held = false;
+    dropInput();
     clearTimeout(stillTimer);
     try { server?.close(); } catch {}
     server = null;
     releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
     await closing.close().catch(() => {});
     return { ok: true, sleeping: Boolean(currentTarget), hadChrome: true };
+  }
+
+  // Input aimed at a page that is gone must not be replayed into the next one.
+  function dropInput() {
+    inputs.length = 0;
+    pressed = held = false;
   }
 
   function wakeIfSleeping() {
@@ -265,7 +269,17 @@ export async function startCdpEngine({
     if (page) {
       await page.send("Page.navigate", { url: next.url });
     } else {
-      await acquireChromeSlot({ appHome: HOME, subdir: cacheSubdir, port: listener.address()?.port ?? 0 });
+      const slot = await acquireChromeSlot({ appHome: HOME, subdir: cacheSubdir, port: listener.address()?.port ?? 0 });
+      if (!slot.ok) {
+        server = oldServer;
+        next.close();
+        sleepingHash = hash || sleepingHash;
+        dropInput();
+        lastFrame = null;
+        const message = "Chrome limit reached and the other viewer did not go to sleep. Try again in a moment.";
+        tell({ t: "state", note: note = message });
+        throw new Error(message);
+      }
       await launch(next.url).catch((e) => {
         releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
         throw e;

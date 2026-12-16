@@ -133,25 +133,36 @@ export async function acquireChromeSlot({
 } = {}) {
   const cap = Math.max(1, Number(maxChrome) || 2);
   const root = cacheRoot(appHome);
-  const victims = withSlotsLock(root, () => {
-    const slots = loadSlotsUnlocked(root);
-    const others = Object.values(slots)
-      .filter((s) => s.subdir !== subdir)
-      .sort((a, b) => a.lastActiveAt - b.lastActiveAt);
-    const evictCount = Math.max(0, others.length - (cap - 1));
-    const chosen = others.slice(0, evictCount);
-    for (const v of chosen) delete slots[v.subdir];
-    slots[subdir] = { subdir, port, pid, lastActiveAt: now };
-    saveSlotsUnlocked(root, slots);
-    return chosen;
-  });
-
-  const evicted = [];
-  for (const v of victims) {
-    await sendSleep(v, appHome);
-    evicted.push(v.subdir);
+  const tried = new Set(), evicted = [];
+  // A victim keeps its slot until it confirms; the cap is re-checked under the lock on every pass.
+  for (;;) {
+    const victim = withSlotsLock(root, () => {
+      const slots = loadSlotsUnlocked(root);
+      const others = Object.values(slots)
+        .filter((s) => s.subdir !== subdir)
+        .sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+      if (others.length < cap) {
+        slots[subdir] = { subdir, port, pid, lastActiveAt: now };
+        saveSlotsUnlocked(root, slots);
+        return null;
+      }
+      return others.find((s) => !tried.has(s.subdir)) ?? false;
+    });
+    if (victim === null) return { ok: true, evicted };
+    if (victim === false) return { ok: false, reason: "chrome-cap-exhausted", evicted };
+    tried.add(victim.subdir);
+    const reply = await Promise.resolve().then(() => sendSleep(victim, appHome)).catch(() => null);
+    if (!reply?.ok) continue;
+    withSlotsLock(root, () => {
+      const slots = loadSlotsUnlocked(root);
+      const current = slots[victim.subdir];
+      // Changed since we read it: it woke or was replaced, so this "ok" does not cover it.
+      if (current && (current.pid !== victim.pid || current.lastActiveAt !== victim.lastActiveAt)) return;
+      delete slots[victim.subdir];
+      saveSlotsUnlocked(root, slots);
+      evicted.push(victim.subdir);
+    });
   }
-  return { evicted };
 }
 
 export function touchChromeSlot({ appHome, subdir, port = 0, pid = process.pid, now = Date.now() } = {}) {

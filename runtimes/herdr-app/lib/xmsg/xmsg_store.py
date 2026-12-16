@@ -95,6 +95,16 @@ def host_block(limits, host):
     return None
 
 
+def route_error(route):
+    """Why a stored route's role/account cannot be trusted, or None. A missing role is the legacy worker."""
+    if "role" in route and route["role"] not in ROLES:
+        return f"invalid stored role {route['role']!r}"
+    account = route.get("account")
+    if account is not None and not (isinstance(account, str) and ACCOUNT_RE.fullmatch(account)):
+        return f"invalid stored account {account!r}"
+    return None
+
+
 def _host_counts(routes):
     return Counter(r["host"] for r in routes.values()
                    if isinstance(r, dict) and isinstance(r.get("host"), str))
@@ -134,7 +144,7 @@ def limit_violations(limits, routes):
         if not isinstance(route, dict) or not isinstance(route.get("host"), str):
             continue
         host, role = route["host"], route.get("role", "worker")
-        blocked = host_block(limits, host)
+        blocked = route_error(route) or host_block(limits, host)
         if blocked:
             issues.append(f"member {name}: {blocked}")
         elif not host_rule(limits, host)["allow_write"] and role != "readonly":

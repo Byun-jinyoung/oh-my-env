@@ -1151,5 +1151,82 @@ time.sleep(60)
         self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local"])
         self.assertIn("lcdd-server", report["mem"]["skipped_hosts"])
 
+    def test_s32_invalid_persisted_role_or_account_fails_closed(self):
+        env, log = self._stage3_env()
+        self.cli("init-project", "--expect", "w1")
+        route = self.cli("register", "w1", "--host", "local")
+        box = self.root / "alpha" / route["box"]
+        self.cli("sync")
+        exchange(box, {"outbox": {"n1": dict(exchange(box, {})["binding"], kind="note", to="hub", text="typo write")}})
+        for field, value in (("role", "readOnly"), ("role", ""), ("role", 123), ("role", None),
+                             ("account", "nocolon"), ("account", 7), ("account", "")):
+            with self.subTest(field=field, value=value):
+                self._edit_state(lambda st: st["routes"]["w1"].update({"role": "worker", "account": None, field: value}))
+                self.cli("sync", error=f"invalid stored {field}")
+                self.assertEqual(self.cli("status")["messages"], 0)
+                self.assertEqual(list(exchange(box, {})["outbox"]), ["n1"])
+                self.cli("register", "w1", "--host", "local", error=f"invalid stored {field}")
+
+        # Wake is transport to that member; a remote route with a bad role is never contacted.
+        self.cli("register", "far", "--host", "gpu", "--terminal", "t9")
+        self._edit_state(lambda st: st["routes"]["far"].update(role="admin"))
+        self.cli("send", "--to", "far", "--message-id", "m1", "--text", "x", "--wake",
+                 error="invalid stored role", env=env)
+        self.cli("sync", error="invalid stored role", env=env)
+        self.assertFalse(log.exists(), "member with an invalid route was contacted")
+        self.assertEqual(self.cli("status")["messages"], 0)
+
+        res = subprocess.run([CLI, "--root", self.root, "--project", "alpha", "doctor"], env=env,
+                             text=True, capture_output=True, timeout=25)
+        issues = "\n".join(json.loads(res.stdout)["projects"][0]["issues"])
+        self.assertIn("member w1: invalid stored account", issues)
+        self.assertIn("member far: invalid stored role", issues)
+        self.assertNotIn("herdr-xmsg-peer", log.read_text() if log.exists() else "")
+
+        # Missing keys are the legacy writable worker, and unregister clears a bad route.
+        self.cli("unregister", "--name", "far")
+        self._edit_state(lambda st: [st["routes"]["w1"].pop(k, None) for k in ("role", "account")])
+        self.cli("sync")
+        self.assertEqual(self.cli("status")["messages"], 1)
+
+    def test_s34_doctor_mem_applies_admission_rules_and_aborts_on_invalid_limits(self):
+        from types import SimpleNamespace
+        from xmsg_doctor import run_doctor
+
+        self.cli("init-project", "--expect", "w1")
+        probed = []
+
+        def fake_invoke(cmd, limit=None):
+            if cmd[:2] == ["hc", "exec"]:
+                probed.append(cmd[cmd.index("--on") + 1])
+                return b"1 1 0.1 v24.1.0 1\n"
+            return b""
+
+        def mem(limits):
+            probed.clear()
+            self._edit_state(lambda st: st.update(limits=limits))
+            args = SimpleNamespace(repo=None, project="alpha", root=self.root, local_only=False, mem=True)
+            with patch.dict(os.environ, {"HOME": str(self.root.resolve()), "HERDR_XMSG_MEM_HOSTS": ""}):
+                report, _code = run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
+            return report["mem"]
+
+        strict = mem({"strict_hosts": True, "hosts": {"lcdd-local": {}}})
+        self.assertEqual(probed, ["lcdd-local"])
+        self.assertLessEqual({"lcdd-ai-master", "lcdd-server", "lcdd-master"}, set(strict["skipped_hosts"]))
+
+        for bad in ({"strict_hosts": "yes"}, {"oops": 1}, {"denied_hosts": "lcdd-server"}):
+            with self.subTest(bad=bad):
+                report = mem(bad)
+                self.assertEqual((probed, report["remotes"]), ([], []))
+                self.assertIn("invalid limits", report["error"])
+
+        (self.root / "alpha/project.json").write_text("{not json")
+        probed.clear()
+        args = SimpleNamespace(repo=None, project="alpha", root=self.root, local_only=False, mem=True)
+        with patch.dict(os.environ, {"HOME": str(self.root.resolve())}):
+            report, _code = run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
+        self.assertEqual(probed, [])
+        self.assertIn("alpha", report["mem"]["error"])
+
 if __name__ == "__main__":
     unittest.main()

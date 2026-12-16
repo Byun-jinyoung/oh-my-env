@@ -436,3 +436,22 @@ test("inputs still queued when Chrome sleeps are not replayed into the woken pag
   await pause(3000);
   assert.equal(await reloadedHash(), woken, "pre-sleep arrow keys reached the reloaded page");
 });
+
+test("a Chrome slot that cannot be freed blocks the launch with a clear error", async (t) => {
+  const engine = await isolatedEngine(t, { VIEWER_MAX_CHROME: "1" });
+  const deck = join(engine.dir, "deck.html");
+  writeFileSync(deck, DECK_HTML(1));
+  // A live owner (this test process) that cannot be told to sleep: no engine.json for its subdir.
+  const slots = join(engine.dir, "viewer-cache/chrome-slots.json");
+  const held = { subdir: "3d", port: 1, pid: process.pid, lastActiveAt: 1 };
+  writeFileSync(slots, JSON.stringify({ schema: 1, slots: { "3d": held } }), { mode: 0o600 });
+
+  const refused = await engine.ask({ t: "open", file: deck, watch: false, assets: false });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /Chrome limit/);
+  assert.equal((await engine.ask({ t: "stats" })).chromePid, null);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(slots, "utf8")).slots), ["3d"]);
+
+  rmSync(slots);
+  assert.equal((await engine.ask({ t: "open", file: deck, watch: false, assets: false })).ok, true);
+});

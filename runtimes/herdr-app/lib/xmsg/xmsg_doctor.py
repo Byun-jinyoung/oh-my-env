@@ -20,6 +20,7 @@ from xmsg_store import (
     list_projects,
     merge_limits,
     read_room_log,
+    route_error,
     registry_read,
 )
 
@@ -284,10 +285,12 @@ def _check_project(slug, folder, repo, *, expected_slug=None, local_only, invoke
                 "name": name, "host": host if isinstance(host, str) else "", "reachable": False,
                 "peer_cli": False, "box_ok": False, "latency_ms": 0, "error": err,
             })
-        elif local_only or status == "archived" or limits is None or host_block(limits, host):
-            # Never contact a blocked host, or any host when the deny list cannot be read.
+        elif (local_only or status == "archived" or limits is None
+                or route_error(route) or host_block(limits, host)):
+            # Never contact a blocked host or untrusted route, or any host when the limits cannot be read.
             reason = ("skipped (--local-only)" if local_only else "skipped (archived)" if status == "archived"
-                      else "skipped (invalid limits)" if limits is None else f"skipped ({host_block(limits, host)})")
+                      else "skipped (invalid limits)" if limits is None
+                      else f"skipped ({route_error(route) or host_block(limits, host)})")
             members.append({
                 "name": name, "host": host, "reachable": None,
                 "peer_cli": None, "box_ok": None, "latency_ms": None, "error": reason,
@@ -548,43 +551,51 @@ def _probe_remote_mem(host, invoke_fn, deadline):
         }
 
 
-def _collect_mem_report(targets, projects, *, local_only, invoke_fn, deadline):
-    denied = set(DEFAULT_DENIED_HOSTS)
-    for _slug, folder, _repo, _expected in targets:
-        if folder is not None and (folder / "project.json").is_file() and not (folder / "project.json").is_symlink():
-            try:
-                st = read(folder / "project.json", {})
-                lim = st.get("limits") if isinstance(st, dict) else None
-                if isinstance(lim, dict) and isinstance(lim.get("denied_hosts"), list):
-                    denied.update(h for h in lim["denied_hosts"] if isinstance(h, str) and h)
-                if isinstance(lim, dict) and isinstance(lim.get("hosts"), dict):
-                    denied.update(h for h, rule in lim["hosts"].items()
-                                  if isinstance(rule, dict) and rule.get("enabled") is False)
-            except (OSError, ValueError):
-                pass
+def _target_limits(targets):
+    """(limits per readable project, errors); an unverifiable project.json is an error, a missing one is not."""
+    found, errors = [], []
+    for slug, folder, _repo, _expected in targets:
+        path = None if folder is None else folder / "project.json"
+        if path is None or not (path.exists() or path.is_symlink()):
+            continue
+        try:
+            if path.is_symlink():
+                raise ValueError("project.json is a symlink")
+            state = read(path, None)
+            if not isinstance(state, dict):
+                raise ValueError("invalid project.json")
+            found.append(merge_limits(state.get("limits")))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{slug}: {exc}")
+    return found, errors
 
+
+def _collect_mem_report(targets, projects, *, local_only, invoke_fn, deadline, target_error=None):
+    limits, errors = _target_limits(targets)
+    if target_error:
+        errors.append(target_error)
     env_hosts = os.environ.get("HERDR_XMSG_MEM_HOSTS", "").strip()
     seed = [h.strip() for h in env_hosts.split(",") if h.strip()] if env_hosts else list(DEFAULT_MEM_HOSTS)
-    hosts = []
-    for h in seed:
-        if h != "local" and h not in denied and h not in hosts:
-            hosts.append(h)
-    for proj in projects:
-        for m in proj.get("members", []):
-            h = m.get("host")
-            if isinstance(h, str) and h and h != "local" and h not in denied and h not in hosts:
-                hosts.append(h)
+    seed += [m.get("host") for proj in projects for m in proj.get("members", [])]
+    candidates = dict.fromkeys(h for h in seed if isinstance(h, str) and h and h != "local")
+    # Same admission rule as members: a host any inspected project would refuse is not probed.
+    skipped = set(DEFAULT_DENIED_HOSTS).union(*(lim["denied_hosts"] for lim in limits))
+    skipped.update(h for h in candidates if any(host_block(lim, h) for lim in limits))
+    hosts = [] if errors else [h for h in candidates if h not in skipped]
 
     remotes = []
     if not local_only and hosts:
         with ThreadPoolExecutor(max_workers=min(4, len(hosts))) as pool:
             jobs = [pool.submit(_probe_remote_mem, h, invoke_fn, deadline) for h in hosts]
             remotes = [job.result() for job in jobs]
-    return {
+    report = {
         "local": _measure_local_mem(targets),
         "remotes": remotes,
-        "skipped_hosts": sorted(denied),
+        "skipped_hosts": sorted(skipped),
     }
+    if errors:
+        report["error"] = "remote probing aborted: " + "; ".join(errors)
+    return report
 
 
 def run_doctor(args, *, invoke_fn, deadline):
@@ -598,10 +609,12 @@ def run_doctor(args, *, invoke_fn, deadline):
     top_issues = [*tool_issues, *reg_issues, *skill_issues]
 
     projects = []
+    target_error = None
     try:
         targets = _collect_targets(args)
     except (OSError, ValueError) as exc:
-        top_issues.append(str(exc))
+        target_error = str(exc)
+        top_issues.append(target_error)
         targets = []
 
     for slug, folder, repo, expected_slug in targets:
@@ -623,5 +636,6 @@ def run_doctor(args, *, invoke_fn, deadline):
     }
     if include_mem:
         report["mem"] = _collect_mem_report(
-            targets, projects, local_only=local_only, invoke_fn=invoke_fn, deadline=deadline)
+            targets, projects, local_only=local_only, invoke_fn=invoke_fn, deadline=deadline,
+            target_error=target_error)
     return report, (0 if ok else 1)
