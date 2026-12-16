@@ -43,7 +43,7 @@ export default class AgentUsage extends View {
     if (checking()) return;
 
     const existing = shared("usage.snapshot");
-    if (!existing || (this.role === "dialog" && Date.now() - (existing.at ?? 0) > 60_000)) {
+    if (!existing || this.role === "dialog") {
       this.refresh(cx, false);
     }
     cx.timer.every(POLL_MS, (cx) => {
@@ -245,7 +245,7 @@ export default class AgentUsage extends View {
                     div()
                       .h(4)
                       .rounded(2)
-                      .w_relative(Math.max(0.02, Math.min(1, r.barPct / 100)))
+                      .w(`${Math.max(2, Math.min(100, Math.round(r.barPct)))}%`)
                       .bg(riskColor(t, r.level)),
                   ),
               ),
