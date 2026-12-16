@@ -18,13 +18,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mailbox_io import exchange, format_handoff_text, identifier, message_key, private, read, save
 from xmsg_doctor import run_doctor
 from xmsg_store import (
+    ACCOUNT_RE,
     DEFAULT_POLICY,
     MAX_VIEW_MESSAGES,
     MAX_WOKEN,
+    ROLES,
+    admission_error,
     default_root,
     guard_repo_xmsg,
+    host_block,
+    host_rule,
+    host_slots,
     inspect_xmsg_repo,
     list_projects,
+    merge_limits,
     merge_policy,
     open_lock,
     prune_view_messages,
@@ -98,6 +105,14 @@ class Project:
     def policy(self):
         return merge_policy(self.state.get("policy"))
 
+    def limits(self):
+        return merge_limits(self.state.get("limits"))
+
+    def _require_host(self, host):
+        blocked = host_block(self.limits(), host)
+        if blocked:
+            raise ValueError(blocked)
+
     def _require_writable(self):
         if self.status == "archived":
             raise ValueError("project is archived")
@@ -136,6 +151,9 @@ class Project:
             elif kind == "leave":
                 if event["participant"] in view["joined"]:
                     view["joined"].remove(event["participant"])
+                for message in rows.values():
+                    if event["participant"] in message["pending_for"]:
+                        message["pending_for"].remove(event["participant"])
             elif kind == "message":
                 targets = [event["recipient"]]
                 if event["recipient"] == "all":
@@ -204,24 +222,72 @@ class Project:
         save(self.path, self.state)
         return self.state["room"]
 
-    def register(self, name, host, terminal):
+    def register(self, name, host, terminal, role=None, account=None):
         self._require_writable()
         if name in ("hub", "all"):
             raise ValueError("reserved participant")
         if terminal and (not re.fullmatch("t[a-z0-9]+", terminal) or host == "local"):
             raise ValueError("expected a remote terminal id")
+        if account is not None and not ACCOUNT_RE.fullmatch(account):
+            raise ValueError("invalid account (expected <claude|codex|agy>:<id>)")
         if name in self.routes:
+            self._require_host(host)
             old = self.routes[name]
-            if (host, terminal) != (old["host"], old["terminal"]):
+            if ((host, terminal) != (old["host"], old["terminal"])
+                    or role not in (None, old.get("role", "worker"))
+                    or account not in (None, old.get("account"))):
                 raise ValueError("binding conflict")
             return old
-        route = {"host": host, "box": "xmsg-" + uuid.uuid4().hex, "terminal": terminal}
+        role = role or "worker"
+        refused = admission_error(self.limits(), self.routes, host, role)
+        if refused:
+            raise ValueError(refused)
+        route = {"host": host, "box": "xmsg-" + uuid.uuid4().hex, "terminal": terminal,
+                 "role": role, "account": account}
         self.oms("join", "--participant", name, "--role", "worker", "--parent", "hub")
         self.routes[name] = route
         save(self.path, self.state)
         return route
 
-    def configure(self, *, auto_sync=None, interval=None, wake=None, cooldown=None):
+    def unregister(self, name):
+        self._require_writable()
+        if name not in self.routes:
+            raise ValueError("unknown member")
+        # The mailbox itself is left in place: it may still hold unsent peer events.
+        self.oms("leave", "--participant", name)
+        del self.routes[name]
+        self.state["cursor"].pop(name, None)
+        self.state["expected"] = [n for n in self.state["expected"] if n != name]
+        self.history()
+        save(self.path, self.state)
+        return {"project": self.project_id, "unregistered": name}
+
+    def set_limits(self, *, max_members=None, host_caps=(), deny=(), allow=(), strict_hosts=None):
+        if set(deny) & set(allow):
+            raise ValueError("cannot both deny and allow a host")
+        limits = self.limits()
+        if max_members is not None:
+            limits["max_total_members"] = max_members
+        for spec in host_caps:
+            match = re.fullmatch(r"([a-z][a-z0-9_-]{0,47}):([0-9]{1,4})(?::(rw|ro))?", spec)
+            if not match:
+                raise ValueError(f"invalid --host-cap {spec!r} (expected HOST:N[:rw|ro])")
+            host, cap, mode = match.groups()
+            rule = limits["hosts"][host] = host_rule(limits, host)
+            rule["max_members"] = int(cap)
+            if mode:
+                rule["allow_write"] = mode == "rw"
+        for host in deny:
+            if host not in limits["denied_hosts"]:
+                limits["denied_hosts"].append(host)
+        for host in allow:
+            limits["denied_hosts"] = [h for h in limits["denied_hosts"] if h != host]
+            limits["hosts"][host] = dict(host_rule(limits, host), enabled=True)
+        if strict_hosts is not None:
+            limits["strict_hosts"] = strict_hosts == "on"
+        self.state["limits"] = merge_limits(limits)
+
+    def configure(self, *, auto_sync=None, interval=None, wake=None, cooldown=None, **limit_changes):
         self._require_writable()
         pol = self.policy()
         if auto_sync is not None:
@@ -237,8 +303,12 @@ class Project:
                 raise ValueError("wake cooldown must be >= 0 seconds")
             pol["wake_cooldown_s"] = cooldown
         self.state["policy"] = pol
+        # Only an explicit limit flag writes `limits`; otherwise the defaults stay implicit.
+        if any(value not in (None, []) for value in limit_changes.values()):
+            self.set_limits(**limit_changes)
+        limits = self.limits()
         save(self.path, self.state)
-        return {"project": self.project_id, "policy": pol}
+        return {"project": self.project_id, "policy": pol, "limits": limits}
 
     def set_status(self, new_status):
         if new_status != "archived":
@@ -278,6 +348,8 @@ class Project:
             raise ValueError("invalid body")
         if wake and (to not in self.routes or not self.routes[to]["terminal"]):
             raise ValueError("wake requires one registered terminal")
+        if wake:
+            self._require_host(self.routes[to]["host"])
         identity = [self.state["room"], sender, to, message_key(key)]
         mid = "msg-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
         self.oms("send", "--participant", sender, "--to", to, "--kind", kind,
@@ -320,6 +392,8 @@ class Project:
         """Atomically pre-validate all outbox events before committing to OMS and receipting peer."""
         receipts = set()
         posts = []
+        rejected = set()
+        readonly = route.get("role") == "readonly"
         for key, event in pending.items():
             if (event.get("sender") != name or event.get("room") != self.state["room"]
                     or event.get("project") != self.project_id):
@@ -328,6 +402,8 @@ class Project:
                 if not any(m["id"] == event.get("id") and name in m["targets"] for m in messages):
                     raise ValueError("invalid receipt")
                 receipts.add(event["id"])
+            elif readonly:
+                rejected.add(key)
             else:
                 dest = event.get("to", "hub")
                 if dest not in ("hub", "all") and dest not in self.routes:
@@ -345,27 +421,40 @@ class Project:
         if receipts:
             flags = [part for mid in sorted(receipts) for part in ("--message", mid)]
             self.oms("ack", "--participant", name, *flags)
-        if pending:
+        # Rejected writes stay in the peer outbox: never committed, never silently dropped.
+        # shortcut: the outbox summary holds 64 entries, so 64 stuck writes would also hide later receipts;
+        # unregister the route to clear it.
+        accepted = {key: event for key, event in pending.items() if key not in rejected}
+        if accepted:
             transport(self.project_id, self.folder, route, {
-                "received": pending, "summary": True, "keep": sorted(set(keep) - receipts),
+                "received": accepted, "summary": True, "keep": sorted(set(keep) - receipts),
             })
-        return need_fanout
+        refusal = f"readonly route {name}: {len(rejected)} outbox write(s) rejected" if rejected else None
+        return need_fanout, refusal
 
     def sync_one(self, name, route, messages):
         snapshot, keep, delivered_ids = self._pull_push_transport(name, route, messages)
         pending = snapshot["outbox"]
-        self._commit_peer_outbox(name, route, pending, messages, keep)
+        _fanout, refusal = self._commit_peer_outbox(name, route, pending, messages, keep)
         self.state["cursor"][name] = max((m["seq"] for m in messages), default=self.state["cursor"].get(name, 0))
-        route["last_error"] = None
+        route["last_error"] = refusal
         return {"delivered": len(delivered_ids), "pulled": len(pending)}
 
     def sync_all(self, *, allow_wake=False):
         self._require_writable()
         results, delivered_map, phase1 = {}, {}, {}
         messages = self.oms("show")["messages"]
-        with ThreadPoolExecutor(max(1, min(4, len(self.routes) or 1))) as pool:
+        limits, reachable = self.limits(), {}
+        for name, route in self.routes.items():
+            blocked = host_block(limits, route["host"])
+            if blocked:
+                results[name] = {"blocked": blocked}
+                route["last_error"] = blocked
+            else:
+                reachable[name] = route
+        with ThreadPoolExecutor(max(1, min(4, len(reachable)))) as pool:
             jobs = {name: pool.submit(self._pull_push_transport, name, route, messages)
-                    for name, route in self.routes.items()}
+                    for name, route in reachable.items()}
             for name, job in jobs.items():
                 try:
                     phase1[name] = job.result()
@@ -379,11 +468,13 @@ class Project:
             route = self.routes[name]
             pending = snapshot["outbox"]
             try:
-                if self._commit_peer_outbox(name, route, pending, messages, keep):
-                    need_fanout = True
+                fanout_needed, refusal = self._commit_peer_outbox(name, route, pending, messages, keep)
+                need_fanout = need_fanout or fanout_needed
                 self.state["cursor"][name] = max(max_seq_1, self.state["cursor"].get(name, 0))
-                route["last_error"] = None
+                route["last_error"] = refusal
                 results[name] = {"delivered": len(delivered_ids), "pulled": len(pending)}
+                if refusal:
+                    results[name]["rejected"] = refusal
                 delivered_map[name] = list(delivered_ids)
             except (TypeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
                 results[name] = {"pending": type(exc).__name__}
@@ -394,7 +485,7 @@ class Project:
             max_seq_2 = max((m["seq"] for m in messages2), default=max_seq_1)
             meta = self._member_meta()
             fanout = {}
-            for name, route in self.routes.items():
+            for name, route in reachable.items():
                 if name not in results or "pending" in results[name]:
                     continue
                 request, _addressed, new_inbox, _keep = self._build_inbox_request(
@@ -423,7 +514,7 @@ class Project:
             pol = self.policy()
             if pol["wake_enabled"]:
                 self._maybe_wake(delivered_map, pol)
-        if any("pending" in r for r in results.values()):
+        if any({"pending", "blocked", "rejected"} & r.keys() for r in results.values()):
             raise ValueError(json.dumps(results))
         return results
 
@@ -455,7 +546,9 @@ class Project:
         fields = ("seq", "id", "sender", "recipient", "ts", "text", "pending_for")
         messages = [dict({key: row[key] for key in fields}, kind=row["message_kind"])
                     for row in room["messages"]]
+        limits = self.limits()
         members = [{"name": name, "host": route["host"], "terminal": route["terminal"],
+                    "role": route.get("role", "worker"), "account": route.get("account"),
                     "last_error": route.get("last_error"),
                     "pending_out": sum(name in m["pending_for"] for m in messages)}
                    for name, route in sorted(self.routes.items())]
@@ -463,6 +556,7 @@ class Project:
             "project": self.project_id, "room": room["id"], "status": self.status,
             "repo": str(self.repo) if self.repo is not None else None,
             "policy": self.policy(), "members": members,
+            "limits": limits, "slots": host_slots(limits, self.routes),
             "waiting": sorted(set(self.state["expected"]) - self.routes.keys()),
             "pending": room["pending_count"], "messages": messages,
         }
@@ -473,10 +567,14 @@ class Project:
         if not self.state:
             raise ValueError("initialize project first")
         if args.command == "register":
-            return self.register(args.name, args.host, args.terminal)
+            return self.register(args.name, args.host, args.terminal, args.role, args.account)
+        if args.command == "unregister":
+            return self.unregister(args.name)
         if args.command == "config":
             return self.configure(auto_sync=args.auto_sync, interval=args.interval,
-                                  wake=args.wake, cooldown=args.cooldown)
+                                  wake=args.wake, cooldown=args.cooldown,
+                                  max_members=args.max_members, host_caps=args.host_cap,
+                                  deny=args.deny_host, allow=args.allow_host, strict_hosts=args.strict_hosts)
         if args.command in ("pause", "resume", "archive"):
             return self.set_status({"pause": "paused", "resume": "active", "archive": "archived"}[args.command])
         if args.command == "sync":
@@ -600,6 +698,12 @@ def main():
     reg.add_argument("name", type=identifier)
     reg.add_argument("--host", type=identifier, required=True)
     reg.add_argument("--terminal")
+    reg.add_argument("--role", choices=ROLES)
+    reg.add_argument("--account")
+
+    unreg = commands.add_parser("unregister")
+    _add_common_flags(unreg)
+    unreg.add_argument("--name", type=identifier, required=True)
 
     cfg = commands.add_parser("config")
     _add_common_flags(cfg)
@@ -607,6 +711,11 @@ def main():
     cfg.add_argument("--interval", type=int, default=None)
     cfg.add_argument("--wake", choices=("on", "off"), default=None)
     cfg.add_argument("--cooldown", type=int, default=None)
+    cfg.add_argument("--max-members", type=int)
+    cfg.add_argument("--host-cap", action="append", default=[], metavar="HOST:N[:rw|ro]")
+    cfg.add_argument("--deny-host", action="append", default=[], type=identifier)
+    cfg.add_argument("--allow-host", action="append", default=[], type=identifier)
+    cfg.add_argument("--strict-hosts", choices=("on", "off"))
 
     send = commands.add_parser("send")
     _add_common_flags(send)

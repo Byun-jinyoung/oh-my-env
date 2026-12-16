@@ -9,6 +9,7 @@ import {
   MAX_BODY_BYTES,
   TABS,
   TRIAGE_BUCKETS,
+  describeSlot,
   filterMessages,
   formatTimestamp,
   isBoardReadOnly,
@@ -184,6 +185,44 @@ export function renderHeader(v, t, summary, triage) {
     );
 }
 
+function renderHostSlots(v, t) {
+  const { slots = [], limits, members = [] } = v.board ?? {};
+  return v_flex()
+    .flex_none()
+    .p(12)
+    .gap(6)
+    .rounded(8)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .text_size(12)
+    .child(
+      div()
+        .font_semibold()
+        .text_color(t.foreground)
+        .child(`Host Slots · ${members.length}/${limits?.max_total_members ?? "?"} members${limits?.strict_hosts ? " · strict hosts" : ""}`),
+    )
+    .child(
+      h_flex()
+        .gap(8)
+        .flex_wrap()
+        .children(
+          slots.map((slot) => {
+            const { text, flags } = describeSlot(slot);
+            return h_flex()
+              .gap(4)
+              .items_center()
+              .px(6)
+              .py(2)
+              .rounded(4)
+              .bg(t.raised)
+              .child(div().text_size(11).text_color(flags.length ? t.dim : t.foreground).child(text))
+              .children(flags.map((flag) => badge(t, flag, flag === "OFF" ? t.dim : t.ansi1)));
+          }),
+        ),
+    );
+}
+
 export function renderTriageCard(v, t, item) {
   const { member, live, bucket, reason, snippet, latestSeq, unreadCount } = item;
   const stColor = statusColor(t, live.liveStatus);
@@ -222,6 +261,8 @@ export function renderTriageCard(v, t, item) {
             .child(div().font_semibold().text_size(12.5).text_color(t.foreground).child(member.name))
             .child(badge(t, reason, bColor))
             .child(div().px(5).py(1).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).child(member.host))
+            .when(Boolean(member.account), (el) => el.child(badge(t, member.account, t.accent)))
+            .when(member.role === "readonly", (el) => el.child(badge(t, "ro", t.dim)))
             .when(Boolean(live.address), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(live.address)))
             .when(waiting, (el) => el.child(badge(t, "waiting", t.blocked))),
         )
@@ -502,6 +543,7 @@ export function renderMembersTab(v, t, triage) {
     .overflow_y_scrollbar()
     .p(12)
     .gap(10)
+    .when(Boolean(v.board?.slots?.length), (el) => el.child(renderHostSlots(v, t)))
     .when(!hasMembers, (el) => el.child(div().p(12).text_size(12).text_color(t.dim).child("No registered members in this project.")))
     .children(
       TRIAGE_BUCKETS.filter((b) => triage.buckets[b.id].length > 0).map((b) =>
@@ -545,6 +587,7 @@ export function renderOverviewTab(v, t, summary, triage) {
         .child(statCard(t, "Handoffs", summary.handoffs, t.accent))
         .child(statCard(t, "Members", summary.memberCount)),
     )
+    .when(Boolean(v.board?.slots?.length), (el) => el.child(renderHostSlots(v, t)))
     .child(
       v_flex()
         .p(12)

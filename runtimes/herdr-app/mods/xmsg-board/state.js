@@ -502,6 +502,8 @@ export function parseBoardSnapshot(rawJson, expectedProject = null) {
           terminal: typeof m.terminal === "string" && m.terminal ? m.terminal : null,
           last_error: typeof m.last_error === "string" && m.last_error ? m.last_error : null,
           pending_out: Number.isFinite(Number(m.pending_out)) ? Math.max(0, Number(m.pending_out)) : 0,
+          role: nonEmptyString(m.role) ?? "worker",
+          account: nonEmptyString(m.account),
         }))
     : [];
   const waiting = Array.isArray(parsed.waiting)
@@ -528,7 +530,27 @@ export function parseBoardSnapshot(rawJson, expectedProject = null) {
     ? Math.max(0, Number(parsed.pending))
     : messages.reduce((acc, m) => acc + (m.pending_for.length > 0 ? 1 : 0), 0);
 
-  return { project, room, status, repo, policy, members, waiting, pending, messages };
+  const limits = parsed.limits && typeof parsed.limits === "object" && !Array.isArray(parsed.limits)
+    ? {
+        max_total_members: normalizePositiveInt(parsed.limits.max_total_members, 8),
+        strict_hosts: Boolean(parsed.limits.strict_hosts),
+      }
+    : null;
+  const slots = Array.isArray(parsed.slots)
+    ? parsed.slots
+        .filter((s) => s && typeof s === "object" && nonEmptyString(s.host))
+        .map((s) => ({
+          host: s.host,
+          used: Number(s.used) || 0,
+          max: Number(s.max) || 0,
+          allow_write: Boolean(s.allow_write),
+          enabled: Boolean(s.enabled),
+          denied: Boolean(s.denied),
+          over_cap: Boolean(s.over_cap),
+        }))
+    : [];
+
+  return { project, room, status, repo, policy, members, waiting, pending, messages, limits, slots };
 }
 
 /**
@@ -831,6 +853,14 @@ export function formatTimestamp(ts) {
   if (!ts || typeof ts !== "string") return "";
   const m = ts.match(/T(\d{2}:\d{2}:\d{2})/);
   return m ? m[1] : ts.slice(0, 19);
+}
+
+/** Label and warning flags for one Host Slots row. */
+export function describeSlot(slot) {
+  return {
+    text: `${slot.host} ${slot.used}/${slot.max} ${slot.allow_write ? "rw" : "ro"}`,
+    flags: [slot.denied && "DENIED", !slot.enabled && "OFF", slot.over_cap && "OVER"].filter(Boolean),
+  };
 }
 
 /** Summarize per-project board counts for Overview tab and header badges. */

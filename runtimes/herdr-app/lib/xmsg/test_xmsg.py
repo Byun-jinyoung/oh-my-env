@@ -137,14 +137,14 @@ class ProjectTest(unittest.TestCase):
         board = self.cli("board")
         self.assertEqual(set(board),
                          {"project", "room", "status", "repo", "policy",
-                          "members", "waiting", "pending", "messages"})
+                          "members", "waiting", "pending", "messages", "limits", "slots"})
         self.assertEqual(board["status"], "active")
         self.assertIsNone(board["repo"])
         self.assertEqual(board["policy"], {
             "auto_sync": False, "sync_interval_s": 15,
             "wake_enabled": False, "wake_cooldown_s": 60,
         })
-        self.assertEqual(set(board["members"][0]), {"name", "host", "terminal", "last_error", "pending_out"})
+        self.assertEqual(set(board["members"][0]), {"name", "host", "terminal", "last_error", "pending_out", "role", "account"})
         self.assertEqual(set(board["messages"][0]),
                          {"seq", "id", "sender", "recipient", "kind", "ts", "text", "pending_for"})
         self.assertEqual([m["pending_for"] for m in board["messages"]], [["peer"], []])
@@ -909,6 +909,212 @@ time.sleep(60)
         self.assertEqual(by_host["lcdd-local"]["node_version"], "v24.1.0")
         self.assertEqual(by_host["lcdd-local"]["xmsg_cache_kib"], 16)
 
+
+    def _stage3_env(self):
+        """PATH-shadow `hc` so any transport/wake attempt is recorded and fails without leaving the test."""
+        bin_dir = (self.root / "fake-bin").resolve()
+        bin_dir.mkdir(exist_ok=True)
+        log = bin_dir / "hc.log"
+        fake = bin_dir / "hc"
+        fake.write_text(f"#!/bin/sh\necho \"$@\" >> '{log}'\nexit 1\n")
+        fake.chmod(0o700)
+        return dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}"), log
+
+    def _edit_state(self, fn):
+        path = self.root / self.project / "project.json"
+        state = json.loads(path.read_text())
+        fn(state)
+        path.write_text(json.dumps(state))
+        path.chmod(0o600)
+
+    def test_s31_limits_defaults_validation_and_route_metadata(self):
+        from xmsg_store import DEFAULT_LIMITS, merge_limits
+
+        self.assertEqual(merge_limits(None), {
+            "max_total_members": 8, "default_host_cap": 2, "strict_hosts": False,
+            "denied_hosts": ["lcdd-master"],
+            "hosts": {"local": {"max_members": 4, "allow_write": True, "enabled": True}},
+        })
+        merged = merge_limits({"default_host_cap": 3, "hosts": {"gpu": {"allow_write": False}}})
+        self.assertEqual(merged["hosts"]["gpu"], {"max_members": 3, "allow_write": False, "enabled": True})
+        self.assertEqual(merged["hosts"]["local"]["max_members"], 4)
+        merged["denied_hosts"].append("x")
+        self.assertEqual(DEFAULT_LIMITS["denied_hosts"], ["lcdd-master"])
+        for bad in ([], {"denied_host": []}, {"max_total_members": 0}, {"max_total_members": True},
+                    {"strict_hosts": "off"}, {"denied_hosts": "lcdd-master"},
+                    {"hosts": {"gpu": {"max_members": -1}}}, {"hosts": {"gpu": {"enabled": 0}}},
+                    {"hosts": {"gpu": {"writable": False}}}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid limits"):
+                merge_limits(bad)
+
+        self.cli("init-project", "--expect", "w1")
+        route = self.cli("register", "w1", "--host", "local", "--role", "reviewer", "--account", "claude:alt")
+        self.assertEqual((route["role"], route["account"]), ("reviewer", "claude:alt"))
+        # Omitted flags keep the binding; an explicit different value must not be silently ignored.
+        self.assertEqual(self.cli("register", "w1", "--host", "local"), route)
+        self.cli("register", "w1", "--host", "local", "--role", "readonly", error="binding conflict")
+        self.cli("register", "w1", "--host", "local", "--account", "codex:alt", error="binding conflict")
+        self.cli("register", "w2", "--host", "local", "--account", "nocolon", error="invalid account")
+        self.cli("register", "w2", "--host", "local", "--role", "admin", error="invalid choice")
+        # Routes written before roles existed read as writable workers.
+        self.cli("register", "old", "--host", "local")
+        self._edit_state(lambda st: [st["routes"]["old"].pop(k, None) for k in ("role", "account")])
+
+        board = self.cli("board")
+        self.assertEqual(board["limits"], merge_limits(None))
+        self.assertEqual({m["name"]: (m["role"], m["account"]) for m in board["members"]},
+                         {"old": ("worker", None), "w1": ("reviewer", "claude:alt")})
+        slots = {row["host"]: row for row in board["slots"]}
+        self.assertEqual(slots["local"], {"host": "local", "used": 2, "max": 4, "allow_write": True,
+                                          "enabled": True, "denied": False, "over_cap": False})
+        self.assertEqual((slots["lcdd-master"]["used"], slots["lcdd-master"]["denied"]), (0, True))
+
+    def test_s32_register_fail_closed_config_and_unregister(self):
+        env, _log = self._stage3_env()
+
+        def reg(name, host, *extra, **kw):
+            return self.cli("register", name, "--host", host, *extra, env=env, **kw)
+
+        self.cli("init-project", "--expect", "a", "b")
+        reg("x", "lcdd-master", error="denied")
+        reg("a", "gpu", "--terminal", "t1")
+        reg("b", "gpu", "--terminal", "t2")
+        reg("c", "gpu", "--terminal", "t3", error="host gpu is full")
+
+        cfg = self.cli("config", "--host-cap", "gpu:3:ro", "--host-cap", "big:5")
+        self.assertEqual(cfg["limits"]["hosts"]["gpu"], {"max_members": 3, "allow_write": False, "enabled": True})
+        self.assertEqual(cfg["limits"]["hosts"]["big"]["max_members"], 5)
+        reg("c", "gpu", "--terminal", "t3", error="read-only")
+        reg("c", "gpu", "--terminal", "t3", "--role", "readonly")
+        # A cap without :rw|:ro keeps the current write permission.
+        self.assertFalse(self.cli("config", "--host-cap", "gpu:3")["limits"]["hosts"]["gpu"]["allow_write"])
+
+        self.cli("config", "--max-members", "3")
+        reg("d", "local", error="max_total_members")
+        self.cli("config", "--max-members", "8", "--strict-hosts", "on")
+        reg("d", "mystery", error="unknown host")
+        self.cli("config", "--allow-host", "mystery")
+        reg("d", "mystery")
+        self.cli("config", "--deny-host", "mystery")
+        reg("d", "mystery", error="denied")
+        reg("e", "mystery", error="denied")
+        self.assertNotIn("mystery", self.cli("config", "--allow-host", "mystery")["limits"]["denied_hosts"])
+
+        self.cli("config", "--deny-host", "h", "--allow-host", "h", error="both")
+        for bad in ("gpu", "gpu:-1", "gpu:2:wx", "Bad Host:1"):
+            with self.subTest(bad=bad):
+                self.cli("config", "--host-cap", bad, error="invalid")
+        self.cli("config", "--max-members", "0", error="invalid limits")
+
+        self._edit_state(lambda st: st["limits"]["hosts"]["big"].update(enabled=False))
+        reg("e", "big", error="disabled")
+        self._edit_state(lambda st: st["limits"].update(oops=1))
+        reg("e", "local", error="invalid limits")
+        self._edit_state(lambda st: st["limits"].pop("oops"))
+
+        # unregister frees the slot, drops undeliverable receipts and lifts the join barrier for that name.
+        self.cli("send", "--to", "a", "--message-id", "m1", "--text", "hi")
+        self.assertEqual(self.cli("status")["pending"], 1)
+        self.cli("unregister", "--name", "a")
+        status = self.cli("status")
+        self.assertEqual((status["pending"], status["waiting"]), (0, []))
+        self.assertNotIn("a", status["members"])
+        self.cli("send", "--to", "all", "--message-id", "m2", "--text", "hi")
+        self.cli("unregister", "--name", "a", error="unknown member")
+        reg("a", "local")
+
+    def test_s32_sync_rejects_readonly_writes_and_never_contacts_denied_hosts(self):
+        env, log = self._stage3_env()
+        self.cli("init-project", "--expect", "ro")
+        ro = self.cli("register", "ro", "--host", "local", "--role", "readonly")
+        box = self.root / "alpha" / ro["box"]
+        mid = self.cli("send", "--to", "ro", "--message-id", "m1", "--text", "read me")["id"]
+        self.cli("sync")
+        binding = exchange(box, {})["binding"]
+        exchange(box, {"outbox": {
+            "w1": dict(binding, kind="note", to="hub", text="forbidden write"),
+            "r1": dict(binding, kind="ack", id=mid),
+        }})
+        self.cli("sync", error="readonly route")
+        # The receipt is honoured, the write is neither committed nor silently discarded.
+        status = self.cli("status")
+        self.assertEqual((status["messages"], status["pending"]), (1, 0))
+        self.assertEqual(list(exchange(box, {})["outbox"]), ["w1"])
+
+        remote = self.cli("register", "far", "--host", "gpu", "--terminal", "t9")
+        self.assertEqual(remote["host"], "gpu")
+        self.cli("config", "--deny-host", "gpu")
+        exchange(box, {"received": exchange(box, {})["outbox"]})
+        self.cli("sync", error="host gpu is denied", env=env)
+        self.cli("send", "--to", "far", "--message-id", "m2", "--text", "x", "--wake",
+                 error="host gpu is denied", env=env)
+        self.assertEqual(self.cli("status")["messages"], 1)
+        self.assertFalse(log.exists(), "denied host was contacted")
+
+    def test_s34_doctor_flags_limit_violations_without_probing_denied(self):
+        env, log = self._stage3_env()
+        env["HOME"] = str((self.root / "s34-home").resolve())
+        Path(env["HOME"]).mkdir()
+        repo = (self.root / "s34-repo").resolve()
+        repo.mkdir()
+        self.run_cli("--repo", str(repo), "--project", "audit", "init", "--expect", "w1", home=env["HOME"])
+
+        def doctor():
+            res = subprocess.run([CLI, "doctor", "--repo", str(repo)], env=env,
+                                 text=True, capture_output=True, timeout=25)
+            self.assertNotIn("Traceback", res.stderr)
+            return json.loads(res.stdout)["projects"][0]["issues"]
+
+        pjson = repo / ".xmsg/project.json"
+
+        def write(**changes):
+            state = json.loads(pjson.read_text())
+            state.update(changes)
+            pjson.write_text(json.dumps(state))
+            pjson.chmod(0o600)
+
+        def route(host, role="worker"):
+            return {"host": host, "box": "xmsg-" + "c" * 32, "terminal": "t1", "role": role}
+
+        write(routes={"a": route("lcdd-master"), "b": route("ro-host"), "c": route("local"),
+                      "d": route("local"), "e": route("ro-host", "readonly")},
+              limits={"max_total_members": 4,
+                      "hosts": {"local": {"max_members": 1}, "ro-host": {"allow_write": False}}})
+        issues = "\n".join(doctor())
+        for expected in ("member a: host lcdd-master is denied",
+                         "member b: role worker is not allowed on read-only host ro-host",
+                         "host local is over capacity (2/1)",
+                         "project is over capacity (5/4)"):
+            self.assertIn(expected, issues)
+        self.assertNotIn("member e: role", issues)
+        probes = log.read_text()
+        self.assertIn("ro-host", probes)
+        self.assertNotIn("lcdd-master", probes)
+
+        log.unlink()
+        write(limits={"oops": 1})
+        self.assertIn("invalid limits", "\n".join(doctor()))
+        self.assertFalse(log.exists(), "probed remotes with unreadable limits")
+
+    def test_s34_limits_are_isolated_per_project(self):
+        home = (self.root / "iso-home").resolve()
+        home.mkdir()
+        repos = {}
+        for slug in ("one", "two"):
+            repo = repos[slug] = (self.root / f"iso-{slug}").resolve()
+            repo.mkdir()
+            self.run_cli("--repo", str(repo), "--project", slug, "init", "--expect", "w1", home=home)
+        self.run_cli("--repo", str(repos["one"]), "config", "--host-cap", "local:1", "--deny-host", "gpu", home=home)
+        for slug, repo in repos.items():
+            self.run_cli("--repo", str(repo), "register", "w1", "--host", "local", home=home)
+        self.run_cli("--repo", str(repos["one"]), "register", "w2", "--host", "local", home=home, error="full")
+        self.run_cli("--repo", str(repos["two"]), "register", "w2", "--host", "local", home=home)
+        self.run_cli("--repo", str(repos["two"]), "register", "g", "--host", "gpu", home=home)
+        boards = {slug: self.run_cli("--repo", str(repo), "board", home=home) for slug, repo in repos.items()}
+        self.assertEqual(boards["one"]["limits"]["hosts"]["local"]["max_members"], 1)
+        self.assertEqual(boards["two"]["limits"]["hosts"]["local"]["max_members"], 4)
+        self.assertEqual(boards["two"]["limits"]["denied_hosts"], ["lcdd-master"])
+        self.assertNotIn("limits", json.loads((repos["two"] / ".xmsg/project.json").read_text()))
 
 if __name__ == "__main__":
     unittest.main()

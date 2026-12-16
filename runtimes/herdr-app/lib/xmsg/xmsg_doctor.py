@@ -10,11 +10,15 @@ import time
 
 from mailbox_io import private, read
 from xmsg_store import (
+    DEFAULT_LIMITS,
     check_repo_guards,
     check_state_parents,
     default_root,
+    host_block,
     inspect_xmsg_repo,
+    limit_violations,
     list_projects,
+    merge_limits,
     read_room_log,
     registry_read,
 )
@@ -32,7 +36,7 @@ REMOTE_PROBE_SH = (
     'printf "%s %s\\n" "$p" "$b"'
 )
 DEFAULT_MEM_HOSTS = ("lcdd-local", "lcdd-ai-master", "lcdd-server")
-DEFAULT_DENIED_HOSTS = frozenset(("lcdd-master",))
+DEFAULT_DENIED_HOSTS = frozenset(DEFAULT_LIMITS["denied_hosts"])
 REMOTE_MEM_PROBE_SH = (
     'mt=0; ma=0; l1=0; nv=none; ck=0; '
     '[ -r /proc/meminfo ] && { '
@@ -240,6 +244,12 @@ def _check_project(slug, folder, repo, *, expected_slug=None, local_only, invoke
         issues.append("invalid routes in project.json")
         routes = {}
     cursors = state.get("cursor", {}) if isinstance(state, dict) else {}
+    limits = None
+    try:
+        limits = merge_limits(state.get("limits") if isinstance(state, dict) else None)
+        issues.extend(limit_violations(limits, routes))
+    except ValueError as exc:
+        issues.append(str(exc))
     remote_targets = []
     for name, route in sorted(routes.items()):
         if not isinstance(route, dict):
@@ -274,8 +284,10 @@ def _check_project(slug, folder, repo, *, expected_slug=None, local_only, invoke
                 "name": name, "host": host if isinstance(host, str) else "", "reachable": False,
                 "peer_cli": False, "box_ok": False, "latency_ms": 0, "error": err,
             })
-        elif local_only or status == "archived":
-            reason = "skipped (--local-only)" if local_only else "skipped (archived)"
+        elif local_only or status == "archived" or limits is None or host_block(limits, host):
+            # Never contact a blocked host, or any host when the deny list cannot be read.
+            reason = ("skipped (--local-only)" if local_only else "skipped (archived)" if status == "archived"
+                      else "skipped (invalid limits)" if limits is None else f"skipped ({host_block(limits, host)})")
             members.append({
                 "name": name, "host": host, "reachable": None,
                 "peer_cli": None, "box_ok": None, "latency_ms": None, "error": reason,

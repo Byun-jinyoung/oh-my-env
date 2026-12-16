@@ -1,4 +1,6 @@
-"""Storage, M2 repo guards, policy normalization, room log reader, and registry helpers for herdr-xmsg."""
+"""Storage, M2 repo guards, policy and limits normalization, room log reader, and registry helpers for herdr-xmsg."""
+from collections import Counter
+import copy
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,17 @@ DEFAULT_POLICY = {
 }
 
 
+ROLES = ("worker", "reviewer", "readonly")
+ACCOUNT_RE = re.compile(r"(claude|codex|agy):[a-z0-9][a-z0-9_-]{0,63}")
+DEFAULT_LIMITS = {
+    "max_total_members": 8,
+    "default_host_cap": 2,
+    "strict_hosts": False,
+    "denied_hosts": ["lcdd-master"],
+    "hosts": {"local": {"max_members": 4, "allow_write": True, "enabled": True}},
+}
+
+
 def default_root():
     return Path.home() / ".local/state/herdr-xmsg"
 
@@ -30,6 +43,107 @@ def merge_policy(raw):
             if key in raw:
                 merged[key] = raw[key]
     return merged
+
+
+def _is_count(value, minimum):
+    return type(value) is int and value >= minimum
+
+
+def merge_limits(raw):
+    """Return project limits merged over DEFAULT_LIMITS; unknown keys or bad types raise (fail closed)."""
+    merged = copy.deepcopy(DEFAULT_LIMITS)
+    if raw is None:
+        return merged
+    if not isinstance(raw, dict) or set(raw) - set(DEFAULT_LIMITS):
+        raise ValueError("invalid limits: expected an object with known keys")
+    merged.update({key: value for key, value in raw.items() if key != "hosts"})
+    denied, hosts = merged["denied_hosts"], raw.get("hosts", {})
+    if not _is_count(merged["max_total_members"], 1) or not _is_count(merged["default_host_cap"], 0):
+        raise ValueError("invalid limits: member caps")
+    if type(merged["strict_hosts"]) is not bool:
+        raise ValueError("invalid limits: strict_hosts")
+    if not isinstance(denied, list) or not all(isinstance(h, str) and h for h in denied):
+        raise ValueError("invalid limits: denied_hosts")
+    if not isinstance(hosts, dict):
+        raise ValueError("invalid limits: hosts")
+    for host, entry in hosts.items():
+        rule = host_rule(merged, host)
+        if not isinstance(entry, dict) or set(entry) - set(rule):
+            raise ValueError(f"invalid limits: host {host}")
+        rule.update(entry)
+        if (not _is_count(rule["max_members"], 0) or type(rule["allow_write"]) is not bool
+                or type(rule["enabled"]) is not bool):
+            raise ValueError(f"invalid limits: host {host}")
+        merged["hosts"][host] = rule
+    return merged
+
+
+def host_rule(limits, host):
+    """Effective cap and permissions for one host."""
+    return dict(limits["hosts"].get(host)
+                or {"max_members": limits["default_host_cap"], "allow_write": True, "enabled": True})
+
+
+def host_block(limits, host):
+    """Why this host may not be used at all, or None."""
+    if host in limits["denied_hosts"]:
+        return f"host {host} is denied"
+    if not host_rule(limits, host)["enabled"]:
+        return f"host {host} is disabled"
+    if limits["strict_hosts"] and host not in limits["hosts"]:
+        return f"unknown host {host} (strict_hosts is on)"
+    return None
+
+
+def _host_counts(routes):
+    return Counter(r["host"] for r in routes.values()
+                   if isinstance(r, dict) and isinstance(r.get("host"), str))
+
+
+def host_slots(limits, routes):
+    """One usage row per configured, denied or occupied host."""
+    used = _host_counts(routes)
+    rows = []
+    for host in sorted(set(limits["hosts"]) | set(limits["denied_hosts"]) | set(used)):
+        rule = host_rule(limits, host)
+        rows.append({"host": host, "used": used[host], "max": rule["max_members"],
+                     "allow_write": rule["allow_write"], "enabled": rule["enabled"],
+                     "denied": host in limits["denied_hosts"], "over_cap": used[host] > rule["max_members"]})
+    return rows
+
+
+def admission_error(limits, routes, host, role):
+    """Why a new member may not be registered on host with role, or None."""
+    blocked = host_block(limits, host)
+    if blocked:
+        return blocked
+    rule = host_rule(limits, host)
+    if not rule["allow_write"] and role != "readonly":
+        return f"host {host} is read-only: register with --role readonly"
+    if len(routes) >= limits["max_total_members"]:
+        return f"max_total_members {limits['max_total_members']} reached"
+    if _host_counts(routes)[host] >= rule["max_members"]:
+        return f"host {host} is full (max_members {rule['max_members']})"
+    return None
+
+
+def limit_violations(limits, routes):
+    """Registered routes that the current limits would no longer admit (for doctor)."""
+    issues = []
+    for name, route in sorted(routes.items()):
+        if not isinstance(route, dict) or not isinstance(route.get("host"), str):
+            continue
+        host, role = route["host"], route.get("role", "worker")
+        blocked = host_block(limits, host)
+        if blocked:
+            issues.append(f"member {name}: {blocked}")
+        elif not host_rule(limits, host)["allow_write"] and role != "readonly":
+            issues.append(f"member {name}: role {role} is not allowed on read-only host {host}")
+    issues += [f"host {row['host']} is over capacity ({row['used']}/{row['max']})"
+               for row in host_slots(limits, routes) if row["over_cap"]]
+    if len(routes) > limits["max_total_members"]:
+        issues.append(f"project is over capacity ({len(routes)}/{limits['max_total_members']})")
+    return issues
 
 
 def prune_view_messages(view, max_messages=MAX_VIEW_MESSAGES):
