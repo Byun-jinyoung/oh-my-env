@@ -50,6 +50,7 @@ export async function headless(url, { width = 900, height = 700, scale = 1 } = {
   const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), PROFILE_PREFIX));
   try { writeFileSync(join(profile, ".engine.pid"), `${process.pid}\n`, { mode: 0o600 }); } catch {}
   const proc = spawn(CHROME, ["--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
+    `--force-device-scale-factor=${scale}`,
     "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
     "--disable-background-networking", "--disable-component-update", "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows", "--use-angle=metal", "about:blank"],
@@ -97,7 +98,7 @@ export async function headless(url, { width = 900, height = 700, scale = 1 } = {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
   };
-  const resize = (w, h, s = scale) => send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: s, mobile: false });
+  const resize = (w, h) => send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 0, mobile: false });
   await send("Page.enable");
   await send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await resize(width, height);

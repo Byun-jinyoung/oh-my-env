@@ -14,6 +14,7 @@ test("createFileWatcher detects local direct and atomic-rename saves with deboun
   let hits = 0;
   const watcher = createFileWatcher({ target: { file }, onChange: () => { hits += 1; }, debounceMs: 60 });
   try {
+    await wait(50);
     // Atomic rename (like oma slide or editors writing temp -> rename).
     const tmp = join(dir, ".slides.tmp");
     writeFileSync(tmp, "<h1>v2 atomic</h1>");
@@ -84,6 +85,7 @@ test("createFileWatcher watches linked extraFiles including subdirectories", asy
     debounceMs: 50,
   });
   try {
+    await wait(50);
     writeFileSync(css, "body { color: #222; background: #000; }");
     for (let i = 0; i < 30 && hits === 0; i++) await wait(25);
     assert.equal(hits, 1);

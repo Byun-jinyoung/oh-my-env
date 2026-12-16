@@ -100,22 +100,26 @@ test("viewer-html engine isolates viewer-cache/html, forwards keys/nav, auto-rel
   view.send({ t: "key", type: "keyUp", key: "space" });
   await new Promise((r) => setTimeout(r, 400));
 
+  const frame2Count = view.messages.filter((m) => m.t === "frame").length;
   const tmp = join(deckDir, ".slides.tmp");
   writeFileSync(tmp, DECK_HTML(2));
   renameSync(tmp, deck);
   const meta2 = await until(() => view.messages.findLast((m) => m.t === "meta" && m.reloadSeq >= 2), "auto reload meta2", 6000);
   assert.ok(meta2.reloadSeq >= 2);
+  await until(() => view.messages.filter((m) => m.t === "frame").length > frame2Count, "frame after reload", 6000);
   const hashAfterReload = (await ask({ t: "eval", js: "new URL(document.querySelector('iframe').src).hash" })).value;
   assert.equal(hashAfterReload, "#3");
+  await new Promise((r) => setTimeout(r, 250));
 
   // 2. Click <input id="box"> inside OOPIF, type "a-1" + Backspace -> "a-", verified via reload hash preservation.
   view.send({ t: "mouse", type: "mousePressed", x: 0.2, y: 0.25, button: "left", buttons: 1, clicks: 1, mods: {} });
   view.send({ t: "mouse", type: "mouseReleased", x: 0.2, y: 0.25, button: "left", buttons: 0, clicks: 1, mods: {} });
+  await new Promise((r) => setTimeout(r, 200));
   for (const [k, ch] of [["a", "a"], ["-", "-"], ["1", "1"], ["backspace", ""]]) {
     view.send({ t: "key", type: "keyDown", key: k, keyChar: ch });
     view.send({ t: "key", type: "keyUp", key: k });
   }
-  await new Promise((r) => setTimeout(r, 400));
+  await new Promise((r) => setTimeout(r, 500));
 
   const beforeManual = meta2.reloadSeq;
   view.send({ t: "reload" });
@@ -129,6 +133,33 @@ test("viewer-html engine isolates viewer-cache/html, forwards keys/nav, auto-rel
   writeFileSync(css, "body { outline: 2px solid #0f0; }");
   const meta4 = await until(() => view.messages.findLast((m) => m.t === "meta" && m.reloadSeq > beforeCss), "css asset reload meta4", 6000);
   assert.ok(meta4.reloadSeq > beforeCss);
+
+  // 4. Bug #1 regression: at Retina scale=2 (640x360 -> 1280x720), cross-port OOPIF fills all 4 quadrants (bottom-right not white).
+  const darkHtml = join(deckDir, "dark.html");
+  writeFileSync(darkHtml, "<!doctype html><style>html,body{margin:0;height:100%;background:#0f172a}</style><body></body>");
+  const beforeDark = view.messages.filter((m) => m.t === "frame").length;
+  assert.equal((await ask({ t: "open", file: darkHtml })).ok, true);
+  const darkFrame = await until(() => view.messages.filter((m) => m.t === "frame").length > beforeDark && view.messages.findLast((m) => m.t === "frame"), "dark frame", 6000);
+  const b64 = readFileSync(join(home, darkFrame.file)).toString("base64");
+  const quad = (await ask({
+    t: "eval",
+    js: `new Promise((ok, fail) => {
+      const img = new Image();
+      img.onload = () => {
+        const c = Object.assign(document.createElement("canvas"), { width: img.naturalWidth, height: img.naturalHeight });
+        const ctx = c.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const tl = [...ctx.getImageData(Math.floor(c.width * 0.25), Math.floor(c.height * 0.25), 1, 1).data];
+        const br = [...ctx.getImageData(Math.floor(c.width * 0.75), Math.floor(c.height * 0.75), 1, 1).data];
+        ok({ w: c.width, h: c.height, tl, br });
+      };
+      img.onerror = () => fail(new Error("bad jpeg"));
+      img.src = "data:image/jpeg;base64,${b64}";
+    })`,
+  })).value;
+  assert.equal(quad.w, 1280);
+  assert.equal(quad.h, 720);
+  assert.ok(quad.br[0] < 50 && quad.br[1] < 60 && quad.br[2] < 80, `OOPIF clipped at Retina 2x (bottom-right RGBA=${JSON.stringify(quad.br)})`);
 
   // Non-HTML file rejected cleanly.
   const bad = await ask({ t: "open", file: join(home, "model.pdb") });
@@ -177,4 +208,58 @@ test("viewer-html open.mjs handles local/remote defaults, flags, and symlink gua
   } finally {
     rmSync(other, { recursive: true, force: true });
   }
+});
+
+test("INITIAL_GRACE keeps cold engine alive past GRACE before first view, then GRACE quits after view disconnects", async (t) => {
+  const gHome = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-html-grace-"));
+  const gInfo = join(gHome, "viewer-cache/html/engine.json");
+  const gHtml = join(gHome, "hello.html");
+  writeFileSync(gHtml, "<!doctype html><body>grace</body>");
+  const proc = spawn(process.execPath, [here("engine.mjs")], {
+    env: { ...process.env, HERDR_APP_HOME: gHome, VIEWER_GRACE_MS: "300", VIEWER_INITIAL_GRACE_MS: "1500" },
+    stdio: "inherit",
+  });
+  const exited = new Promise((ok) => proc.once("exit", (code) => ok(code)));
+  t.after(async () => {
+    if (proc.exitCode === null) {
+      proc.kill();
+      await exited;
+    }
+    rmSync(gHome, { recursive: true, force: true });
+  });
+
+  await until(() => existsSync(gInfo), "grace engine.json");
+  const { port: gPort, token: gToken } = JSON.parse(readFileSync(gInfo, "utf8"));
+  const gClient = (hello) => {
+    const messages = [], s = net.connect(gPort, "127.0.0.1");
+    let rest = "";
+    s.setEncoding("utf8").on("error", () => {}).on("data", (d) => {
+      const l = (rest + d).split("\n");
+      rest = l.pop();
+      messages.push(...l.filter(Boolean).map((x) => JSON.parse(x)));
+    });
+    const send = (m) => s.write(JSON.stringify(m) + "\n");
+    send(hello);
+    return { messages, send, close: () => s.destroy(), closed: new Promise((ok) => s.on("close", ok)) };
+  };
+  const gAsk = async (m) => { const c = gClient({ t: "hello", role: "launcher", token: gToken }); c.send(m); await c.closed; return c.messages[0]; };
+
+  // Stay alive >600ms (>2x GRACE=300ms) while no view has ever connected.
+  await new Promise((r) => setTimeout(r, 650));
+  assert.equal(proc.exitCode, null, "engine quit prematurely before INITIAL_GRACE");
+  assert.deepEqual(await gAsk({ t: "views" }), { ok: true, views: 0 });
+  assert.equal((await gAsk({ t: "open", file: gHtml, watch: false, assets: false })).ok, true);
+
+  // Connect first view, receive initial state/frame, then disconnect -> must quit on short GRACE (~300ms, <900ms).
+  const v = gClient({ t: "hello", role: "view", token: gToken });
+  await until(() => v.messages.some((m) => m.t === "frame" || m.t === "state"), "view initial payload", 5000);
+  const t0 = Date.now();
+  v.close();
+  const code = await Promise.race([
+    exited,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("engine did not quit within post-disconnect GRACE")), 1000)),
+  ]);
+  assert.equal(code, 0);
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(existsSync(join(gHome, "viewer-cache/html")), false);
 });

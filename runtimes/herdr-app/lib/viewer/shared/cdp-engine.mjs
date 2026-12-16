@@ -17,7 +17,9 @@ import { createFileWatcher } from "./watch.mjs";
 
 const HOME = process.env.HERDR_APP_HOME?.trim() || join(homedir(), ".config/herdr-app");
 const SCALE = Number(process.env.VIEWER_SCALE ?? 2), QUALITY = Number(process.env.VIEWER_QUALITY ?? 75);
-const KEEP = 8, GRACE = 15000, STILL = 250, MAX_LINE = 64 * 1024, MAX_STATS = 2000;
+const KEEP = 8, STILL = 250, MAX_LINE = 64 * 1024, MAX_STATS = 2000;
+const GRACE = Number(process.env.VIEWER_GRACE_MS ?? 15000);
+const INITIAL_GRACE = Number(process.env.VIEWER_INITIAL_GRACE_MS ?? 120000);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
 const pushStat = (arr, v) => { arr.push(v); if (arr.length > MAX_STATS) arr.splice(0, arr.length - MAX_STATS); };
 
@@ -170,7 +172,10 @@ export async function startCdpEngine({
   }
 
   let opening = Promise.resolve();
-  const open = (target, opts = {}) => (opening = opening.catch(() => {}).then(() => load(target, opts)));
+  const open = (target, opts = {}) => {
+    if (!everConnected && !views.size) armGrace(INITIAL_GRACE);
+    return (opening = opening.catch(() => {}).then(() => load(target, opts)));
+  };
   async function load(target, { isReload = false } = {}) {
     const asked = target.machine ? target.path : target.file;
     const ext = extname(asked).toLowerCase();
@@ -222,8 +227,9 @@ export async function startCdpEngine({
       refusedCount: prepared.refused?.length ?? 0,
       reloadSeq,
     };
-    tell(lastMeta);
     await cast();
+    tell(lastMeta);
+    if (!everConnected && !views.size) armGrace(INITIAL_GRACE);
   }
 
   async function launch(url) {
@@ -336,8 +342,11 @@ export async function startCdpEngine({
       gapP95: pick(gaps(stats.frames), 0.95), inputToFrameP50: pick(stats.inputToFrame, 0.5), inputToFrameP95: pick(stats.inputToFrame, 0.95) };
   }
 
-  let graceTimer = null, pingTimer = null, quitting = false;
-  const armGrace = () => { clearTimeout(graceTimer); graceTimer = setTimeout(() => { if (!views.size) quit(0); }, GRACE); };
+  let graceTimer = null, pingTimer = null, quitting = false, everConnected = false;
+  const armGrace = (ms = everConnected ? GRACE : INITIAL_GRACE) => {
+    clearTimeout(graceTimer);
+    graceTimer = setTimeout(() => { if (!views.size) quit(0); }, ms);
+  };
   async function quit(code = 0) {
     if (quitting) return;
     quitting = true;
@@ -361,7 +370,7 @@ export async function startCdpEngine({
   const listener = net.createServer((socket) => {
     let rest = "", handlers = null;
     socket.setNoDelay(true).setEncoding("utf8");
-    socket.on("error", () => {}).on("close", () => { if (views.delete(socket)) armGrace(); });
+    socket.on("error", () => {}).on("close", () => { if (views.delete(socket) && !views.size) armGrace(GRACE); });
     socket.on("data", (chunk) => {
       const lines = (rest + chunk).split("\n");
       rest = lines.pop();
@@ -374,6 +383,8 @@ export async function startCdpEngine({
           if (m?.t !== "hello" || given.length !== want.length || !timingSafeEqual(given, want)) return socket.destroy();
           handlers = m.role === "view" ? fromView : fromLauncher;
           if (m.role === "view") {
+            everConnected = true;
+            clearTimeout(graceTimer);
             views.add(socket);
             if (lastMeta) tell(lastMeta, [socket]);
             tell(lastFrame ?? { t: "state", note }, [socket]);

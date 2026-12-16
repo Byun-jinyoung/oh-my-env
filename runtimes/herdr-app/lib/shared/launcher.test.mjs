@@ -13,6 +13,7 @@ import {
   guardAppHome,
   openOrReusePane,
   resolveAppHome,
+  resolveTerminalPane,
   splitPaneWithRetry,
   syncModDir,
   writeIfChanged,
@@ -120,4 +121,46 @@ test("extractHerdrError, splitPaneWithRetry, and openOrReusePane handle reuse, c
     }),
     /fatal/,
   );
+});
+
+test("resolveTerminalPane & openOrReusePane target calling HC_TERMINAL_ID pane and fail open cleanly", () => {
+  const lsJson = JSON.stringify({
+    spaces: [
+      {
+        name: "Remote",
+        machine: "lcdd-local",
+        tabs: [{ terminals: [{ terminal: "lcdd-local/t7", pane: "p-remote-7" }, { terminal: "lcdd-local/t140", pane: "p-remote-140" }] }],
+      },
+      {
+        name: "Local",
+        machine: null,
+        tabs: [{ terminals: [{ terminal: "t7", pane: "p-local-7" }, { terminal: "t11v", pane: "p-local-11v" }] }],
+      },
+    ],
+  });
+  const fakeLs = (args) => {
+    assert.deepEqual(args, ["ls"]);
+    return lsJson;
+  };
+  assert.equal(resolveTerminalPane(fakeLs, "t7"), "p-local-7");
+  assert.equal(resolveTerminalPane(fakeLs, "lcdd-local/t7"), "p-remote-7");
+  assert.equal(resolveTerminalPane(fakeLs, "t140"), "p-remote-140");
+  assert.equal(resolveTerminalPane(fakeLs, ""), null);
+  assert.equal(resolveTerminalPane(fakeLs, "t999"), null);
+  assert.equal(resolveTerminalPane(() => { throw new Error("offline"); }, "t11v"), null);
+
+  let splitPayload = null;
+  openOrReusePane({
+    modName: "demo",
+    payload: { x: 1 },
+    execEnv: { HC_TERMINAL_ID: "t11v" },
+    runFn: (args) => {
+      if (args[1] === "demo.reload") throw new Error("not open");
+      if (args[0] === "ls") return lsJson;
+      if (args[0] === "status") return '{"focused_pane":"p-other-tab"}';
+      if (args[1] === "pane.split") splitPayload = JSON.parse(args[2]);
+      return "{}";
+    },
+  });
+  assert.deepEqual(splitPayload, { direction: "right", mod: "demo", pane: "p-local-11v", props: { x: 1 } });
 });

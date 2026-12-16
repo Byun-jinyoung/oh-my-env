@@ -20,13 +20,14 @@ import {
   guardAppHome as sharedGuardAppHome,
   openOrReusePane,
   resolveAppHome,
+  resolveTerminalPane,
   splitPaneWithRetry as sharedSplitPaneWithRetry,
   syncModDir as sharedSyncModDir,
   writeJsonAtomic,
 } from "../../shared/launcher.mjs";
 import { parseTarget } from "../shared/remote.mjs";
 
-export { assertSafeChain, extractHerdrError, resolveAppHome };
+export { assertSafeChain, extractHerdrError, resolveAppHome, resolveTerminalPane };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MOD_SRC = join(HERE, "mod");
@@ -71,7 +72,7 @@ export function splitPaneWithRetry(runFn, splitArgs, opts = {}) {
 
 export function planOpen(
   argv,
-  { env = process.env, userHome = homedir(), fetcher = FETCHER_BIN, installedMode = !HAS_BUNDLED_MOD } = {},
+  { env = process.env, userHome = homedir(), fetcher = FETCHER_BIN, installedMode = !HAS_BUNDLED_MOD, pane = null } = {},
 ) {
   const { target, flags } = parseTarget(argv, ["allow-live", "uninstall", "dry-run"]);
   const homeInfo = resolveAppHome(env, userHome);
@@ -126,7 +127,12 @@ export function planOpen(
     dryRun: Boolean(flags["dry-run"]),
     commands: [
       ["herdr-app", "do", `${MOD_NAME}.reload`],
-      ["herdr-app", "do", "pane.split", JSON.stringify({ direction: "right", mod: MOD_NAME, props: payload })],
+      [
+        "herdr-app",
+        "do",
+        "pane.split",
+        JSON.stringify({ direction: "right", mod: MOD_NAME, ...(pane ? { pane } : {}), props: payload }),
+      ],
     ],
   };
 }

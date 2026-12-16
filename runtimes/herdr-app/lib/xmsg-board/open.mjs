@@ -26,6 +26,7 @@ import {
   guardAppHome as sharedGuardAppHome,
   openOrReusePane,
   resolveAppHome,
+  resolveTerminalPane,
   splitPaneWithRetry as sharedSplitPaneWithRetry,
   syncModDir as sharedSyncModDir,
   writeJsonAtomic,
@@ -42,7 +43,7 @@ const MOD_NAME = "xmsg-board";
 export const MOD_FILES = ["main.js", "state.js", "ui.js", "views.js", "mod.json"];
 const Q1_HINT = "Use `./viewer/isolated-herdr.sh run node xmsg-board/open.mjs --demo` or pass `--allow-live`.";
 
-export { assertSafeChain, extractHerdrError, resolveAppHome };
+export { assertSafeChain, extractHerdrError, resolveAppHome, resolveTerminalPane };
 
 export function guardAppHome(homeInfo, allowLive) {
   return sharedGuardAppHome(homeInfo, allowLive, Q1_HINT);
@@ -109,7 +110,7 @@ export function seedDemoRoot({ bin = XMSG_BIN, baseTmp = tmpdir(), env = process
 
 export function planOpen(
   argv,
-  { env = process.env, userHome = homedir(), bin = XMSG_BIN, installedMode = !HAS_BUNDLED_MOD } = {},
+  { env = process.env, userHome = homedir(), bin = XMSG_BIN, installedMode = !HAS_BUNDLED_MOD, pane = null } = {},
 ) {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -173,7 +174,12 @@ export function planOpen(
     modDir, targetFile, bin, demo, repo, root, project, pinned, props, dryRun: Boolean(values["dry-run"]),
     commands: [
       ["herdr-app", "do", `${MOD_NAME}.reload`],
-      ["herdr-app", "do", "pane.split", JSON.stringify({ direction: "right", mod: MOD_NAME, props })],
+      [
+        "herdr-app",
+        "do",
+        "pane.split",
+        JSON.stringify({ direction: "right", mod: MOD_NAME, ...(pane ? { pane } : {}), props }),
+      ],
     ],
   };
 }

@@ -211,10 +211,42 @@ export function splitPaneWithRetry(
   }
 }
 
+/** Resolve `HC_TERMINAL_ID` to its Herdr `pane` id via `herdr-app ls` (null fail-open). */
+export function resolveTerminalPane(
+  execHerdr = runHerdr,
+  terminalId = process.env.HC_TERMINAL_ID,
+  execEnv = process.env,
+) {
+  if (typeof terminalId !== "string" || !terminalId.trim()) return null;
+  const id = terminalId.trim();
+  try {
+    const spaces = JSON.parse(execHerdr(["ls"], execEnv))?.spaces;
+    if (!Array.isArray(spaces)) return null;
+    const terms = [];
+    for (const sp of spaces) {
+      for (const tb of sp?.tabs ?? []) {
+        for (const tm of tb?.terminals ?? []) {
+          if (typeof tm?.terminal === "string" && typeof tm?.pane === "string" && tm.pane) {
+            terms.push(tm);
+          }
+        }
+      }
+    }
+    const exact = terms.find((t) => t.terminal === id);
+    if (exact) return exact.pane;
+    if (!id.includes("/")) {
+      const sub = terms.find((t) => t.terminal.endsWith(`/${id}`));
+      if (sub) return sub.pane;
+    }
+  } catch {}
+  return null;
+}
+
 /** Reuse an existing mod pane via `<modName>.reload` or split right and restore previous pane focus. */
 export function openOrReusePane({
   modName,
   payload,
+  pane = null,
   execEnv,
   runFn = runHerdr,
   maxWaitMs = MOD_DISCOVERY_WAIT_MS,
@@ -225,6 +257,7 @@ export function openOrReusePane({
     runFn(["do", `${modName}.reload`], execEnv);
     return "reused";
   } catch {
+    const targetPane = pane ?? resolveTerminalPane(runFn, execEnv?.HC_TERMINAL_ID, execEnv);
     let before = null;
     try {
       before = JSON.parse(runFn(["status"], execEnv)).focused_pane ?? null;
@@ -233,7 +266,16 @@ export function openOrReusePane({
     }
     splitPaneWithRetry(
       (splitArgs) => runFn(splitArgs, execEnv),
-      ["do", "pane.split", JSON.stringify({ direction: "right", mod: modName, props: payload })],
+      [
+        "do",
+        "pane.split",
+        JSON.stringify({
+          direction: "right",
+          mod: modName,
+          ...(targetPane ? { pane: targetPane } : {}),
+          props: payload,
+        }),
+      ],
       { modName, maxWaitMs, pollMs, sleepFn },
     );
     if (before) {

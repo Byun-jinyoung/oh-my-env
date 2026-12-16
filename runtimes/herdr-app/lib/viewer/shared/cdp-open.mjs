@@ -10,6 +10,7 @@ import {
   canonicalPath,
   guardAppHome,
   resolveAppHome,
+  resolveTerminalPane,
   splitPaneWithRetry,
 } from "../../shared/launcher.mjs";
 import { KINDS } from "./kinds.mjs";
@@ -67,11 +68,11 @@ export function createCdpLauncher({
     return null;
   }
 
-  async function split(wait = 2500) {
+  async function split(wait = 2500, pane = null) {
     try {
       return splitPaneWithRetry(
         (args) => herdr(...args),
-        ["do", "pane.split", JSON.stringify({ direction: "right", mod: modName })],
+        ["do", "pane.split", JSON.stringify({ direction: "right", mod: modName, ...(pane ? { pane } : {}) })],
         { modName, maxWaitMs: wait },
       );
     } catch (e) {
@@ -127,7 +128,8 @@ export function createCdpLauncher({
       return console.log(`removed the ${modName} mod; close its pane if one is still open${links ? `, and take "${modName}" out of link_handlers in your layout (setup.sh sync puts both back)` : ""}`);
     }
     if (flags["install-links"]) { install(true); return console.log(`Cmd-click paths for ${modName} now open in the viewer pane`); }
-    const clicked = argv[0] === "--link" ? fromLink(JSON.parse(argv[1])) : null;
+    const rawLink = argv[0] === "--link" ? JSON.parse(argv[1]) : null;
+    const clicked = rawLink ? fromLink(rawLink) : null;
     const what = clicked ?? target;
     if (!what) throw new Error(`usage: ${usage}`);
     const asked = what.machine ? what.path : what.file;
@@ -146,8 +148,9 @@ export function createCdpLauncher({
     install(false);
     const { views } = await engine();
     if (!views) {
+      const pane = rawLink?.source?.pane || resolveTerminalPane((args) => herdr(...args));
       const before = JSON.parse(herdr("status")).focused_pane;
-      await split();
+      await split(2500, pane);
       if (before) herdr("do", "pane.focus", JSON.stringify({ pane: before }));
     }
     const result = await ask({ t: "open", ...what, assets, watch, allowNet, wait: !clicked });

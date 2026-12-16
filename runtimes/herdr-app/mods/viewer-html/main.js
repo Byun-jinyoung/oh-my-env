@@ -128,10 +128,11 @@ export default class HtmlPane extends View {
   syncStageSize(force = false) {
     const stage = this.stageSize();
     if (!stage) return;
-    const key = `${stage.width}x${stage.height}`;
+    const vp = this.fitMode === "16:9" ? { w: 1280, h: 720 } : { w: stage.width, h: stage.height };
+    const key = `${vp.w}x${vp.h}`;
     if (!force && this.sentStage === key) return;
     this.sentStage = key;
-    this.send({ t: "size", w: stage.width, h: stage.height });
+    this.send({ t: "size", w: vp.w, h: vp.h });
   }
 
   send(message) {
