@@ -779,6 +779,136 @@ time.sleep(60)
         self.assertIn("invalid route", by_name["missing-box"]["error"])
         self.assertFalse(by_name["bad-shape"]["reachable"])
 
+    def test_s24_view_retention_and_compact(self):
+        from xmsg_store import MAX_VIEW_MESSAGES, prune_view_messages
+        self.assertEqual(MAX_VIEW_MESSAGES, 500)
+
+        # Pure helper check: unacked messages are always retained alongside newest max_messages settled.
+        view = {
+            "messages": {
+                f"m{i}": {"id": f"m{i}", "seq": i, "pending_for": (["peer"] if i in (1, 2) else [])}
+                for i in range(1, 9)
+            },
+            "pruned_count": 0,
+        }
+        dropped = prune_view_messages(view, max_messages=3)
+        self.assertEqual(dropped, 3)
+        self.assertEqual(view["pruned_count"], 3)
+        self.assertEqual(view["min_seq"], 1)
+        self.assertEqual(sorted(m["seq"] for m in view["messages"].values()), [1, 2, 6, 7, 8])
+
+        # CLI compact integration: 6 settled + 2 pending -> compact --max-messages 3 keeps 2 pending + 3 newest settled.
+        home = (self.root / "compact-home").resolve()
+        home.mkdir()
+        repo = (self.root / "compact-repo").resolve()
+        repo.mkdir()
+        self.run_cli("--repo", str(repo), "--project", "cproj", "init", "--expect", "peer", home=home)
+        route = self.run_cli("--repo", str(repo), "register", "peer", "--host", "local", home=home)
+        mids = []
+        for i in range(1, 9):
+            mid = self.run_cli("--repo", str(repo), "send", "--to", "peer",
+                               "--message-id", f"msg-{i}", "--text", f"payload-{i}-" + ("x" * 120),
+                               home=home)["id"]
+            mids.append(mid)
+        self.run_cli("--repo", str(repo), "sync", home=home)
+        folder = repo / ".xmsg" / route["box"]
+        binding = exchange(folder, {})["binding"]
+        # Ack first 6 messages, leaving the last 2 pending.
+        receipts = {f"r{i}": dict(binding, kind="ack", id=mids[i]) for i in range(6)}
+        exchange(folder, {"outbox": receipts})
+        self.run_cli("--repo", str(repo), "sync", home=home)
+
+        res = self.run_cli("--repo", str(repo), "compact", "--max-messages", "3", home=home)
+        self.assertEqual(res["project"], "cproj")
+        self.assertEqual(res["pruned_now"], 3)
+        self.assertEqual(res["pruned_total"], 3)
+        self.assertEqual(res["kept_messages"], 5)
+        self.assertEqual(res["pending_kept"], 2)
+        self.assertLess(res["after_bytes"], res["before_bytes"])
+
+        # Remaining 2 pending messages can still be acked cleanly after compaction.
+        receipts2 = {f"r{i}": dict(binding, kind="ack", id=mids[i]) for i in range(6, 8)}
+        exchange(folder, {"outbox": receipts2})
+        self.run_cli("--repo", str(repo), "sync", home=home)
+        board = self.run_cli("--repo", str(repo), "board", home=home)
+        self.assertEqual(board["pending"], 0)
+
+    def test_s24_mailbox_max_bytes_fail_closed(self):
+        from mailbox_io import MAX_MAILBOX_BYTES
+        self.assertEqual(MAX_MAILBOX_BYTES, 512 * 1024)
+        box_dir = self.root / "box-limit"
+        box_dir.mkdir(mode=0o700)
+        exchange(box_dir, {"inbox": {"k0": {"text": "ok"}}})
+        before = (box_dir / "mail.json").read_bytes()
+        huge = {f"k{i}": {"text": "A" * 4096} for i in range(1, 151)}  # > 600 KiB
+        with self.assertRaisesRegex(ValueError, "limit|bytes"):
+            exchange(box_dir, {"inbox": huge})
+        self.assertEqual((box_dir / "mail.json").read_bytes(), before)
+        self.assertEqual([p.name for p in box_dir.iterdir()], ["mail.json"])
+
+    def test_s23_doctor_mem_local_and_remote_skips_denied(self):
+        from types import SimpleNamespace
+        from xmsg_doctor import run_doctor
+
+        home = (self.root / "mem-home").resolve()
+        home.mkdir()
+        repo = (self.root / "mem-repo").resolve()
+        repo.mkdir()
+        app_home = home / ".config/herdr-app"
+        cache_dir = app_home / "viewer-cache/image"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "sample.png").write_bytes(b"x" * 2048)
+
+        tmp_root = (self.root / "mem-tmp").resolve()
+        tmp_root.mkdir()
+        orphan = tmp_root / "herdr-viewer-b-dead1"
+        orphan.mkdir()
+        (orphan / ".engine.pid").write_text("999999\n")
+        (orphan / "blob").write_bytes(b"y" * 1024)
+
+        self.run_cli("--repo", str(repo), "--project", "memproj", "init", "--expect", "w1", home=home)
+        res = subprocess.run(
+            [CLI, "doctor", "--mem", "--json", "--local-only", "--repo", str(repo)],
+            text=True, capture_output=True, timeout=25,
+            env=dict(os.environ, HOME=str(home), HERDR_APP_HOME=str(app_home), TMPDIR=str(tmp_root)),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        rep = json.loads(res.stdout)
+        self.assertIn("mem", rep)
+        local = rep["mem"]["local"]
+        self.assertGreaterEqual(local["viewer_cache_bytes"], 2048)
+        self.assertEqual(local["orphan_profiles"]["count"], 1)
+        self.assertGreaterEqual(local["orphan_profiles"]["bytes"], 1024)
+        self.assertGreater(local["xmsg_bytes"], 0)
+        self.assertIsInstance(local["viewer_procs"], list)
+        self.assertEqual(rep["mem"]["remotes"], [])
+        self.assertIn("lcdd-master", rep["mem"]["skipped_hosts"])
+
+        # Remote mem probe via mock invoke_fn: probes 3 Linux hosts in parallel and NEVER touches lcdd-master.
+        probed = []
+        def fake_invoke(cmd, limit=None):
+            if cmd[:2] == ["hc", "exec"]:
+                host = cmd[cmd.index("--on") + 1]
+                probed.append(host)
+                return b"65536000 32768000 0.42 v24.1.0 16\n"
+            return b""
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            args = SimpleNamespace(repo=repo, project=None, root=None, local_only=False, mem=True)
+            rep2, _code = run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+        self.assertNotIn("lcdd-master", probed)
+        self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local", "lcdd-server"])
+        by_host = {r["host"]: r for r in rep2["mem"]["remotes"]}
+        self.assertTrue(all(by_host[h]["reachable"] for h in ("lcdd-local", "lcdd-ai-master", "lcdd-server")))
+        self.assertEqual(by_host["lcdd-local"]["mem_total_kib"], 65536000)
+        self.assertEqual(by_host["lcdd-local"]["node_version"], "v24.1.0")
+        self.assertEqual(by_host["lcdd-local"]["xmsg_cache_kib"], 16)
+
 
 if __name__ == "__main__":
     unittest.main()

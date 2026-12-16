@@ -17,6 +17,7 @@ export function createFileWatcher({
   onChange,
   debounceMs = 150,
   remotePollMs = 2000,
+  maxBackoffMs = 30000,
   isPaused = () => false,
   statRemoteFn = null,
 } = {}) {
@@ -27,32 +28,46 @@ export function createFileWatcher({
     if (typeof statRemoteFn !== "function") return { close() {} };
     let lastSig = null;
     let polling = false;
+    let delay = remotePollMs;
+    let timer = null;
+    const armNext = () => {
+      if (closed) return;
+      clearTimeout(timer);
+      timer = setTimeout(poll, delay);
+      timer.unref?.();
+    };
     const poll = async () => {
-      if (closed || polling || isPaused()) return;
+      if (closed || polling) return;
+      if (isPaused()) {
+        delay = remotePollMs;
+        armNext();
+        return;
+      }
       polling = true;
       try {
         const res = await statRemoteFn(target, { timeout: 3000 });
-        if (closed || !res) return;
-        const sig = `${res.mtimeNs}:${res.size}`;
-        if (lastSig === null) lastSig = sig;
-        else if (sig !== lastSig) {
-          lastSig = sig;
-          onChange();
+        delay = remotePollMs;
+        if (!closed && res) {
+          const sig = `${res.mtimeNs}:${res.size}`;
+          if (lastSig === null) lastSig = sig;
+          else if (sig !== lastSig) {
+            lastSig = sig;
+            onChange();
+          }
         }
       } catch {
-        // Transient SSH/stat error: keep lastSig and retry next tick.
+        delay = Math.min(maxBackoffMs, delay * 2);
       } finally {
         polling = false;
+        armNext();
       }
     };
-    const timer = setInterval(poll, remotePollMs);
-    timer.unref?.();
     poll();
     return {
       close() {
         if (closed) return;
         closed = true;
-        clearInterval(timer);
+        clearTimeout(timer);
       },
     };
   }

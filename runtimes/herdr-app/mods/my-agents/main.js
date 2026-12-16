@@ -77,6 +77,7 @@ function icon(p, size, color) {
 
 export default class Agents extends View {
   init(_props, cx) {
+    this.closed = false;
     if (props()?.sortMenu) return;
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
@@ -85,7 +86,15 @@ export default class Agents extends View {
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
     this.standDiag = { warned: new Map(), missingSince: new Map() };
-    cx.timer.every(30000, (cx) => cx.notify());
+    if (checking()) return;
+    cx.timer.every(30000, (cx) => {
+      if (this.closed || window()?.visible === false) return;
+      cx.notify();
+    });
+  }
+
+  close() {
+    this.closed = true;
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a

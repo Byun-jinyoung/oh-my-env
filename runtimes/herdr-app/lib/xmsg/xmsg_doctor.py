@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 
 from mailbox_io import private, read
@@ -29,6 +30,19 @@ REMOTE_PROBE_SH = (
     'b=0; d="$HOME/.cache/herdr-xmsg/projects/$1/$2"; '
     '[ -d "$d" ] && [ ! -L "$d" ] && b=1; '
     'printf "%s %s\\n" "$p" "$b"'
+)
+DEFAULT_MEM_HOSTS = ("lcdd-local", "lcdd-ai-master", "lcdd-server")
+DEFAULT_DENIED_HOSTS = frozenset(("lcdd-master",))
+REMOTE_MEM_PROBE_SH = (
+    'mt=0; ma=0; l1=0; nv=none; ck=0; '
+    '[ -r /proc/meminfo ] && { '
+    'mt=$(awk "/^MemTotal:/{print \\$2; exit}" /proc/meminfo); '
+    'ma=$(awk "/^MemAvailable:/{print \\$2; exit}" /proc/meminfo); }; '
+    '[ -r /proc/loadavg ] && l1=$(awk "{print \\$1; exit}" /proc/loadavg); '
+    'nv=$(node -v 2>/dev/null || echo none); '
+    '[ -d "$HOME/.cache/herdr-xmsg" ] && [ ! -L "$HOME/.cache/herdr-xmsg" ] && '
+    'ck=$(du -sk "$HOME/.cache/herdr-xmsg" 2>/dev/null | awk "{print \\$1; exit}"); '
+    'printf "%s %s %s %s %s\\n" "${mt:-0}" "${ma:-0}" "${l1:-0}" "${nv:-none}" "${ck:-0}"'
 )
 
 
@@ -328,9 +342,240 @@ def _collect_targets(args):
     return targets
 
 
+def _safe_tree_bytes(root):
+    """Sum regular file sizes under root without following symlinks."""
+    root = Path(root)
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return 0
+    total = 0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _measure_viewer_procs():
+    """Return active local viewer Chrome/engine PIDs and RSS KiB."""
+    procs = []
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,rss=,command="],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"procs": [], "total_rss_kib": 0}
+    me = os.getpid()
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, rss = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2]
+        if pid == me:
+            continue
+        kind = None
+        if "herdr-viewer-b-" in cmd:
+            kind = "chrome"
+        elif any(tok in cmd for tok in ("viewer/3d/engine.mjs", "viewer/html/engine.mjs", "cdp-engine.mjs")):
+            kind = "engine"
+        if kind:
+            procs.append({"pid": pid, "rss_kib": rss, "kind": kind, "cmd": cmd[:120]})
+    return {"procs": procs, "total_rss_kib": sum(p["rss_kib"] for p in procs)}
+
+
+def _count_orphan_profiles():
+    """Read-only count & bytes of abandoned herdr-viewer-b-* Chrome profiles."""
+    base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    count, total_bytes, total_profiles = 0, 0, 0
+    if not base.is_dir():
+        return {"count": 0, "bytes": 0, "total_profiles": 0}
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return {"count": 0, "bytes": 0, "total_profiles": 0}
+    uid = os.getuid()
+    for entry in entries:
+        if not entry.name.startswith("herdr-viewer-b-"):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                continue
+        except OSError:
+            continue
+        total_profiles += 1
+        pid_file = Path(entry.path) / ".engine.pid"
+        alive = False
+        try:
+            pst = os.lstat(pid_file)
+            if stat.S_ISREG(pst.st_mode) and not stat.S_ISLNK(pst.st_mode):
+                owner_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                alive = _pid_alive(owner_pid)
+        except (OSError, ValueError):
+            alive = False
+        if not alive:
+            count += 1
+            total_bytes += _safe_tree_bytes(entry.path)
+    return {"count": count, "bytes": total_bytes, "total_profiles": total_profiles}
+
+
+def _measure_local_mem(targets):
+    app_home = Path(os.environ.get("HERDR_APP_HOME", "").strip() or (Path.home() / ".config/herdr-app"))
+    cache_root = app_home / "viewer-cache"
+    cache_subdirs = {}
+    if cache_root.is_dir() and not cache_root.is_symlink():
+        try:
+            for entry in sorted(os.scandir(cache_root), key=lambda e: e.name):
+                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                    cache_subdirs[entry.name] = _safe_tree_bytes(entry.path)
+        except OSError:
+            pass
+    viewer_cache_bytes = _safe_tree_bytes(cache_root)
+
+    xmsg_projects = []
+    xmsg_total = 0
+    for slug, folder, _repo, _expected in targets:
+        sz = _safe_tree_bytes(folder) if folder is not None else 0
+        view_msgs, pruned = 0, 0
+        if folder is not None and (folder / "project.json").is_file() and not (folder / "project.json").is_symlink():
+            try:
+                st = read(folder / "project.json", {})
+                v = st.get("view") if isinstance(st, dict) else None
+                if isinstance(v, dict):
+                    view_msgs = len(v.get("messages", {})) if isinstance(v.get("messages"), dict) else 0
+                    pruned = int(v.get("pruned_count", 0))
+            except (OSError, ValueError):
+                pass
+        xmsg_total += sz
+        xmsg_projects.append({
+            "project": slug,
+            "bytes": sz,
+            "view_messages": view_msgs,
+            "pruned_count": pruned,
+        })
+
+    proc_info = _measure_viewer_procs()
+    return {
+        "viewer_procs": proc_info["procs"],
+        "viewer_rss_kib": proc_info["total_rss_kib"],
+        "orphan_profiles": _count_orphan_profiles(),
+        "viewer_cache_bytes": viewer_cache_bytes,
+        "viewer_cache_subdirs": cache_subdirs,
+        "xmsg_bytes": xmsg_total,
+        "xmsg_projects": xmsg_projects,
+    }
+
+
+def _probe_remote_mem(host, invoke_fn, deadline):
+    t0 = time.monotonic()
+    remaining = deadline - t0
+    if remaining <= 0:
+        return {
+            "host": host, "reachable": False,
+            "mem_total_kib": 0, "mem_avail_kib": 0, "load1": None,
+            "node_version": None, "xmsg_cache_kib": 0,
+            "latency_ms": 0, "error": "command deadline exceeded",
+        }
+    cmd = ["hc", "exec", "--on", host, "--timeout", "4", "--", "sh", "-c", REMOTE_MEM_PROBE_SH]
+    try:
+        raw = invoke_fn(cmd, limit=min(6, remaining)).decode("utf-8", errors="replace").strip()
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        parts = lines[-1].split() if lines else []
+        if len(parts) < 5:
+            raise ValueError(f"unexpected mem probe output: {raw[:80]}")
+        mem_total, mem_avail, load1, node_ver, cache_kib = parts[-5:]
+        return {
+            "host": host, "reachable": True,
+            "mem_total_kib": int(mem_total),
+            "mem_avail_kib": int(mem_avail),
+            "load1": float(load1),
+            "node_version": None if node_ver == "none" else node_ver,
+            "xmsg_cache_kib": int(cache_kib),
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": None,
+        }
+    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "detail", "") or str(exc)
+        return {
+            "host": host, "reachable": False,
+            "mem_total_kib": 0, "mem_avail_kib": 0, "load1": None,
+            "node_version": None, "xmsg_cache_kib": 0,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": detail[:160],
+        }
+
+
+def _collect_mem_report(targets, projects, *, local_only, invoke_fn, deadline):
+    denied = set(DEFAULT_DENIED_HOSTS)
+    for _slug, folder, _repo, _expected in targets:
+        if folder is not None and (folder / "project.json").is_file() and not (folder / "project.json").is_symlink():
+            try:
+                st = read(folder / "project.json", {})
+                lim = st.get("limits") if isinstance(st, dict) else None
+                if isinstance(lim, dict) and isinstance(lim.get("denied_hosts"), list):
+                    denied.update(h for h in lim["denied_hosts"] if isinstance(h, str) and h)
+            except (OSError, ValueError):
+                pass
+
+    env_hosts = os.environ.get("HERDR_XMSG_MEM_HOSTS", "").strip()
+    seed = [h.strip() for h in env_hosts.split(",") if h.strip()] if env_hosts else list(DEFAULT_MEM_HOSTS)
+    hosts = []
+    for h in seed:
+        if h != "local" and h not in denied and h not in hosts:
+            hosts.append(h)
+    for proj in projects:
+        for m in proj.get("members", []):
+            h = m.get("host")
+            if isinstance(h, str) and h and h != "local" and h not in denied and h not in hosts:
+                hosts.append(h)
+
+    remotes = []
+    if not local_only and hosts:
+        with ThreadPoolExecutor(max_workers=min(4, len(hosts))) as pool:
+            jobs = [pool.submit(_probe_remote_mem, h, invoke_fn, deadline) for h in hosts]
+            remotes = [job.result() for job in jobs]
+    return {
+        "local": _measure_local_mem(targets),
+        "remotes": remotes,
+        "skipped_hosts": sorted(denied),
+    }
+
+
 def run_doctor(args, *, invoke_fn, deadline):
     """Run read-only local (and optional remote) diagnostics; returns (report_dict, exit_code)."""
     local_only = bool(getattr(args, "local_only", False))
+    include_mem = bool(getattr(args, "mem", False))
     strict_registry = args.root is None and args.repo is None
     tools, tool_issues = _check_tools(local_only)
     registry, reg_issues = _check_registry(strict=strict_registry)
@@ -361,4 +606,7 @@ def run_doctor(args, *, invoke_fn, deadline):
         "projects": projects,
         "issues": top_issues,
     }
+    if include_mem:
+        report["mem"] = _collect_mem_report(
+            targets, projects, local_only=local_only, invoke_fn=invoke_fn, deadline=deadline)
     return report, (0 if ok else 1)

@@ -3,7 +3,7 @@ import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { Buffer } from "buffer";
 import { connect } from "net";
-import { appHome, checking, nextCommand, readTextFile, theme } from "herdr";
+import { appHome, checking, nextCommand, readTextFile, theme, window } from "herdr";
 
 const DIR = "viewer-cache/html";
 const BUTTONS = { left: 1, right: 2, middle: 4 };
@@ -57,49 +57,64 @@ export default class HtmlPane extends View {
     this.sentStage = null;
     this.held = null;
     this.socket = null;
+    this.closed = false;
     this.handle = cx.focus_handle();
     if (checking()) return;
     this.listenCommands(cx);
     cx.spawn((cx) => this.stay(cx));
   }
 
+  close() {
+    this.closed = true;
+    try { this.socket?.close(); } catch {}
+    this.socket = null;
+  }
+
   listenCommands(cx) {
     cx.spawn(async (cx) => {
-      for (;;) {
+      while (!this.closed) {
         const cmd = await nextCommand();
+        if (this.closed) break;
         if (cmd === "focus") this.handle.focus();
         else if (cmd === "reload") this.send({ t: "reload" });
-        cx.notify();
+        if (window()?.visible !== false) cx.notify();
       }
     });
   }
 
   async stay(cx) {
-    for (;;) {
+    const idleNote = "No HTML viewer is running. Open a file with viewer-html, or Cmd-click an .html path.";
+    let delay = 1000;
+    while (!this.closed) {
+      let connected = false;
       try {
-        await this.session(cx);
+        connected = Boolean(await this.session(cx));
       } catch (e) {
-        console.warn("viewer-html pane:", String(e));
+        if (!this.closed) console.warn("viewer-html pane:", String(e));
       }
       this.socket = null;
       this.sentStage = null;
+      if (this.closed) break;
+      delay = connected ? 1000 : Math.min(5000, delay * 2);
+      const changed = this.frames.length > 0 || this.note !== idleNote;
       this.frames = [];
-      this.note = "No HTML viewer is running. Open a file with viewer-html, or Cmd-click an .html path.";
-      cx.notify();
-      await cx.sleep(1000);
+      this.note = idleNote;
+      if (changed && window()?.visible !== false) cx.notify();
+      await cx.sleep(delay);
     }
   }
 
   async session(cx) {
     const text = await readTextFile(`${appHome()}/${DIR}/engine.json`);
-    if (!text) return;
+    if (!text || this.closed) return false;
     const { port, token } = JSON.parse(text);
     const socket = (this.socket = await connect("127.0.0.1", port));
+    if (this.closed) { socket.close(); return false; }
     this.sentStage = null;
     this.send({ t: "hello", role: "view", token });
     this.syncStageSize(true);
     let rest = "";
-    for (let bytes; (bytes = await socket.read()); ) {
+    for (let bytes; !this.closed && (bytes = await socket.read()); ) {
       const lines = (rest + Buffer.from(bytes).toString("utf8")).split("\n");
       rest = lines.pop();
       const messages = lines.filter(Boolean).map((line) => JSON.parse(line));
@@ -116,8 +131,9 @@ export default class HtmlPane extends View {
         this.frames = [...this.frames, frame.file].slice(-LAYERS);
         this.send({ t: "shown", n: frame.n });
       }
-      if (meta || frame || state) cx.notify();
+      if ((meta || frame || state) && !this.closed && window()?.visible !== false) cx.notify();
     }
+    return true;
   }
 
   stageSize() {

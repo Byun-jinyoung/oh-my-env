@@ -9,6 +9,7 @@ import { basename, extname, join } from "node:path";
 import { prepare } from "./assets.mjs";
 import { cacheDir } from "./cache.mjs";
 import { headless, pidAlive, settled, sweepOrphanProfiles } from "./cdp.mjs";
+import { acquireChromeSlot, releaseChromeSlot, touchChromeSlot } from "./cdp-registry.mjs";
 import { cdpModifiers, mapGpuiKeyToCdp, navKeyEvents } from "./keys.mjs";
 import { KINDS } from "./kinds.mjs";
 import * as remoteMod from "./remote.mjs";
@@ -20,6 +21,8 @@ const SCALE = Number(process.env.VIEWER_SCALE ?? 2), QUALITY = Number(process.en
 const KEEP = 8, STILL = 250, MAX_LINE = 64 * 1024, MAX_STATS = 2000;
 const GRACE = Number(process.env.VIEWER_GRACE_MS ?? 15000);
 const INITIAL_GRACE = Number(process.env.VIEWER_INITIAL_GRACE_MS ?? 120000);
+const IDLE_SLEEP = Number(process.env.VIEWER_IDLE_SLEEP_MS ?? 180000);
+const HANDSHAKE_MS = Number(process.env.VIEWER_HANDSHAKE_MS ?? 5000);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
 const pushStat = (arr, v) => { arr.push(v); if (arr.length > MAX_STATS) arr.splice(0, arr.length - MAX_STATS); };
 
@@ -100,6 +103,7 @@ export async function startCdpEngine({
   const token = randomBytes(24).toString("hex");
   const views = new Set();
   let server, page, watcher = null, watchKey = "", currentTarget = null;
+  let sleepingHash = "", waking = null, idleTimer = null, lastSlotTouch = 0;
   let size = { w: 900, h: 700 }, n = 0, note = "Loading…", lastFrame = null, lastMeta = null, reloadSeq = 0;
   const stats = { opened: 0, readyMs: null, frames: [], shown: [], inputToFrame: [] };
   const tell = (message, to = views) => { for (const s of to) if (s.writableLength < 256 * 1024) s.write(JSON.stringify(message) + "\n"); };
@@ -145,14 +149,60 @@ export async function startCdpEngine({
     sharpenLater();
   }
 
-  async function readIframeHash() {
-    if (!page) return "";
+  async function readIframeHash(targetPage = page) {
+    if (!targetPage) return "";
     try {
-      const { targetInfos } = await page.send("Target.getTargets");
+      const { targetInfos } = await targetPage.send("Target.getTargets");
       const iframeUrl = targetInfos?.find((t) => t.type === "iframe")?.url ?? "";
       const h = iframeUrl ? new URL(iframeUrl).hash : "";
       return /^#[A-Za-z0-9._~:@!$&'()*+,;=%/-]*$/.test(h) ? h : "";
     } catch { return ""; }
+  }
+
+  function armIdle() {
+    clearTimeout(idleTimer);
+    if (!page || IDLE_SLEEP <= 0) return;
+    idleTimer = setTimeout(() => { sleepChrome("idle").catch(() => {}); }, IDLE_SLEEP);
+    idleTimer.unref?.();
+  }
+
+  function touchActivity() {
+    armIdle();
+    const now = Date.now();
+    if (page && now - lastSlotTouch >= 5000) {
+      lastSlotTouch = now;
+      touchChromeSlot({ appHome: HOME, subdir: cacheSubdir, port: listener.address()?.port ?? 0 });
+    }
+  }
+
+  async function sleepChrome() {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+    if (!page) {
+      releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
+      return { ok: true, sleeping: Boolean(currentTarget), hadChrome: false };
+    }
+    const closing = page;
+    await sharpening?.catch?.(() => {});
+    const saved = await readIframeHash(closing);
+    if (saved) sleepingHash = saved;
+    page = null;
+    clearTimeout(stillTimer);
+    try { server?.close(); } catch {}
+    server = null;
+    releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
+    await closing.close().catch(() => {});
+    return { ok: true, sleeping: Boolean(currentTarget), hadChrome: true };
+  }
+
+  function wakeIfSleeping() {
+    if (page || !currentTarget || waking) return;
+    waking = open(currentTarget, { isReload: true })
+      .catch(() => {})
+      .finally(() => {
+        waking = null;
+        pump();
+      });
   }
 
   function resetWatcher(target, extraFiles = []) {
@@ -186,7 +236,8 @@ export async function startCdpEngine({
       tell({ t: "state", note: note = msg });
       throw new Error(msg);
     }
-    const hash = isReload ? await readIframeHash() : "";
+    const hash = isReload ? (page ? await readIframeHash() : sleepingHash) : "";
+    if (!page && isReload) sleepingHash = "";
     let prepared, next;
     try {
       if (target.machine) tell({ t: "state", note: note = `Copying from ${target.machine}…` });
@@ -201,10 +252,17 @@ export async function startCdpEngine({
     Object.assign(stats, { opened: stats.opened + 1, readyMs: null, frames: [], shown: [], inputToFrame: [] });
     clearTimeout(stillTimer);
     const oldServer = server;
-    server = next; lastFrame = lastCast = null;
-    if (!isReload) tell({ t: "state", note: note = "Loading…" });
-    if (page) await page.send("Page.navigate", { url: next.url });
-    else await launch(next.url);
+    server = next; lastCast = null;
+    if (!isReload) {
+      lastFrame = null;
+      tell({ t: "state", note: note = "Loading…" });
+    }
+    if (page) {
+      await page.send("Page.navigate", { url: next.url });
+    } else {
+      await acquireChromeSlot({ appHome: HOME, subdir: cacheSubdir, port: listener.address()?.port ?? 0 });
+      await launch(next.url);
+    }
     oldServer?.close();
     const state = await settled(page, next.url).catch((e) => {
       tell({ t: "state", note: note = `Cannot show this file: ${e.message}` });
@@ -229,6 +287,7 @@ export async function startCdpEngine({
     };
     await cast();
     tell(lastMeta);
+    touchActivity();
     if (!everConnected && !views.size) armGrace(INITIAL_GRACE);
   }
 
@@ -263,6 +322,11 @@ export async function startCdpEngine({
         last.event.deltaX += event.deltaX; last.event.deltaY += event.deltaY;
       } else inputs.push(item);
     } else inputs.push(item);
+    const realAction = method !== "Input.dispatchMouseEvent" || event.type !== "mouseMoved" || pressed;
+    if (realAction) {
+      touchActivity();
+      if (!page) wakeIfSleeping();
+    }
     pump();
   }
   async function pump() {
@@ -327,6 +391,12 @@ export async function startCdpEngine({
       } catch (e) { socket.end(JSON.stringify({ ok: false, views: views.size, error: e.message }) + "\n"); }
     },
     views(_m, socket) { socket.end(JSON.stringify({ ok: true, views: views.size }) + "\n"); },
+    sleep(_m, socket) {
+      sleepChrome().then(
+        (r) => socket.end(JSON.stringify(r) + "\n"),
+        (e) => socket.end(JSON.stringify({ ok: false, error: e.message }) + "\n"),
+      );
+    },
     stats(m, socket) { socket.end(JSON.stringify(summary()) + "\n"); if (m.reset) Object.assign(stats, { frames: [], shown: [], inputToFrame: [] }); },
     eval(m, socket) { Promise.resolve().then(() => page.evaluate(String(m.js))).then((value) => socket.end(JSON.stringify({ value }) + "\n"), (e) => socket.end(JSON.stringify({ error: e.message }) + "\n")); },
     quit(_m, socket) { socket.end("{}\n"); quit(0); },
@@ -337,6 +407,7 @@ export async function startCdpEngine({
     const gaps = (t) => t.slice(1).map((v, i) => v - t[i]).filter((g) => g < STILL);
     const rate = (t) => { const g = gaps(t); return g.length ? Math.round(10000 / (g.reduce((a, b) => a + b, 0) / g.length)) / 10 : null; };
     return { status: stats.status, error: stats.error, atoms: stats.atoms, readyMs: stats.readyMs, size, scale: SCALE,
+      sleeping: !page && Boolean(currentTarget), chromePid: page?.pid ?? null,
       reloadSeq, watching: Boolean(watcher), allowNet: Boolean(currentTarget?.allowNet),
       frames: stats.frames.length, fps: rate(stats.frames), shown: stats.shown.length, shownFps: rate(stats.shown),
       gapP95: pick(gaps(stats.frames), 0.95), inputToFrameP50: pick(stats.inputToFrame, 0.5), inputToFrameP95: pick(stats.inputToFrame, 0.95) };
@@ -352,8 +423,14 @@ export async function startCdpEngine({
     quitting = true;
     watcher?.close();
     clearTimeout(graceTimer);
+    clearTimeout(idleTimer);
     clearTimeout(stillTimer);
     clearInterval(pingTimer);
+    releaseChromeSlot({ appHome: HOME, subdir: cacheSubdir });
+    for (const s of views) {
+      try { s.destroy(); } catch {}
+    }
+    views.clear();
     try { listener.close(); } catch {}
     await page?.close().catch(() => {});
     try { server?.close(); } catch {}
@@ -369,8 +446,13 @@ export async function startCdpEngine({
 
   const listener = net.createServer((socket) => {
     let rest = "", handlers = null;
+    const authTimer = setTimeout(() => { if (!handlers) socket.destroy(); }, HANDSHAKE_MS);
+    authTimer.unref?.();
     socket.setNoDelay(true).setEncoding("utf8");
-    socket.on("error", () => {}).on("close", () => { if (views.delete(socket) && !views.size) armGrace(GRACE); });
+    socket.on("error", () => {}).on("close", () => {
+      clearTimeout(authTimer);
+      if (views.delete(socket) && !views.size) armGrace(GRACE);
+    });
     socket.on("data", (chunk) => {
       const lines = (rest + chunk).split("\n");
       rest = lines.pop();
@@ -381,6 +463,7 @@ export async function startCdpEngine({
         if (!handlers) {
           const given = Buffer.from(String(m?.token ?? "")), want = Buffer.from(token);
           if (m?.t !== "hello" || given.length !== want.length || !timingSafeEqual(given, want)) return socket.destroy();
+          clearTimeout(authTimer);
           handlers = m.role === "view" ? fromView : fromLauncher;
           if (m.role === "view") {
             everConnected = true;

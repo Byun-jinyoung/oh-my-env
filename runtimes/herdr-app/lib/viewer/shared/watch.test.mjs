@@ -94,3 +94,36 @@ test("createFileWatcher watches linked extraFiles including subdirectories", asy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("createFileWatcher backs off remote stat errors exponentially up to maxBackoffMs and resets on recovery", async () => {
+  const stamps = [];
+  let failMode = true;
+  let hits = 0;
+  let rev = 1;
+  const watcher = createFileWatcher({
+    target: { machine: "lcdd-local", path: "/r/backoff.html" },
+    onChange: () => { hits += 1; },
+    remotePollMs: 30,
+    maxBackoffMs: 240,
+    statRemoteFn: async () => {
+      stamps.push(Date.now());
+      if (failMode) throw new Error("ssh transient timeout");
+      return { path: "/r/backoff.html", size: 100 + rev, mtimeNs: String(1000 + rev++) };
+    },
+  });
+  try {
+    // Allow 3 failing probes: intervals should grow (30 -> 60 -> 120ms), far fewer calls than fixed 30ms (~9 calls in 260ms).
+    await wait(250);
+    assert.ok(stamps.length >= 3 && stamps.length <= 5, `expected backoff call count 3..5, got ${stamps.length}`);
+    const firstGap = stamps[1] - stamps[0];
+    const laterGap = stamps[stamps.length - 1] - stamps[stamps.length - 2];
+    assert.ok(laterGap > firstGap + 30, `expected laterGap (${laterGap}ms) > firstGap (${firstGap}ms) + 30`);
+
+    // Recover: next probe succeeds and resets interval back to 30ms so change fires quickly.
+    failMode = false;
+    for (let i = 0; i < 30 && hits === 0; i++) await wait(25);
+    assert.ok(hits >= 1);
+  } finally {
+    watcher.close();
+  }
+});

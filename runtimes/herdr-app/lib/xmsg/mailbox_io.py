@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import uuid
 
 HANDOFF_FIELDS = ("task", "ref", "next", "needs")
+MAX_MAILBOX_BYTES = 512 * 1024
 
 
 def identifier(value):
@@ -224,11 +225,15 @@ def exchange(folder, request, *, peer=False, deadline=None):
                 if box[field].setdefault(key, value) != value:
                     raise ValueError("conflicting envelope")
         if request:
+            payload = json.dumps(box)
+            size = len(payload.encode("utf-8"))
+            if size > MAX_MAILBOX_BYTES:
+                raise ValueError(f"mailbox exceeds {MAX_MAILBOX_BYTES} byte limit ({size} B)")
             tmp = ".mail-" + uuid.uuid4().hex
             handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             try:
                 with os.fdopen(handle, "w") as target:
-                    json.dump(box, target)
+                    target.write(payload)
                     target.flush()
                     os.fsync(target.fileno())
                 os.replace(tmp, "mail.json", src_dir_fd=fd, dst_dir_fd=fd)

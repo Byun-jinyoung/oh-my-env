@@ -19,6 +19,7 @@ from mailbox_io import exchange, format_handoff_text, identifier, message_key, p
 from xmsg_doctor import run_doctor
 from xmsg_store import (
     DEFAULT_POLICY,
+    MAX_VIEW_MESSAGES,
     MAX_WOKEN,
     default_root,
     guard_repo_xmsg,
@@ -26,6 +27,7 @@ from xmsg_store import (
     list_projects,
     merge_policy,
     open_lock,
+    prune_view_messages,
     read_room_log,
     registry_prune,
     registry_read,
@@ -147,12 +149,38 @@ class Project:
                                         received_by=[], seq=turn["seq"], ts=turn["ts"], text=turn["text"])
             elif kind == "received":
                 for mid in event["messages"]:
-                    message = rows[mid]
-                    if event["participant"] in message["pending_for"]:
+                    message = rows.get(mid)
+                    if message is not None and event["participant"] in message["pending_for"]:
                         message["pending_for"].remove(event["participant"])
                         message["received_by"].append(event["participant"])
-        return {"id": self.state["room"], "messages": list(rows.values()),
-                "pending_count": sum(len(m["pending_for"]) for m in rows.values())}
+        prune_view_messages(view, max_messages=MAX_VIEW_MESSAGES)
+        return {"id": self.state["room"], "messages": list(view["messages"].values()),
+                "pending_count": sum(len(m["pending_for"]) for m in view["messages"].values())}
+
+    def compact(self, max_messages=MAX_VIEW_MESSAGES):
+        self._require_writable()
+        if not isinstance(max_messages, int) or not 1 <= max_messages <= 2000:
+            raise ValueError("max-messages must be between 1 and 2000")
+        before_bytes = self.path.stat().st_size if self.path.exists() else 0
+        self.history()
+        view = self.state["view"]
+        dropped = prune_view_messages(view, max_messages=max_messages)
+        woken = self.state.get("woken")
+        if isinstance(woken, list) and len(woken) > MAX_WOKEN:
+            del woken[:-MAX_WOKEN]
+        save(self.path, self.state)
+        after_bytes = self.path.stat().st_size if self.path.exists() else 0
+        msgs = view["messages"]
+        return {
+            "project": self.project_id,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "pruned_now": dropped,
+            "pruned_total": int(view.get("pruned_count", 0)),
+            "kept_messages": len(msgs),
+            "pending_kept": sum(1 for m in msgs.values() if m.get("pending_for")),
+            "min_seq": view.get("min_seq"),
+        }
 
     def initialize(self, expected, project_id=None):
         if self.state:
@@ -453,6 +481,8 @@ class Project:
             return self.set_status({"pause": "paused", "resume": "active", "archive": "archived"}[args.command])
         if args.command == "sync":
             return self.sync_all(allow_wake=False)
+        if args.command == "compact":
+            return self.compact(max_messages=args.max_messages)
         if args.command == "board":
             return self.board()
         if args.command == "status":
@@ -604,6 +634,12 @@ def main():
     doc = commands.add_parser("doctor")
     _add_common_flags(doc)
     doc.add_argument("--local-only", action="store_true")
+    doc.add_argument("--mem", action="store_true")
+    doc.add_argument("--json", action="store_true")
+
+    cmp_cmd = commands.add_parser("compact")
+    _add_common_flags(cmp_cmd)
+    cmp_cmd.add_argument("--max-messages", type=int, default=MAX_VIEW_MESSAGES)
 
     for verb in ("sync", "updates", "status", "board", "pause", "resume", "archive", "reattach", "prune"):
         _add_common_flags(commands.add_parser(verb))

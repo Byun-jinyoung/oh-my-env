@@ -263,3 +263,79 @@ test("INITIAL_GRACE keeps cold engine alive past GRACE before first view, then G
   assert.ok(Date.now() - t0 < 1000);
   assert.equal(existsSync(join(gHome, "viewer-cache/html")), false);
 });
+
+test("S2.1 idle sleep/wake RPC & unauthenticated socket handshake timeout preserve last JPEG and slide #hash", async (t) => {
+  const sHome = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-html-sleep-"));
+  const sInfo = join(sHome, "viewer-cache/html/engine.json");
+  const sDeck = join(sHome, "sleep-deck.html");
+  writeFileSync(sDeck, DECK_HTML(1));
+  const proc = spawn(process.execPath, [here("engine.mjs")], {
+    env: {
+      ...process.env,
+      HERDR_APP_HOME: sHome,
+      VIEWER_IDLE_SLEEP_MS: "500",
+      VIEWER_HANDSHAKE_MS: "180",
+      VIEWER_MAX_CHROME: "1",
+    },
+    stdio: "inherit",
+  });
+  t.after(async () => {
+    if (proc.exitCode === null) {
+      proc.kill();
+      await new Promise((ok) => proc.once("exit", ok));
+    }
+    rmSync(sHome, { recursive: true, force: true });
+  });
+
+  await until(() => existsSync(sInfo), "sleep engine.json");
+  const { port: sPort, token: sToken } = JSON.parse(readFileSync(sInfo, "utf8"));
+
+  // 1. Unauthenticated socket that never sends "hello" is dropped within VIEWER_HANDSHAKE_MS.
+  const idleSock = net.connect(sPort, "127.0.0.1");
+  const closedWithin = await Promise.race([
+    new Promise((ok) => idleSock.once("close", () => ok(true))),
+    new Promise((ok) => setTimeout(() => ok(false), 700)),
+  ]);
+  idleSock.destroy();
+  assert.equal(closedWithin, true, "unauthenticated socket was not closed by handshake timeout");
+
+  const sClient = (hello) => {
+    const messages = [], s = net.connect(sPort, "127.0.0.1");
+    let rest = "";
+    s.setEncoding("utf8").on("error", () => {}).on("data", (d) => {
+      const l = (rest + d).split("\n");
+      rest = l.pop();
+      messages.push(...l.filter(Boolean).map((x) => JSON.parse(x)));
+    });
+    const send = (m) => s.write(JSON.stringify(m) + "\n");
+    send(hello);
+    return { messages, send, close: () => s.destroy(), closed: new Promise((ok) => s.on("close", ok)) };
+  };
+  const sAsk = async (m) => { const c = sClient({ t: "hello", role: "launcher", token: sToken }); c.send(m); await c.closed; return c.messages[0]; };
+
+  const view = sClient({ t: "hello", role: "view", token: sToken });
+  t.after(view.close);
+  assert.equal((await sAsk({ t: "open", file: sDeck, watch: false, assets: false })).ok, true);
+  const f1 = await until(() => view.messages.findLast((m) => m.t === "frame"), "initial frame before sleep");
+  view.send({ t: "nav", dir: "next" });
+  await new Promise((r) => setTimeout(r, 250));
+
+  // 2. Wait past VIEWER_IDLE_SLEEP_MS=500 -> Chrome sleeps automatically while keeping last JPEG on disk!
+  const sleptStats = await until(async () => {
+    const st = await sAsk({ t: "stats" });
+    return st?.sleeping === true && st?.chromePid === null ? st : null;
+  }, "automatic idle sleep", 4000);
+  assert.equal(sleptStats.sleeping, true);
+  assert.equal(existsSync(join(sHome, f1.file)), true, "last JPEG frame must remain while Chrome sleeps");
+
+  // 3. Explicit { t: "sleep" } RPC is idempotent, and view reload wakes Chrome preserving #2 slide hash!
+  assert.equal((await sAsk({ t: "sleep" })).ok, true);
+  const beforeWake = sleptStats.reloadSeq;
+  view.send({ t: "reload" });
+  await until(() => view.messages.findLast((m) => m.t === "meta" && m.reloadSeq > beforeWake), "wake meta", 8000);
+  const wokeStats = await sAsk({ t: "stats" });
+  assert.equal(wokeStats.sleeping, false);
+  assert.ok(Number.isInteger(wokeStats.chromePid) && wokeStats.chromePid > 0);
+  const hash = (await sAsk({ t: "eval", js: "new URL(document.querySelector('iframe').src).hash" })).value;
+  assert.equal(hash, "#2");
+});

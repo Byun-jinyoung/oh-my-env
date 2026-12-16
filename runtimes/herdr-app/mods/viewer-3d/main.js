@@ -3,7 +3,7 @@ import { View, div, image } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { Buffer } from "buffer";
 import { connect } from "net";
-import { checking, appHome, readTextFile, theme } from "herdr";
+import { checking, appHome, readTextFile, theme, window } from "herdr";
 
 const DIR = "viewer-cache/3d";
 const BUTTONS = { left: 1, right: 2, middle: 4 };
@@ -14,30 +14,45 @@ export default class CdpPane extends View {
   init(_props, cx) {
     this.frames = [];
     this.note = "Starting the viewer…";
+    this.closed = false;
+    this.socket = null;
     if (checking()) return;
     cx.spawn((cx) => this.stay(cx));
   }
 
+  close() {
+    this.closed = true;
+    try { this.socket?.close(); } catch {}
+    this.socket = null;
+  }
+
   async stay(cx) {
-    for (;;) {
-      try { await this.session(cx); } catch (e) { console.warn("viewer pane:", String(e)); }
+    const idleNote = "No viewer is running. Open a file with viewer-3d, or Cmd-click a structure path.";
+    let delay = 1000;
+    while (!this.closed) {
+      let connected = false;
+      try { connected = Boolean(await this.session(cx)); } catch (e) { if (!this.closed) console.warn("viewer pane:", String(e)); }
       this.socket = null;
+      if (this.closed) break;
+      delay = connected ? 1000 : Math.min(5000, delay * 2);
+      const changed = this.frames.length > 0 || this.note !== idleNote;
       this.frames = [];
-      this.note = "No viewer is running. Open a file with viewer-3d, or Cmd-click a structure path.";
-      cx.notify();
-      await cx.sleep(1000);
+      this.note = idleNote;
+      if (changed && window()?.visible !== false) cx.notify();
+      await cx.sleep(delay);
     }
   }
 
   async session(cx) {
     const text = await readTextFile(`${appHome()}/${DIR}/engine.json`);
-    if (!text) return;
+    if (!text || this.closed) return false;
     const { port, token } = JSON.parse(text);
     const socket = this.socket = await connect("127.0.0.1", port);
+    if (this.closed) { socket.close(); return false; }
     this.send({ t: "hello", role: "view", token });
     this.sendSize();
     let rest = "";
-    for (let bytes; (bytes = await socket.read()); ) {
+    for (let bytes; !this.closed && (bytes = await socket.read()); ) {
       const lines = (rest + Buffer.from(bytes).toString("utf8")).split("\n");
       rest = lines.pop();
       const messages = lines.filter(Boolean).map((line) => JSON.parse(line));
@@ -49,8 +64,9 @@ export default class CdpPane extends View {
         this.frames = [...this.frames, frame.file].slice(-LAYERS);
         this.send({ t: "shown", n: frame.n });
       }
-      if (frame || state) cx.notify();
+      if ((frame || state) && !this.closed && window()?.visible !== false) cx.notify();
     }
+    return true;
   }
 
   send(message) { this.socket?.write(JSON.stringify(message) + "\n").catch(() => {}); }

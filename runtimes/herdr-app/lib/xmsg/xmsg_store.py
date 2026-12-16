@@ -9,6 +9,7 @@ import subprocess
 from mailbox_io import lock_exclusive, private, read, save
 
 MAX_WOKEN = 512
+MAX_VIEW_MESSAGES = 500
 DEFAULT_POLICY = {
     "auto_sync": False,
     "sync_interval_s": 15,
@@ -29,6 +30,34 @@ def merge_policy(raw):
             if key in raw:
                 merged[key] = raw[key]
     return merged
+
+
+def prune_view_messages(view, max_messages=MAX_VIEW_MESSAGES):
+    """Retain all unacked messages plus newest max_messages settled messages; update pruned_count/min_seq."""
+    if not isinstance(max_messages, int) or max_messages < 1:
+        raise ValueError("max_messages must be >= 1")
+    rows = view.get("messages")
+    if not isinstance(rows, dict):
+        view["pruned_count"] = int(view.get("pruned_count", 0))
+        view.setdefault("min_seq", None)
+        return 0
+    pending, settled = [], []
+    for mid, msg in rows.items():
+        if isinstance(msg, dict) and msg.get("pending_for"):
+            pending.append((int(msg.get("seq", 0)), mid, msg))
+        else:
+            seq = int(msg.get("seq", 0)) if isinstance(msg, dict) else 0
+            settled.append((seq, mid, msg))
+    settled.sort(key=lambda item: (item[0], item[1]))
+    dropped = max(0, len(settled) - max_messages)
+    kept_settled = settled[-max_messages:] if dropped else settled
+    if dropped:
+        kept = sorted(pending + kept_settled, key=lambda item: (item[0], item[1]))
+        view["messages"] = {mid: msg for _seq, mid, msg in kept}
+    view["pruned_count"] = int(view.get("pruned_count", 0)) + dropped
+    seqs = [int(m.get("seq", 0)) for m in view["messages"].values() if isinstance(m, dict)]
+    view["min_seq"] = min(seqs) if seqs else view.get("min_seq")
+    return dropped
 
 
 def _stignore_excludes(stignore_path, rel_xmsg):
