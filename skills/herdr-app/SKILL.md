@@ -47,7 +47,8 @@ After starting peers, create their tabs on the Mac with:
 
 ```sh
 herdr-keep-missing            # dry run
-herdr-keep-missing --apply    # keep/move every parented sub-agent into its own tab
+herdr-keep-missing --apply    # keep/move every Main group's sub-agents into their own tabs (--main ADDR to limit)
+# opt-in only: --switch-layout, --adopt --only PEER, --move-across-spaces; exit 2 on bad arguments
 ```
 
 - Layout must be `my-layout` (the `my-agents` mod draws children only under the parent).

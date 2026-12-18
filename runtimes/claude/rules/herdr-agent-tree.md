@@ -60,16 +60,18 @@ herdr-app do space.select '{"id":"<원래 space id>"}'
 ```sh
 herdr-keep-missing                     # dry-run: 할 일만 출력
 herdr-keep-missing --apply             # 실행 후 전체 재검증, 남은 문제가 있으면 exit 1
-herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 name으로 제외·한정 (반복 가능)
+herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 name으로 제외·한정 (반복 가능, 범위 안에서 정확히 1개로 풀려야 하며 아니면 변경 전 exit 2)
+herdr-keep-missing --apply --main lcdd-master/t1k                # 그 Main 그룹만 (반복 가능, Main이 아니면 exit 2)
 ```
-- 레이아웃이 `my-layout`이 아니면 1회 전환하고 곧바로 `layout.show sidebar`를 실행한다.
+- **범위(2026-12-18 사용자 "모든 Main 각각")**: Main = parent 없는 live 터미널 중 live 자식이 있는 것. 그룹 = Main + 직접 자식. 기본은 모든 Main 그룹을 각각 처리하고 출력은 `[main <주소>]`로 구분한다. 한 그룹의 실패는 다른 그룹에 영향이 없다. 부모가 Main이 아닌 중첩 자식은 처리하지 않는다. 알 수 없는 플래그·약어는 exit 2.
+- **옵트인(기본 OFF)**: 레이아웃 전환은 `--switch-layout`일 때만(`my-layout`으로 1회 전환 + `layout.show sidebar`). ADOPT는 `--adopt --only <peer>`일 때만. 다른 space의 pane을 옮기는 MOVE/PANEL은 `--move-across-spaces`일 때만, 아니면 park 전에 `XSKIP`으로 보고만 한다. `--no-adopt`는 호환용 no-op.
 - pane 없는 sub-agent → `KEEP`(부모 space 선택 → keep).
-- 부모나 형제와 같은 탭에 있거나 다른 space에 있는 sub-agent → `MOVE`(park → 부모 space 선택 → keep). keep에 실패하면 `IT IS PARKED`를 출력하므로 손으로 keep한다.
-- **oms-panel은 예외다(2026-11-12 사용자 지시).** 이름이 `oms-panel`로 시작하거나 agent가 `oms`인 sub-agent는 자기 탭을 만들지 않고 **부모(main)와 같은 탭에서 좌우 분할로 부모의 왼쪽**에 둔다 → `PANEL`. 순서: (pane이 있으면 park) → 부모 space 선택 → `pane.focus`(부모 pane) → `terminal.keep {terminal, place:"right"}` → `pane.swap {pane:<패널>, target:<부모 pane>}`. 이미 부모 탭에 있으면 건드리지 않는다(좌우 위치는 API로 읽을 수 없어 재실행 시 뒤집히지 않게 하려는 것). Mac에서 시험 터미널로 `herdr-app shot` 캡처를 보고 좌측 배치를 확인했고, lcdd-master `t22`에도 적용했다(`live`·`parent=t1k` 유지).
-- 대상은 `parent`가 있는 live 터미널이다. 부모에 pane이 없으면 space를 알 수 없어 SKIP한다. 끝나면 원래 활성 space로 되돌린다.
+- 부모나 형제와 같은 탭에 있거나 다른 space에 있는 sub-agent → `MOVE`(부모 space 선택 → 소속 재확인 → park → keep). park 뒤 어떤 단계든 실패하면 `IT IS PARKED`와 `RECOVER: herdr-keep-missing --main <Main> --only <주소> --apply`를 출력하고 exit 1이다(재실행하면 KEEP 경로로 복구된다). park 뒤 keep 전에는 부모·대상 space를 다시 확인하고 바뀌었으면 더 변경하지 않는다.
+- **oms-panel은 예외다(2026-11-12 사용자 지시).** 이름이 `oms-panel`로 시작하거나 agent가 `oms`인 sub-agent는 자기 탭을 만들지 않고 **부모(main)와 같은 탭에서 좌우 분할로 부모의 왼쪽**에 둔다 → `PANEL`. 순서: 부모 space 선택 → 소속 재확인 → (pane이 있으면 park) → `pane.focus`(부모 pane) → 재확인 → `terminal.keep {terminal, place:"right"}` → `pane.swap {pane:<패널>, target:<부모 pane>}`. 이미 부모 탭에 있으면 건드리지 않는다(좌우 위치는 API로 읽을 수 없어 재실행 시 뒤집히지 않게 하려는 것). Mac에서 시험 터미널로 `herdr-app shot` 캡처를 보고 좌측 배치를 확인했고, lcdd-master `t22`에도 적용했다(`live`·`parent=t1k` 유지).
+- 대상은 Main 그룹의 live 직접 자식이다. 부모에 pane이 없으면 space를 알 수 없어 SKIP한다. 끝나면 원래 활성 space·포커스로 되돌리고(복원 실패도 exit 1), swap 실패 시 패널의 좌우는 `UNKNOWN`으로 표시하며 성공으로 단정하지 않는다. exit 0 정상, 1 실패·잔여 문제, 2 인자 오류.
 
 ## 이미 떠 있는 peer 정리
-- `parent`가 있으면 `herdr-keep-missing`을 실행한다(수작업이라면 위 "탭이 생기는 위치" 절차로 `keep`). `park`했던 것도 `keep`으로 복구된다.
+- `parent`가 있으면 `herdr-keep-missing`을 실행한다(원격 Main 그룹도 Mac에서 같은 명령으로, `--main <머신/주소>`로 한정 가능)(수작업이라면 위 "탭이 생기는 위치" 절차로 `keep`). `park`했던 것도 `keep`으로 복구된다.
 - `parent`가 없는 세션을 나중에 main 밑으로 옮기는 명령은 없다(`hc run --help`에도 re-parent가 없다). herdr-app의 `tab.new`와 `terminal.open`에도 parent 인자가 없어서, 사용자가 herdr-app 새 탭으로 띄운 peer는 항상 `parent: null`이다(2026-11-15 lcdd-master `t5m` 등 10개 실측).
   - 사이드바 트리만 필요하면 `hc label <peer> herdr.parent=<main 주소>`를 붙인다. `my-agents`의 `parentOf()`가 core `parent`가 없을 때 이 라벨을 쓴다.
   - 원격 라벨 값은 접두사 없이 쓴다(`t54`). mod가 peer 주소의 `machine/` 접두사를 붙여 비교한다(2026-11-15 수정).

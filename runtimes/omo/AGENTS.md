@@ -18,8 +18,8 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 
 ## 탭 만들기
 - 탭은 Mac의 herdr-app 명령으로만 생긴다. 원격 머신(lcdd-local, lcdd-server, lcdd-master, lcdd-ai-master)에는 `herdr-app`이 없고, `hc`에는 탭 명령이 없다. `hc keep`도 탭을 만드는 명령이 아니다.
-- **원격 main**은 띄우기까지만 하고 사용자에게 이렇게 알린다: "Mac에서 `herdr-keep-missing --apply`를 실행하면 탭이 생깁니다." 앱 구조를 조사하거나 다른 우회책을 시도하지 않는다.
-- **Mac main**(`command -v herdr-app`이 있는 경우)은 `herdr-keep-missing`(dry-run)으로 할 일을 확인한 뒤 `herdr-keep-missing --apply`를 직접 실행한다.
+- **원격 main**은 띄우기까지만 하고 사용자에게 이렇게 알린다: "Mac에서 `herdr-keep-missing --apply`(필요하면 `--main <머신/주소>`)를 실행하면 탭이 생깁니다." 앱 구조를 조사하거나 다른 우회책을 시도하지 않는다.
+- **Mac main**(`command -v herdr-app`이 있는 경우)은 `herdr-keep-missing`(dry-run)으로 할 일을 확인한 뒤 `herdr-keep-missing --apply`를 직접 실행한다. 기본은 모든 Main 그룹이며 `--main <주소>`로 한정한다. 레이아웃 전환(`--switch-layout`)·ADOPT(`--adopt --only <peer>`)·타 space 이동(`--move-across-spaces`)은 명시한 때만 쓴다.
 - **oms-panel**(이름이 `oms-panel`로 시작)은 자기 탭이 아니라 main과 같은 탭에서 main의 왼쪽 분할로 둔다. 같은 명령이 이것도 처리하므로 따로 할 일은 없다.
 - 이미 main 탭에 몰린 pane도 같은 명령이 각자의 탭으로 옮긴다. 옮기지 않을 터미널은 `--skip <name>`으로 제외한다.
 

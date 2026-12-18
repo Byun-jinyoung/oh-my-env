@@ -2,36 +2,39 @@
 """Put every live sub-agent (hc `parent` set) into tree + its own tab + no sidebar duplicate.
 Contract: ~/.claude/rules/herdr-agent-tree.md.
 
-  layout  must be my-layout (its my-agents mod hides the top-level duplicate);
-          --apply switches once and shows the sidebar right after.
-  keep    sub-agent without a pane: space.select <parent space> -> terminal.keep.
-  move    sub-agent whose pane shares a tab with its parent or a sibling, or sits in another
-          space: terminal.park -> space.select <parent space> -> terminal.keep.
-          park is used only as the first half of this move, never left parked.
-  panel   an oms-panel (name oms-panel or agent oms) is not given its own tab: it is placed in its
-          parent's tab as a split to the LEFT of the parent. Already in the parent's tab = done.
-  adopt   a peer made by hand (herdr-app new tab) has no `parent` and none can be set later, so it
-          is missing from the tree. It gets the label herdr.parent=<main of its space>, which the
-          my-agents mod reads. Main = the one parentless agent the space's other terminals name as
-          parent; unclear -> skipped. Tabs are not touched. --no-adopt turns this off.
+Scope: every Main (a parentless live terminal with live children) is one group = the Main plus its
+direct children. Groups are processed one by one and isolated: a failure in one group never sends a
+change or recovery call for another. --main ADDR (repeatable) picks groups; a non-Main is exit 2.
 
-Usage: herdr-keep-missing [--apply] [--no-adopt] [--skip ADDR|NAME]... [--only ADDR|NAME]...
-Dry run by default. Exit 1 if anything is still wrong after --apply."""
-import json, subprocess, sys, time
+  keep    sub-agent without a pane: space.select <parent space> -> terminal.keep.
+  move    sub-agent whose pane shares a tab with its parent or a sibling: select the parent space,
+          re-check, terminal.park -> terminal.keep. park is only the first half of this move.
+  panel   an oms-panel (name oms-panel or agent oms) is not given its own tab: it is placed in its
+          parent's tab as a split to the LEFT of the parent (user instruction 2026-11-12).
+  xspace  a pane in another space than the parent's would be destroyed by park, so it is skipped and
+          reported before anything is parked (both move and panel). --move-across-spaces allows it.
+  adopt   (opt-in --adopt, only for peers named with --only) a hand-made peer has no `parent`; it gets
+          the label herdr.parent=<main of its space>. Refused without any label unless exactly one Main
+          candidate exists in that machine+space; other roots are never labelled.
+  layout  (opt-in --switch-layout) switch to my-layout and show the sidebar. Never done by default.
+
+After a park, any failure ends with a RECOVER line (re-run for that terminal) and exit 1.
+
+Usage: herdr-keep-missing [--apply] [--main ADDR]... [--skip ADDR|NAME]... [--only ADDR|NAME]...
+                          [--adopt] [--switch-layout] [--move-across-spaces]
+Dry run by default. Exit 0 ok, 1 something failed or is still wrong, 2 bad arguments."""
+import argparse, json, os, subprocess, sys, time
 
 LAYOUT = 'my-layout'
+POLL = float(os.environ.get('HKM_SLEEP', '1'))
+
+
+class Usage(Exception):
+    pass
 
 
 def is_panel(t):
     return str(t.get('name')).startswith('oms-panel') or t.get('agent') == 'oms'
-
-
-def args(flag):
-    a = sys.argv
-    return {a[i + 1] for i in range(len(a) - 1) if a[i] == flag}
-
-
-APPLY, SKIP, ONLY = '--apply' in sys.argv, args('--skip'), args('--only')
 
 
 def j(*cmd):
@@ -41,6 +44,22 @@ def j(*cmd):
 def do(*cmd):
     r = subprocess.run(['herdr-app', 'do', *cmd], capture_output=True, text=True)
     return r.returncode, (r.stdout or r.stderr).strip().replace('\n', ' ')[:120]
+
+
+def step(label, *cmd):
+    rc, msg = do(*cmd)
+    print(f'  {label}: {msg}' + ('' if rc == 0 else f'  [rc={rc}]'))
+    return rc == 0
+
+
+def norm(a, p):
+    """`p` as an address on a's machine ('t54' -> 'remote/t54'). The only place addresses are qualified."""
+    cut = a.rfind('/')
+    return p if '/' in p or cut < 0 else a[:cut + 1] + p
+
+
+def par(by, a):
+    return norm(a, by[a]['parent'])
 
 
 def state():
@@ -57,26 +76,33 @@ def state():
     return by, loc, members, active
 
 
-def problem(a, by, loc, members):
-    """None if `a` is fine, else (action, reason). Only for live sub-agents whose parent has a pane."""
-    p = by[a]['parent']
-    if is_panel(by[a]):
+def mains(by):
+    """{main: [live direct children]} for every parentless live terminal that has live children."""
+    kids = {}
+    for a, t in sorted(by.items()):
+        if t.get('parent') and t.get('state') == 'live':
+            kids.setdefault(par(by, a), []).append(a)
+    return {m: k for m, k in kids.items() if m in by and by[m].get('state') == 'live' and not by[m].get('parent')}
+
+
+def problem(a, by, loc, members, cross):
+    """None if `a` is fine, else (action, reason). Action 'xspace' = skipped for safety, not a failure."""
+    t, p = by[a], par(by, a)
+    panel = is_panel(t)
+    if a in loc and loc[a][0] != loc[p][0]:
+        why = f'pane in space {loc[a][1]}, parent in {loc[p][1]}'
+        return ('panel' if panel else 'move', why) if cross else ('xspace', why)
+    if panel:
         if a in loc and loc[a][2] == loc[p][2]:
             return None
         return 'panel', 'no pane' if a not in loc else f'pane in tab "{loc[a][3]}", parent in tab "{loc[p][3]}"'
     if a not in loc:
         return 'keep', 'no pane'
-    if loc[a][0] != loc[p][0]:
-        return 'move', f'tab in space {loc[a][1]}, parent in {loc[p][1]}'
     mates = members[loc[a][2]] - {a}
-    sib = sum(1 for m in mates if by.get(m, {}).get('parent') == p and not is_panel(by[m]))
+    sib = sum(1 for m in mates if m in by and by[m].get('parent') and par(by, m) == p and not is_panel(by[m]))
     if p in mates or sib:
         return 'move', f'shares tab "{loc[a][3]}" with' + (' parent' if p in mates else '') + (f' {sib} sibling(s)' if sib else '')
     return None
-
-
-def subs(by):
-    return [a for a, t in sorted(by.items()) if t.get('parent') and t.get('state') == 'live']
 
 
 def wait(pred, tries=20):
@@ -84,131 +110,251 @@ def wait(pred, tries=20):
         s = state()
         if pred(s):
             return s
-        time.sleep(1)
+        time.sleep(POLL)
     return None
 
 
 def select(sid):
     for _ in range(3):
-        do('space.select', json.dumps({'id': sid}))
-        if wait(lambda s: s[3] == sid, 5):
+        rc, _ = do('space.select', json.dumps({'id': sid}))
+        if rc == 0 and wait(lambda s: s[3] == sid, 5):
             return True
     return False
 
 
-# 1. layout
-st = j('herdr-app', 'status')
-if st.get('layout') != LAYOUT:
-    print(f'LAYOUT is {st.get("layout")}, want {LAYOUT}')
-    if APPLY:
-        print('  layout.switch', do('layout.switch', json.dumps({'name': LAYOUT})))
-        print('  layout.show sidebar', do('layout.show', json.dumps({'id': 'sidebar'})))
-else:
-    print(f'layout {LAYOUT} ok')
-if st.get('errors'):
-    print(f'app errors: {st["errors"]}')
-
-def full(a, p):
-    """`p` as an address on a's machine ('t54' -> 'remote/t54')."""
-    cut = a.rfind('/')
-    return p if '/' in p or cut < 0 else a[:cut + 1] + p
+def holds(a, p, sid=None):
+    """Re-read the world: state tuple if `a` is still a live child of `p` and `p` has a pane; with `sid`, that
+    pane is in `sid` and `sid` is still the active space."""
+    st = state()
+    by, loc = st[0], st[1]
+    t = by.get(a)
+    ok = t and t.get('state') == 'live' and t.get('parent') and par(by, a) == p and p in loc and (sid is None or (loc[p][0] == sid and st[3] == sid))
+    return st if ok else None
 
 
-def adopt(by, loc):
+def adopt_plan(by, loc):
+    """([(peer, main)], [note]). A space is adopted into only when it has exactly one Main candidate."""
     cand = [a for a, t in by.items() if t.get('state') == 'live' and not t.get('parent')
             and t.get('agent') not in (None, 'bash') and not is_panel(t) and a in loc]
     lab = {a: j('hc', 'get', a).get('labels') or {} for a in cand}
-    named = {t['parent'] for t in by.values() if t.get('parent')}
-    named |= {full(a, l['herdr.parent']) for a, l in lab.items() if l.get('herdr.parent')}
-    todo = [a for a in cand if 'herdr.parent' not in lab[a]]
-    for sid in sorted({loc[a][0] for a in todo}):
-        here = [a for a in todo if loc[a][0] == sid]
-        roots = [a for a in here if a in named]
+    named = {par(by, a) for a, t in by.items() if t.get('parent')}
+    named |= {norm(a, l['herdr.parent']) for a, l in lab.items() if l.get('herdr.parent')}
+    out, notes = [], []
+    key = lambda a: (a.rpartition('/')[0], loc[a][0])
+    for k in sorted({key(a) for a in cand}):
+        here = [a for a in cand if key(a) == k]
+        roots = [a for a in here if a in named and 'herdr.parent' not in lab[a]]
+        todo = [a for a in here if a not in roots and 'herdr.parent' not in lab[a]]
+        if not todo:
+            continue
         if len(roots) != 1:
-            if len(here) > 1:
-                print(f'SKIP adopt in {loc[here[0]][1]}: main unclear, candidates {here}')
+            notes.append(f'REFUSE adopt in {loc[here[0]][1]}: {len(roots)} Main candidates {roots}; no label written for {todo}')
             continue
-        main = roots[0]
-        val = main.rsplit('/', 1)[-1]
-        for a in here:
-            name = by[a].get('name')
-            if a == main or a in SKIP or name in SKIP or (ONLY and a not in ONLY and name not in ONLY):
-                continue
-            print(f'ADOPT {a:18} {str(name):24} herdr.parent={val}  (main {main}, space {loc[a][1]})')
-            if APPLY:
-                r = subprocess.run(['hc', 'label', a, f'herdr.parent={val}'], capture_output=True, text=True)
-                if r.returncode:
-                    print(f'  FAIL {a}: {r.stderr.strip()[:100]}')
+        out += [(a, roots[0]) for a in todo]
+    return out, notes
 
 
-# 2. plan
-by, loc, members, active = state()
-if '--no-adopt' not in sys.argv:
-    adopt(by, loc)
-work = []
-for a in subs(by):
-    name, p = by[a].get('name'), by[a]['parent']
-    if a in SKIP or name in SKIP or (ONLY and a not in ONLY and name not in ONLY):
-        continue
-    if p not in loc:
-        print(f'SKIP {a} {name}: parent {p} has no pane, space unknown')
-        continue
-    pr = problem(a, by, loc, members)
-    if pr:
-        work.append(a)
-        print(f'{pr[0].upper():4} {a:18} {str(name):24} parent={p} space={loc[p][1]}  ({pr[1]})')
-if not work:
-    print('nothing to do')
-if not APPLY or not work:
-    sys.exit(0)
+def resolve(tokens, pool, by):
+    """Each token must name exactly one address in `pool` (address first, then name)."""
+    got = set()
+    for tok in tokens:
+        hit = [a for a in pool if a == tok] or [a for a in pool if by[a].get('name') == tok]
+        if len(hit) != 1:
+            raise Usage(f'{tok!r} matches {len(hit)} sub-agents in scope {sorted(hit) or sorted(pool)}; use the full address')
+        got.add(hit[0])
+    return got
 
-# 3. apply, one terminal at a time; re-check each since an earlier move can fix a later one
-for a in work:
-    by, loc, members, _ = state()
-    if a not in by or by[a].get('state') != 'live' or by[a]['parent'] not in loc:
-        print(f'gone/skip {a}')
-        continue
-    pr = problem(a, by, loc, members)
-    if not pr:
-        print(f'ok now {a}')
-        continue
-    p = by[a]['parent']
-    sid, ppane = loc[p][0], loc[p][4]
-    parked = a in loc and pr[0] in ('move', 'panel')
-    if parked:
-        print(f'park {a}:', do('terminal.park', '--terminal', a))
-        if not wait(lambda s: a not in s[1]):
-            print(f'FAIL {a}: pane still there after park; not kept')
-            continue
+
+def fix(a, p, cross):
+    """One terminal of Main `p`. True = fine or deliberately skipped, False = failed."""
+    st = holds(a, p)
+    pr = st and problem(a, st[0], st[1], st[2], cross)
+    if not pr or pr[0] == 'xspace':
+        print(f'  skip {a}: ' + ('no longer a live child with a parent pane' if not st else pr and f'XSKIP {pr[1]} (use --move-across-spaces)' or 'ok now'))
+        return True
+    sid, panel = st[1][p][0], pr[0] == 'panel'
     if not select(sid):
-        print(f'FAIL {a}: could not make {sid} active' + ('; IT IS PARKED, keep it by hand' if parked else ''))
-        continue
-    if pr[0] == 'panel':
-        # split the parent's pane to the right, then trade places so the panel is on the left
-        print(f'focus parent pane:', do('pane.focus', json.dumps({'pane': ppane})))
-        time.sleep(1)
-        print(f'keep {a} right of parent:', do('terminal.keep', json.dumps({'terminal': a, 'place': 'right'})))
-        s = wait(lambda s: a in s[1] and s[1][a][2] == s[1][p][2])
-        if not s:
-            print(f'FAIL {a}: not in the parent\'s tab after keep (parked={parked})')
-            continue
-        print(f'swap {a} <-> parent:', do('pane.swap', json.dumps({'pane': s[1][a][4], 'target': ppane})))
-        print(f'  -> {s[1][a][1]} / tab "{s[1][a][3]}" (left of {p})')
-        continue
-    print(f'keep {a}:', do('terminal.keep', '--terminal', a))
-    s = wait(lambda s: a in s[1])
-    print(f'  -> {s[1][a][1]} / tab "{s[1][a][3]}"' if s else f'FAIL {a}: no pane after keep (parked={parked})')
+        print(f'  FAIL {a}: could not make {sid} active (nothing changed)')
+        return False
+    st = holds(a, p, sid)
+    pr = st and problem(a, st[0], st[1], st[2], cross)
+    if not pr or pr[0] == 'xspace':
+        print(f'  skip {a}: changed after space select (nothing changed)')
+        return True
+    parked = placed = False
+    try:
+        if a in st[1]:
+            if not step(f'park {a}', 'terminal.park', '--terminal', a):
+                print(f'  FAIL {a}: park refused (nothing changed)')
+                return False
+            parked = True
+            if not wait(lambda s: a not in s[1]):
+                raise RuntimeError('park not confirmed; not kept')
+        for _ in (1, 2):
+            st = holds(a, p, sid)
+            if not st:
+                raise RuntimeError('parent or target space changed; no further change made')
+            if a in st[1]:
+                break
+            if panel:
+                if not step('focus parent pane', 'pane.focus', json.dumps({'pane': st[1][p][4]})):
+                    raise RuntimeError('focus failed; not kept')
+                time.sleep(POLL)
+                if not holds(a, p, sid):
+                    raise RuntimeError('parent or target space changed after focus; no further change made')
+            step(f'keep {a}', 'terminal.keep', *(('--terminal', a) if not panel else (json.dumps({'terminal': a, 'place': 'right'}),)))
+            wait(lambda s: a in s[1], 3)
+        st = holds(a, p, sid)
+        if not st or a not in st[1] or st[1][a][0] != sid:
+            raise RuntimeError('no pane in the parent space after keep')
+        placed = True
+        by, loc = st[0], st[1]
+        if not panel:
+            print(f'  -> {loc[a][1]} / tab "{loc[a][3]}"')
+            return True
+        if loc[a][2] != loc[p][2]:
+            raise RuntimeError('panel is not in the parent tab')
+        if not step(f'swap {a} <-> parent', 'pane.swap', json.dumps({'pane': loc[a][4], 'target': loc[p][4]})):
+            print(f'  FAIL {a}: in the parent tab but its side is UNKNOWN (swap failed); check by eye')
+            return False
+        print(f'  -> tab "{loc[a][3]}" (swapped with {p})')
+        return True
+    except Exception as e:
+        print(f'  FAIL {a}: {e if isinstance(e, RuntimeError) else type(e).__name__}')
+        if parked and not placed:
+            print(f'  IT IS PARKED\n  RECOVER: herdr-keep-missing --main {p} --only {a} --apply')
+        return False
 
-# 4. restore the active space, then verify everything (not just this run's work)
-if active:
-    select(active)
-    fp = st.get('focused_pane')
-    if fp and fp in {v[4] for v in state()[1].values()}:
-        do('pane.focus', json.dumps({'pane': fp}))
-s = wait(lambda s: not [a for a in subs(s[0]) if s[0][a]['parent'] in s[1] and problem(a, s[0], s[1], s[2])], 6) or state()
-by, loc, members, now = s
-bad = [a for a in subs(by) if by[a]['parent'] in loc and a not in SKIP and by[a].get('name') not in SKIP
-       and (not ONLY or a in ONLY or by[a].get('name') in ONLY) and problem(a, by, loc, members)]
-print(f'verify: sub-agents={len(subs(by))} bad={bad} layout={j("herdr-app", "status").get("layout")} '
-      f'active_restored={now == active}')
-sys.exit(1 if bad else 0)
+
+def run(opt):
+    st = j('herdr-app', 'status')
+    by, loc, members, active = state()
+    allm = mains(by)
+    for m in opt.main:
+        if m not in allm:
+            raise Usage(f'--main {m}: not a Main (a parentless live terminal with live children); Mains: {sorted(allm)}')
+    sel = {m: k for m, k in allm.items() if not opt.main or m in opt.main}
+    plan_adopt, notes = adopt_plan(by, loc) if opt.adopt else ([], [])
+    plan_adopt = [(a, m) for a, m in plan_adopt if m in sel or not opt.main]
+    pool = {k for ks in sel.values() for k in ks}
+    if opt.adopt:  # a refused peer must still resolve, so the refusal is reported instead of a usage error
+        pool |= {a for a, t in by.items() if t.get('state') == 'live' and not t.get('parent')}
+    only, skip = resolve(opt.only, pool, by), resolve(opt.skip, pool, by)
+    fails = []
+
+    want_layout = st.get('layout') == LAYOUT
+    print(f'layout {st.get("layout")}' + ('' if want_layout else f' (not {LAYOUT}; --switch-layout to change)'))
+    if st.get('errors'):
+        print(f'app errors: {st["errors"]}')
+    if opt.switch_layout and not want_layout:
+        print(f'LAYOUT switch to {LAYOUT}')
+        if opt.apply:
+            for label, cmd in (('layout.switch', ('layout.switch', json.dumps({'name': LAYOUT}))),
+                               ('layout.show sidebar', ('layout.show', json.dumps({'id': 'sidebar'})))):
+                if not step(label, *cmd):
+                    fails.append(label)
+
+    for n in notes:
+        print(n)
+    for a, m in plan_adopt:
+        if a in skip or a not in only:
+            if a not in skip and not only:
+                print(f'ADOPT? {a:18} {str(by[a].get("name")):24} (name it with --only to adopt into {m})')
+            continue
+        val = m.rsplit('/', 1)[-1]
+        print(f'ADOPT {a:18} {str(by[a].get("name")):24} herdr.parent={val}  (main {m}, space {loc[a][1]})')
+        if opt.apply and (a, m) not in adopt_plan(*state()[:2])[0]:
+            print(f'  skip {a}: no longer a single-Main adoption')
+        elif opt.apply:
+            r = subprocess.run(['hc', 'label', a, f'herdr.parent={val}'], capture_output=True, text=True)
+            if r.returncode:
+                print(f'  FAIL {a}: {r.stderr.strip()[:100]}')
+                fails.append(a)
+
+    work = []
+    for m, kids in sorted(sel.items()):
+        print(f'[main {m}]')
+        if m not in loc:
+            print(f'  SKIP group: Main has no pane, space unknown')
+            continue
+        found = False
+        for a in kids:
+            if a in skip or (only and a not in only):
+                continue
+            pr = problem(a, by, loc, members, opt.move_across_spaces)
+            if pr:
+                found = True
+                if pr[0] != 'xspace':
+                    work.append((m, a))
+                tag = 'XSKIP' if pr[0] == 'xspace' else pr[0].upper()
+                print(f'  {tag:5} {a:18} {str(by[a].get("name")):24} space={loc[m][1]}  ({pr[1]})')
+        if not found:
+            print('  nothing to do')
+    if not opt.apply or not work:
+        return 1 if fails else 0
+
+    try:
+        for m, a in work:
+            print(f'[main {m}]')
+            try:
+                ok = fix(a, m, opt.move_across_spaces)
+            except Exception as e:
+                print(f'  FAIL {a}: {type(e).__name__}')
+                ok = False
+            if not ok:
+                fails.append(a)
+    finally:
+        if active:
+            try:
+                if not select(active):
+                    print(f'FAIL restore: could not re-select space {active}')
+                    fails.append('restore')
+                fp = st.get('focused_pane')
+                if fp and fp in {v[4] for v in state()[1].values()}:
+                    if not step('restore focus', 'pane.focus', json.dumps({'pane': fp})):
+                        fails.append('restore-focus')
+            except Exception as e:
+                print(f'FAIL restore: {type(e).__name__}')
+                fails.append('restore')
+
+    bad = []
+    try:
+        by, loc, members, now = state()
+        for m, kids in sorted(sel.items()):
+            for a in kids:
+                if a in skip or (only and a not in only) or a not in by or by[a].get('state') != 'live' or par(by, a) != m or m not in loc:
+                    continue
+                pr = problem(a, by, loc, members, opt.move_across_spaces)
+                if pr and pr[0] != 'xspace':
+                    bad.append(a)
+        print(f'verify: groups={len(sel)} bad={bad} failed={fails} layout={j("herdr-app", "status").get("layout")} active_restored={now == active}')
+    except Exception as e:
+        print(f'FAIL verify: {type(e).__name__}')
+        bad.append('verify')
+    return 1 if bad or fails else 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog='herdr-keep-missing', allow_abbrev=False, description='tree + own tab per live sub-agent, per Main group')
+    ap.add_argument('--apply', action='store_true')
+    ap.add_argument('--main', action='append', default=[])
+    ap.add_argument('--skip', action='append', default=[])
+    ap.add_argument('--only', action='append', default=[])
+    ad = ap.add_mutually_exclusive_group()
+    ad.add_argument('--adopt', action='store_true')
+    ad.add_argument('--no-adopt', action='store_true', help='accepted for compatibility; adopt is off by default')
+    ap.add_argument('--switch-layout', action='store_true')
+    ap.add_argument('--move-across-spaces', action='store_true')
+    opt = ap.parse_args(argv)
+    try:
+        return run(opt)
+    except Usage as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as e:
+        print(f'error: {e.cmd[0]} failed (rc={e.returncode}); nothing was changed before this', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
