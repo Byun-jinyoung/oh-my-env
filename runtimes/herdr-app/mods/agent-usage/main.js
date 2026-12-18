@@ -78,12 +78,17 @@ export default class AgentUsage extends View {
     setShared("usage.claim", { id: token, t: now });
     this.inFlight = true;
     this.lastPollAt = now;
+    let execDone = false;
+    let timerFailed = false;
     try {
       cx?.notify();
       const bin = resolveUsageBin(home(), shared("usage.bin"));
       const args = force ? ["--refresh"] : [];
-      // race abandons a stuck exec, it does not cancel it; its late answer lands in the race and is ignored.
-      const res = await Promise.race([exec(bin, args, { timeout: EXEC_TIMEOUT_MS }), cx.sleep(CLAIM_TTL_MS).then(() => null)]);
+      // race abandons a stuck exec, it does not cancel it (exec has no cancel API); its late answer is ignored. The exec's own
+      // 16 s timeout normally ends it before the 18 s claim expires; if that fails, a twin run overlaps harmlessly (atomic writes).
+      const deadline = cx.sleep(CLAIM_TTL_MS).then(() => null, (e) => { timerFailed = true; throw e; });
+      const run = exec(bin, args, { timeout: EXEC_TIMEOUT_MS }).finally(() => { execDone = true; });
+      const res = await Promise.race([run, deadline]);
       if (this.closed) return;
       if (!res) throw new Error("herdr-usage timed out");
       if (res.code !== 0) {
@@ -96,7 +101,8 @@ export default class AgentUsage extends View {
       if (!this.closed) this.error = String(e?.message ?? e).slice(0, 140);
     } finally {
       this.inFlight = false;
-      if (shared("usage.claim")?.id === token) setShared("usage.claim", null);
+      // A deadline timer that failed early leaves the exec running: keep the claim, it expires by TTL.
+      if (shared("usage.claim")?.id === token && (execDone || !timerFailed)) setShared("usage.claim", null);
       if (!this.closed) cx?.notify();
     }
   }
