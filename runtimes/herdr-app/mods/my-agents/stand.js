@@ -198,6 +198,65 @@ export function resolveStands({ list, all, byAddr, panes, spaces, focusedTermina
   return { list: nextList, listed, paneBacked, stand, diagnostics };
 }
 
+// One parent per terminal, built once per render: its own core parent, else the label
+// `herdr.parent=<address>` (set with `hc label`, since parent cannot be changed after start; a
+// bare label on a remote machine gets that machine's "machine/" prefix), then the stand-in of that
+// parent. A stand-in whose label points at the parent it replaces would be its own parent, so a
+// self edge means "root". Any other cycle is cut where the walk closes (addresses in sorted order)
+// and reported, so every live terminal is shown exactly once and tree walks always end.
+export function buildParentMap(all, stand, diagnostics = []) {
+  const parents = new Map();
+  for (const k of all) {
+    let p = k.parent;
+    if (!p && k.labels?.["herdr.parent"]) {
+      p = k.labels["herdr.parent"];
+      const cut = String(k.address).lastIndexOf("/");
+      if (!p.includes("/") && cut > 0) p = k.address.slice(0, cut + 1) + p;
+    }
+    p = stand.get(p) ?? p;
+    parents.set(k.address, p && p !== k.address ? p : null);
+  }
+  const done = new Set();
+  for (const start of [...parents.keys()].sort()) {
+    const path = [];
+    let a = start;
+    while (a && !done.has(a) && !path.includes(a)) {
+      path.push(a);
+      a = parents.get(a);
+    }
+    if (a && !done.has(a)) {
+      parents.set(a, null);
+      diagnostics.push({ parent: a, label: "herdr.parent", reason: "cycle", candidates: path.slice(path.indexOf(a)).sort() });
+    }
+    path.forEach((x) => done.add(x));
+  }
+  return parents;
+}
+
+// Live terminals below `addr`, depth first, each with the tree lines in front of it. It walks every
+// terminal, listed agent or not, so a kept sub-agent under a pane-less parent still hangs in the tree.
+export function treeRows(all, parents, addr, lead = []) {
+  const kids = all.filter((k) => parents.get(k.address) === addr && k.state === "live");
+  return kids.flatMap((k, i) => {
+    const last = i === kids.length - 1;
+    return [
+      { t: k, lines: [...lead, last ? "└" : "├"] },
+      ...treeRows(all, parents, k.address, [...lead, last ? "" : "│"]),
+    ];
+  });
+}
+
+// The rows that stand on their own. A kept sub-agent is shown under its tree, never again as a
+// top-level row: not when another row's tree reaches it (`trees`: address -> treeRows of each
+// listed agent), not under a live listed parent, and no row for the old main a stand-in replaced.
+export function rootAgents(list, { byAddr, parents, listed, stand, trees }) {
+  const reached = new Set([...trees.values()].flatMap((rows) => rows.map((s) => s.t.address)));
+  return list.filter((a) => {
+    const p = byAddr.get(parents.get(a.address));
+    return !reached.has(a.address) && !(p?.state === "live" && listed.has(p.address)) && !stand.has(a.address);
+  });
+}
+
 export function agentClickAction(a, paneBacked) {
   if (a?.pane && paneBacked?.has(a.address)) {
     return { command: "pane.focus", args: { pane: a.pane } };
@@ -275,6 +334,17 @@ export function collectStandWarnings(diagnostics, now, state, graceMs = MISSING_
         warnings.push({
           title: "Unplaced herdr.stand",
           body: `${d.parent} (${d.label}) resolved ${d.candidates.join(", ")} but neither parent nor live child has a pane space`,
+          diagnostic: d,
+        });
+      }
+    } else if (d.reason === "cycle") {
+      state.missingSince.delete(key);
+      const sig = `cycle:${d.candidates.join(",")}`;
+      if (state.warned.get(key) !== sig) {
+        state.warned.set(key, sig);
+        warnings.push({
+          title: "herdr.parent cycle",
+          body: `${d.candidates.join(" -> ")} point at each other; shown from ${d.parent}`,
           diagnostic: d,
         });
       }

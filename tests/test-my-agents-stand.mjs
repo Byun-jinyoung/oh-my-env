@@ -15,6 +15,9 @@ const {
   resolveStandSpace,
   agentClickAction,
   buildAgentOrder,
+  buildParentMap,
+  treeRows,
+  rootAgents,
   groupAgents,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(standSrc).toString('base64')}`
@@ -479,6 +482,197 @@ function runTests() {
     assert.equal(collectStandWarnings(resNoSpace.diagnostics, 2000, noSpaceWarnState).length, 0);
     assert.equal(collectStandWarnings([], 3000, noSpaceWarnState).length, 0);
     assert.equal(collectStandWarnings(resNoSpace.diagnostics, 4000, noSpaceWarnState).length, 1);
+  }
+  // 7. buildParentMap: one parent per node, stand-in is a root, every live node appears exactly once.
+  {
+    const term = (address, extra = {}) => ({ ...liveAgent(address, extra), labels: extra.labels ?? {} });
+    // The same functions main.js renders with: rows = every root followed by its tree; order = agent.next/prev.
+    const shown = (all, parents, stand, listedAddrs) => {
+      const byAddr = new Map(all.map((k) => [k.address, k]));
+      const list = listedAddrs.map((address) => ({ address }));
+      const listed = new Map(listedAddrs.map((a) => [a, 'idle']));
+      const trees = new Map(list.map((a) => [a.address, treeRows(all, parents, a.address)]));
+      const roots = rootAgents(list, { byAddr, parents, listed, stand, trees });
+      return {
+        rows: roots.flatMap((a) => [a.address, ...trees.get(a.address).map((r) => r.t.address)]),
+        order: buildAgentOrder(roots, new Set(listedAddrs), (addr) => trees.get(addr)),
+      };
+    };
+    const liveOf = (all) => all.filter((k) => k.state === 'live').map((k) => k.address);
+    // Every live terminal is one row, whether or not every one of them is a listed agent.
+    const exactlyOnce = (all, parents, stand, hidden = [], listedAddrs = liveOf(all)) => {
+      const want = liveOf(all).filter((a) => !hidden.includes(a)).sort();
+      assert.deepEqual(shown(all, parents, stand, listedAddrs).rows.sort(), want);
+    };
+
+    // 7a. Live topology that overflowed the stack: t13w stand->t15k, t15k labelled herdr.parent=t13w.
+    const kids = ['q', 'r', 's', 't', 'v', 'w', 'x', 'y'].map((c) => term(`lcdd-local/t14${c}`, { parent: 'lcdd-local/t13w' }));
+    const all = [
+      term('lcdd-local/t13w', { name: 'agy-app', labels: { 'herdr.stand': 'name:boltz-mrr-main2' } }),
+      term('lcdd-local/t15k', { name: 'boltz-mrr-main2', labels: { 'herdr.parent': 't13w' } }),
+      ...kids,
+    ];
+    const byAddr = new Map(all.map((t) => [t.address, t]));
+    const { stand } = resolveStands({
+      list: all.filter((t) => t.name === 'boltz-mrr-main2').map((t) => ({ address: t.address, status: 'idle' })),
+      all, byAddr, panes: [], spaces: [],
+    });
+    assert.equal(stand.get('lcdd-local/t13w'), 'lcdd-local/t15k');
+    const diag = [];
+    const parents = buildParentMap(all, stand, diag);
+    assert.equal(parents.get('lcdd-local/t15k'), null, 'stand-in is a root');
+    for (const k of kids) assert.equal(parents.get(k.address), 'lcdd-local/t15k');
+    assert.deepEqual(diag, [], 'a stand-in root is normal, not a cycle');
+    exactlyOnce(all, parents, stand, ['lcdd-local/t13w']);
+
+    // 7b. Self edge without any stand: the label names the node itself.
+    {
+      const solo = [term('lcdd-local/t1', { labels: { 'herdr.parent': 't1' } })];
+      assert.equal(buildParentMap(solo, new Map()).get('lcdd-local/t1'), null);
+    }
+
+    // 7c. Label 2-cycle: broken at one deterministic node, reported once, nobody disappears; input order is irrelevant.
+    {
+      const a = term('lcdd-local/ta', { labels: { 'herdr.parent': 'tb' } });
+      const b = term('lcdd-local/tb', { labels: { 'herdr.parent': 'ta' } });
+      const c = term('lcdd-local/tc', { parent: 'lcdd-local/tb' });
+      const d1 = [], d2 = [];
+      const m1 = buildParentMap([a, b, c], new Map(), d1);
+      const m2 = buildParentMap([c, b, a], new Map(), d2);
+      assert.deepEqual([...m1].sort(), [...m2].sort());
+      assert.equal(m1.get('lcdd-local/ta'), null);
+      assert.equal(m1.get('lcdd-local/tb'), 'lcdd-local/ta');
+      assert.equal(m1.get('lcdd-local/tc'), 'lcdd-local/tb');
+      assert.equal(d1.length, 1);
+      assert.equal(d1[0].reason, 'cycle');
+      assert.deepEqual(d1[0].candidates, ['lcdd-local/ta', 'lcdd-local/tb']);
+      assert.deepEqual(d2, d1);
+      exactlyOnce([a, b, c], m1, new Map());
+    }
+
+    // 7d. Normal shapes: core parent wins over a label; machine prefix is added to a bare label; an unknown parent is kept.
+    {
+      const all2 = [
+        term('lcdd-local/t1'),
+        term('lcdd-local/t2', { labels: { 'herdr.parent': 't1' } }),
+        term('lcdd-local/t3', { parent: 'lcdd-local/t1', labels: { 'herdr.parent': 't2' } }),
+        term('t9', { labels: { 'herdr.parent': 't8' } }),
+        term('lcdd-local/t4', { labels: { 'herdr.parent': 'lcdd-server/t7' } }),
+        term('lcdd-local/t5', { parent: 'lcdd-local/gone' }),
+      ];
+      const d = [];
+      const m = buildParentMap(all2, new Map(), d);
+      assert.equal(m.get('lcdd-local/t1'), null);
+      assert.equal(m.get('lcdd-local/t2'), 'lcdd-local/t1');
+      assert.equal(m.get('lcdd-local/t3'), 'lcdd-local/t1');
+      assert.equal(m.get('t9'), 't8');
+      assert.equal(m.get('lcdd-local/t4'), 'lcdd-server/t7');
+      assert.equal(m.get('lcdd-local/t5'), 'lcdd-local/gone');
+      assert.deepEqual(d, []);
+      exactlyOnce(all2, m, new Map());
+    }
+
+    // 7f. A terminal below an UNLISTED live parent (a pane-less middle one) is one row and one nav stop.
+    {
+      const a = term('lcdd-local/ta', { labels: { 'herdr.parent': 'tb' } });
+      const b = term('lcdd-local/tb', { labels: { 'herdr.parent': 'ta' } });
+      const c = term('lcdd-local/tc', { parent: 'lcdd-local/tb' });
+      const all3 = [a, b, c];
+      const m = buildParentMap(all3, new Map());
+      const partial = shown(all3, m, new Map(), ['lcdd-local/ta', 'lcdd-local/tc']);
+      assert.deepEqual(partial.rows.sort(), ['lcdd-local/ta', 'lcdd-local/tb', 'lcdd-local/tc']);
+      assert.deepEqual(partial.order, ['lcdd-local/ta', 'lcdd-local/tc']);
+      // Everybody listed, and the input reversed: still once each.
+      const everyone = shown(all3, m, new Map(), ['lcdd-local/ta', 'lcdd-local/tb', 'lcdd-local/tc']);
+      assert.deepEqual(everyone.order, ['lcdd-local/ta', 'lcdd-local/tb', 'lcdd-local/tc']);
+      const reversed = [c, b, a];
+      const rm = buildParentMap(reversed, new Map());
+      exactlyOnce(reversed, rm, new Map(), [], ['lcdd-local/tc', 'lcdd-local/tb', 'lcdd-local/ta']);
+      exactlyOnce(reversed, rm, new Map(), [], ['lcdd-local/tc', 'lcdd-local/ta']);
+      assert.deepEqual(shown(reversed, rm, new Map(), ['lcdd-local/tc', 'lcdd-local/ta']).order.sort(), ['lcdd-local/ta', 'lcdd-local/tc']);
+    }
+
+    // 7g. Same without any cycle: ta <- tb (unlisted, by label) <- tc (core parent).
+    {
+      const all4 = [
+        term('lcdd-local/ta'),
+        term('lcdd-local/tb', { labels: { 'herdr.parent': 'ta' } }),
+        term('lcdd-local/tc', { parent: 'lcdd-local/tb' }),
+      ];
+      const m = buildParentMap(all4, new Map());
+      const out = shown(all4, m, new Map(), ['lcdd-local/ta', 'lcdd-local/tc']);
+      assert.equal(out.rows.filter((r) => r === 'lcdd-local/tc').length, 1);
+      assert.deepEqual(out.order, ['lcdd-local/ta', 'lcdd-local/tc']);
+    }
+
+    // 7h. Stand-in topology with the stand source listed too: t15k once, its 8 children once, t13w no row.
+    {
+      const out = shown(all, parents, stand, ['lcdd-local/t13w', 'lcdd-local/t15k']);
+      assert.equal(out.rows.length, 9);
+      assert.equal(out.rows[0], 'lcdd-local/t15k');
+      assert.ok(!out.rows.includes('lcdd-local/t13w'));
+      assert.equal(new Set(out.order).size, out.order.length);
+    }
+
+    // 7i. Pane-less (virtual) stand-in end to end: tv replaces source ts and has no pane; tb (unlisted) sits
+    // between tv and the listed tc; td is a direct child. Source listed or not, input forward or reversed.
+    {
+      const mk = (address, extra = {}) => ({ ...term(address, extra), status: 'idle', turn: 1 });
+      const agent = (address, tab) => ({
+        address, pane: `pn-${tab}`, space: 'lcdd-local/sp', space_name: 'S', tab, tab_index: 1, tab_name: address,
+        status: 'idle', app: 'codex', program: { shell: false, agent: true }, title: '', pane_name: null, seq: 1,
+        pinned: false, focused: false,
+      });
+      const ts = mk('lcdd-local/ts', { program: { shell: true, agent: false }, labels: { 'herdr.stand': 'name:tv-main' } });
+      const tv = mk('lcdd-local/tv', { name: 'tv-main' });
+      const tb = mk('lcdd-local/tb', { parent: 'lcdd-local/ts' });
+      const tc = mk('lcdd-local/tc', { parent: 'lcdd-local/tb' });
+      const td = mk('lcdd-local/td', { parent: 'lcdd-local/ts' });
+      const spaces = [{ id: 'lcdd-local/sp', name: 'S', tabs: [{ id: 'tb-s' }, { id: 'tb-c' }, { id: 'tb-d' }] }];
+      const panes = [
+        { pane: 'pn-tb-s', terminal: 'lcdd-local/ts', tab: 'tb-s' },
+        { pane: 'pn-tb-c', terminal: 'lcdd-local/tc', tab: 'tb-c' },
+        { pane: 'pn-tb-d', terminal: 'lcdd-local/td', tab: 'tb-d' },
+      ];
+      for (const sourceListed of [true, false]) {
+        for (const reverse of [false, true]) {
+          const label = `source listed=${sourceListed} reversed=${reverse}`;
+          const order = (xs) => (reverse ? [...xs].reverse() : xs);
+          const all5 = order([ts, tv, tb, tc, td]);
+          const listedAgents = order([
+            ...(sourceListed ? [agent('lcdd-local/ts', 'tb-s')] : []),
+            agent('lcdd-local/tc', 'tb-c'),
+            agent('lcdd-local/td', 'tb-d'),
+          ]);
+          const byAddr = new Map(all5.map((k) => [k.address, k]));
+          const res = resolveStands({ list: listedAgents, all: all5, byAddr, panes, spaces });
+          const parents = buildParentMap(all5, res.stand);
+          const trees = new Map(res.list.map((a) => [a.address, treeRows(all5, parents, a.address)]));
+          const roots = rootAgents(res.list, { byAddr, parents, listed: res.listed, stand: res.stand, trees });
+          const rows = roots.flatMap((a) => [a.address, ...trees.get(a.address).map((r) => r.t.address)]);
+          const nav = buildAgentOrder(roots, res.paneBacked, (addr) => trees.get(addr));
+
+          assert.equal(res.stand.get('lcdd-local/ts'), 'lcdd-local/tv', label);
+          assert.equal(res.list.filter((a) => a.address === 'lcdd-local/tv' && a.virtual).length, 1, `${label}: one virtual row`);
+          assert.equal(res.paneBacked.has('lcdd-local/tv'), false, `${label}: tv has no pane`);
+          assert.deepEqual(roots.map((a) => a.address), ['lcdd-local/tv'], `${label}: tv is the only root`);
+          assert.deepEqual([...rows].sort(), ['lcdd-local/tb', 'lcdd-local/tc', 'lcdd-local/td', 'lcdd-local/tv'], `${label}: each once, source hidden`);
+          assert.deepEqual([...nav].sort(), ['lcdd-local/tc', 'lcdd-local/td'], `${label}: nav stops once each, tv not one`);
+        }
+      }
+    }
+
+    // 7e. A cycle is shown once, and not again while it stays unchanged.
+    {
+      const state = { warned: new Map(), missingSince: new Map() };
+      const diagnostics = [{ parent: 'lcdd-local/ta', label: 'herdr.parent', reason: 'cycle', candidates: ['lcdd-local/ta', 'lcdd-local/tb'] }];
+      const first = collectStandWarnings(diagnostics, 1000, state);
+      assert.equal(first.length, 1);
+      assert.equal(first[0].title, 'herdr.parent cycle');
+      assert.equal(collectStandWarnings(diagnostics, 2000, state).length, 0);
+      assert.equal(collectStandWarnings([], 3000, state).length, 0);
+      assert.equal(collectStandWarnings(diagnostics, 4000, state).length, 1);
+    }
   }
 }
 

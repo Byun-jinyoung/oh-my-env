@@ -4,7 +4,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, notify } from "herdr";
-import { resolveStands, collectStandWarnings, agentClickAction, buildAgentOrder, groupAgents } from "./stand.js";
+import { resolveStands, collectStandWarnings, agentClickAction, buildAgentOrder, buildParentMap, treeRows, rootAgents, groupAgents } from "./stand.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -189,32 +189,6 @@ export default class Agents extends View {
     run(act.command, act.args);
   }
 
-  // The parent a sub-agent is shown under: its own (or, when it has none, the label
-  // `herdr.parent=<address>` set with `hc label`, since parent cannot be changed after start),
-  // or the stand-in set in render().
-  parentOf(k) {
-    let p = k?.parent;
-    if (!p && k?.labels?.["herdr.parent"]) {
-      // Labels on a remote machine omit its "machine/" prefix; addresses here carry it.
-      p = k.labels["herdr.parent"];
-      const cut = String(k.address).lastIndexOf("/");
-      if (!p.includes("/") && cut > 0) p = k.address.slice(0, cut + 1) + p;
-    }
-    return this.stand?.get(p) ?? p;
-  }
-
-  // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => this.parentOf(k) === addr && k.state === "live");
-    return kids.flatMap((k, i) => {
-      const last = i === kids.length - 1;
-      return [
-        { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
-      ];
-    });
-  }
-
   subRow(t, s, shown, compact) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
@@ -277,6 +251,7 @@ export default class Agents extends View {
     this.listed = standState.listed;
     this.paneBacked = standState.paneBacked;
     this.stand = standState.stand;
+    this.parents = buildParentMap(all, this.stand, standState.diagnostics);
     this.migratePins(all);
     const shown = focusState?.agent;
     const now = Date.now();
@@ -288,25 +263,20 @@ export default class Agents extends View {
     this.track(list, now);
     this.hold(list);
     const byPriority = sort.id === "priority";
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
+    // Each listed agent's tree, walked once: urgency, the top-level rows, the order and the rows below all use it.
+    const trees = new Map(list.map((a) => [a.address, treeRows(all, this.parents, a.address)]));
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...trees.get(a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    // A kept sub-agent (it has a pane/tab) is an agent too: show it only under its live agent
-    // parent (or its stand-in), not again as a top-level row. Without either it stays top-level.
-    const nested = (a) => {
-      const p = byAddr.get(this.parentOf(byAddr.get(a.address)));
-      return p?.state === "live" && this.listed.has(p.address);
-    };
-    // An ended parent with a stand-in is the old main the stand-in replaced: no row of its own.
-    list = list.filter((a) => !nested(a) && !this.stand.has(a.address));
+    list = rootAgents(list, { byAddr, parents: this.parents, listed: this.listed, stand: this.stand, trees });
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
     // agent.next / agent.prev follow the visual order: pane-backed parent, then kept sub-agents.
-    setAgentOrder(buildAgentOrder(list, this.paneBacked, (addr) => this.tree(all, addr)));
+    setAgentOrder(buildAgentOrder(list, this.paneBacked, (addr) => trees.get(addr)));
 
     const withKids = (a, i) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+      const subs = collapsed ? [] : trees.get(a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
