@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Lean 5-seat multi-account quota collector & isolated account launcher for Herdr + OMS 0.7.0.
 // Supports Claude x2 (`CLAUDE_CONFIG_DIR`), Codex x2 (`CODEX_HOME`), and AGY x1 (`agy usage --json`),
-// writing standard `~/.local/state/herdr-usage/quotas/<provider>-<id>.json` (`v: 1`) files.
+// writing standard `~/.local/state/herdr-usage/quotas/<provider>-<id>.json` (`v: 1`) files; `--no-write` writes nothing at all.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -104,11 +104,37 @@ function parseEpochMs(val) {
   return null;
 }
 
-function validWindow(pctRaw, resetsRaw, now) {
-  const pct = Number(pctRaw);
+const NUMERIC = /^\s*\d+(\.\d+)?\s*$/;
+
+// Raw input is checked before Number(): null, "", booleans and non-numeric text are never read as 0.
+export function classifyWindow(pctRaw, resetsRaw, now) {
+  const pct = typeof pctRaw === "number" ? pctRaw : typeof pctRaw === "string" && NUMERIC.test(pctRaw) ? Number(pctRaw) : NaN;
   const resets = parseEpochMs(resetsRaw);
-  if (!Number.isFinite(pct) || pct < 0 || pct > 100 || !resets || resets <= now) return null;
-  return { pct: clampPct(pct), resets };
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100 || !resets) return { state: "invalid" };
+  return resets <= now ? { state: "expired" } : { state: "valid", pct: clampPct(pct), resets };
+}
+
+const newAcc = () => ({ fiveHour: null, week: null, expired: { fiveHour: false, week: false } });
+
+function addWindow(acc, slot, pctRaw, resetsRaw, now) {
+  const c = classifyWindow(pctRaw, resetsRaw, now);
+  if (c.state === "valid") acc[slot] = pickWindow(acc[slot], { pct: c.pct, resets: c.resets });
+  else if (c.state === "expired") acc.expired[slot] = true;
+}
+
+// A slot is "expired" only when no candidate for it is still valid.
+const settle = (acc) => ({
+  fiveHour: acc.fiveHour,
+  week: acc.week,
+  expired: { fiveHour: !acc.fiveHour && acc.expired.fiveHour, week: !acc.week && acc.expired.week },
+});
+
+function reasonOf(e) {
+  if (e?.code === "MALFORMED") return "malformed";
+  if (e?.status === 1) return "empty";
+  if (e?.code === "ETIMEDOUT" || e?.status === 4) return "timeout";
+  if (e?.code === "ENOENT" || e?.status === 3) return "missing-binary";
+  return "spawn-failed";
 }
 
 function pickWindow(a, b) {
@@ -178,15 +204,14 @@ function readClaudeSeat(seat, stateDir, now) {
   const sDoc = readJson(join(seat.home, "statusline_cache.json"));
   const uDoc = readJson(join(seat.home, "statusline/.usage-cache.json"));
 
-  const q5 = qDoc?.fiveHour ? validWindow(qDoc.fiveHour.pct, qDoc.fiveHour.resets, now) : null;
-  const qw = qDoc?.week ? validWindow(qDoc.week.pct, qDoc.week.resets, now) : null;
-  const s5 = validWindow(sDoc?.five_hour?.used_percentage ?? sDoc?.five_hour?.utilization, sDoc?.five_hour?.resets_at, now);
-  const sw = validWindow(sDoc?.seven_day?.used_percentage ?? sDoc?.seven_day?.utilization, sDoc?.seven_day?.resets_at, now);
-  const u5 = validWindow(uDoc?.fiveHour, uDoc?.fiveHourResets, now);
-  const uw = validWindow(uDoc?.sevenDay, uDoc?.sevenDayResets, now);
-
-  const fiveHour = pickWindow(pickWindow(q5, s5), u5);
-  const week = pickWindow(pickWindow(qw, sw), uw);
+  const acc = newAcc();
+  addWindow(acc, "fiveHour", qDoc?.fiveHour?.pct, qDoc?.fiveHour?.resets, now);
+  addWindow(acc, "week", qDoc?.week?.pct, qDoc?.week?.resets, now);
+  addWindow(acc, "fiveHour", sDoc?.five_hour?.used_percentage ?? sDoc?.five_hour?.utilization, sDoc?.five_hour?.resets_at, now);
+  addWindow(acc, "week", sDoc?.seven_day?.used_percentage ?? sDoc?.seven_day?.utilization, sDoc?.seven_day?.resets_at, now);
+  addWindow(acc, "fiveHour", uDoc?.fiveHour, uDoc?.fiveHourResets, now);
+  addWindow(acc, "week", uDoc?.sevenDay, uDoc?.sevenDayResets, now);
+  const { fiveHour, week, expired } = settle(acc);
   const timestamps = [
     parseEpochMs(qDoc?.at),
     parseEpochMs(sDoc?.cached_at),
@@ -199,7 +224,7 @@ function readClaudeSeat(seat, stateDir, now) {
     isRegFile(join(seat.home, ".credentials.json")) ||
     isRegFile(join(seat.home, ".claude.json"));
 
-  return { status: loggedIn ? "ready" : "login-pending", source: "statusline", at, fiveHour, week };
+  return { status: loggedIn ? "ready" : "login-pending", source: "statusline", at, fiveHour, week, expired };
 }
 
 function findRateLimits(obj) {
@@ -243,8 +268,8 @@ const { spawn } = require("node:child_process");
 const child = spawn("codex", ["app-server"], { stdio: ["pipe", "pipe", "ignore"] });
 let buf = "";
 const done = (out) => { try { child.kill(); } catch {} if (out) process.stdout.write(out); process.exit(out ? 0 : 1); };
-const timer = setTimeout(() => done(""), 3800);
-child.on("error", () => { clearTimeout(timer); done(""); });
+const timer = setTimeout(() => { try { child.kill(); } catch {} process.exit(4); }, 3800);
+child.on("error", (e) => { clearTimeout(timer); try { child.kill(); } catch {} process.exit(e && e.code === "ENOENT" ? 3 : 1); });
 child.on("exit", () => { clearTimeout(timer); done(""); });
 child.stdout.on("data", (d) => {
   buf += d.toString();
@@ -275,34 +300,39 @@ function defaultRunCodex(codexHome) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
   });
-  return raw.trim() ? JSON.parse(raw) : null;
+  if (!raw.trim()) return null;
+  try { return JSON.parse(raw); } catch { throw Object.assign(new Error("malformed"), { code: "MALFORMED" }); }
 }
 
-function parseCodexAppServerLimits(res, now) {
-  const rl = res?.rateLimits;
-  if (!rl || typeof rl !== "object") return null;
-  let fiveHour = null;
-  let week = null;
+// Codex reports a primary and a secondary window; the window length says which one is the 5h and which the weekly.
+function addRateLimits(acc, rl, now) {
   for (const [slotName, win] of [
     ["primary", rl.primary],
     ["secondary", rl.secondary],
   ]) {
     if (!win || typeof win !== "object") continue;
-    const w = validWindow(win.usedPercent ?? win.used_percent, win.resetsAt ?? win.resets_at, now);
-    if (!w) continue;
     const mins = Number(win.windowDurationMins ?? win.window_minutes);
-    if (mins >= 1440 || (!Number.isFinite(mins) && slotName === "secondary")) week = pickWindow(week, w);
-    else fiveHour = pickWindow(fiveHour, w);
+    const slot = mins >= 1440 || (!Number.isFinite(mins) && slotName === "secondary") ? "week" : "fiveHour";
+    addWindow(acc, slot, win.usedPercent ?? win.used_percent, win.resetsAt ?? win.resets_at, now);
   }
-  return fiveHour || week ? { fiveHour, week } : null;
+}
+
+function parseCodexAppServerLimits(res, now) {
+  const rl = res?.rateLimits;
+  if (!rl || typeof rl !== "object") return null;
+  const acc = newAcc();
+  addRateLimits(acc, rl, now);
+  return acc.fiveHour || acc.week ? settle(acc) : null;
 }
 
 function readCodexSeat(seat, { stateDir, now, codexCacheMs, forceRefresh, runCodex }) {
   const hasAuth = isRegFile(join(seat.home, "auth.json"));
   const stored = readJson(join(stateDir, "quotas", `codex-${seat.id}.json`));
   const storedAt = parseEpochMs(stored?.at);
-  const storedFive = stored?.fiveHour ? validWindow(stored.fiveHour.pct, stored.fiveHour.resets, now) : null;
-  const storedWeek = stored?.week ? validWindow(stored.week.pct, stored.week.resets, now) : null;
+  const storedAcc = newAcc();
+  addWindow(storedAcc, "fiveHour", stored?.fiveHour?.pct, stored?.fiveHour?.resets, now);
+  addWindow(storedAcc, "week", stored?.week?.pct, stored?.week?.resets, now);
+  const storedWin = settle(storedAcc);
 
   if (
     hasAuth &&
@@ -310,16 +340,14 @@ function readCodexSeat(seat, { stateDir, now, codexCacheMs, forceRefresh, runCod
     stored?.source === "codex-app-server" &&
     storedAt &&
     now - storedAt < codexCacheMs &&
-    (storedFive || storedWeek)
+    (storedWin.fiveHour || storedWin.week)
   ) {
-    return { status: "ready", source: "codex-app-server", at: storedAt, fiveHour: storedFive, week: storedWeek };
+    return { status: "ready", source: "codex-app-server", at: storedAt, ...storedWin };
   }
 
-  const sessionsRoot = join(seat.home, "sessions");
-  const files = recentSessionFiles(sessionsRoot);
+  const files = recentSessionFiles(join(seat.home, "sessions"));
   const loggedIn = hasAuth || files.length > 0;
-  let fiveHour = null;
-  let week = null;
+  const acc = newAcc();
   let at = null;
 
   for (const { full, mtimeMs, size } of files) {
@@ -337,40 +365,34 @@ function readCodexSeat(seat, { stateDir, now, codexCacheMs, forceRefresh, runCod
         try { parsed = JSON.parse(line); } catch { continue; }
         const rl = findRateLimits(parsed);
         if (!rl) continue;
-        for (const [slotName, win] of [
-          ["primary", rl.primary],
-          ["secondary", rl.secondary],
-        ]) {
-          if (!win || typeof win !== "object") continue;
-          const w = validWindow(win.used_percent, win.resets_at, now);
-          if (!w) continue;
-          const mins = Number(win.window_minutes);
-          if (mins >= 1440 || (!Number.isFinite(mins) && slotName === "secondary")) week = pickWindow(week, w);
-          else fiveHour = pickWindow(fiveHour, w);
-        }
+        addRateLimits(acc, rl, now);
         at = parseEpochMs(parsed.timestamp) ?? Math.round(mtimeMs);
         break;
       }
     } catch {} finally {
       if (fd !== undefined) try { closeSync(fd); } catch {}
     }
-    if (fiveHour || week || at) break;
+    if (acc.fiveHour || acc.week || at) break;
   }
 
-  const sessionFresh = Boolean(at && now - at <= STALE_MS && fiveHour && week);
+  const sessionFresh = Boolean(at && now - at <= STALE_MS && acc.fiveHour && acc.week);
+  let refresh;
   if (hasAuth && (forceRefresh || !sessionFresh)) {
     try {
       const live = parseCodexAppServerLimits(runCodex(seat.home), now);
-      if (live) {
-        return { status: "ready", source: "codex-app-server", at: now, fiveHour: live.fiveHour, week: live.week };
-      }
-    } catch {}
+      if (live) return { status: "ready", source: "codex-app-server", at: now, ...live };
+      refresh = { ok: false, reason: "empty" };
+    } catch (e) {
+      refresh = { ok: false, reason: reasonOf(e) };
+    }
   }
 
-  if (!fiveHour && !week && (storedFive || storedWeek)) {
-    return { status: "ready", source: stored.source ?? "codex-app-server", at: storedAt, fiveHour: storedFive, week: storedWeek };
+  const win = settle(acc);
+  const extra = refresh ? { refresh } : {};
+  if (!win.fiveHour && !win.week && (storedWin.fiveHour || storedWin.week)) {
+    return { status: "ready", source: stored.source ?? "codex-app-server", at: storedAt, ...storedWin, ...extra };
   }
-  return { status: loggedIn ? "ready" : "login-pending", source: "session-log", at, fiveHour, week };
+  return { status: loggedIn ? "ready" : "login-pending", source: "session-log", at, ...win, ...extra };
 }
 
 function defaultRunAgy() {
@@ -381,63 +403,81 @@ function defaultRunAgy() {
   });
 }
 
+// null for anything that is not the expected usage document, so a bad answer is never cached or drawn.
 function parseAgyPayload(raw, now) {
-  const groups = JSON.parse(raw)?.command?.data?.groups;
+  let groups;
+  try { groups = JSON.parse(raw)?.command?.data?.groups; } catch { return null; }
   if (!Array.isArray(groups)) return null;
-  const extract = (matchRe) => {
-    const g = groups.find((x) => matchRe.test(String(x?.name ?? "")));
-    let fiveHour = null;
-    let week = null;
-    for (const b of g?.buckets ?? []) {
-      const rem = Number(b?.remaining_fraction);
-      if (!Number.isFinite(rem)) continue;
-      const w = validWindow((1 - rem) * 100, b?.reset_time, now);
-      if (!w) continue;
-      if (b.window === "5h") fiveHour = w;
-      else if (b.window === "weekly") week = w;
+  const find = (re) => groups.find((x) => re.test(String(x?.name ?? "")));
+  const gemini = find(/gemini/i);
+  const thirdParty = find(/claude|gpt/i);
+  // At least one recognised group must carry a bucket list; an empty or unrelated answer is not usage data.
+  if (!Array.isArray(gemini?.buckets) && !Array.isArray(thirdParty?.buckets)) return null;
+  const extract = (group) => {
+    const acc = newAcc();
+    for (const b of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const slot = b?.window === "5h" ? "fiveHour" : b?.window === "weekly" ? "week" : null;
+      const rem = b?.remaining_fraction;
+      if (slot && typeof rem === "number" && Number.isFinite(rem)) addWindow(acc, slot, (1 - rem) * 100, b?.reset_time, now);
     }
-    return { fiveHour, week };
+    return settle(acc);
   };
-  const gemini = extract(/gemini/i);
-  const thirdParty = extract(/claude|gpt/i);
-  return { gemini, thirdParty };
+  return { gemini: extract(gemini), thirdParty: extract(thirdParty) };
 }
 
-function readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy }) {
+function readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy, writeCache }) {
   const cacheFile = join(stateDir, "agy-cache.json");
   const cached = readJson(cacheFile);
   let raw = null;
   let at = null;
+  let refresh;
   if (!forceRefresh && cached?.raw && typeof cached.at === "number" && now - cached.at < agyCacheMs) {
     raw = cached.raw;
     at = cached.at;
   } else {
+    let fresh = null;
     try {
-      raw = runAgy();
-      at = now;
-      writePrivateJsonAtomic(stateDir, "agy-cache.json", { at, raw });
-    } catch {
-      if (cached?.raw && typeof cached.at === "number") {
-        raw = cached.raw;
-        at = cached.at;
+      fresh = runAgy();
+    } catch (e) {
+      refresh = { ok: false, reason: reasonOf(e) };
+    }
+    if (fresh !== null) {
+      const parsed = parseAgyPayload(fresh, now);
+      const slots = parsed && [parsed.gemini, parsed.thirdParty].some((g) => g.fiveHour || g.week || g.expired.fiveHour || g.expired.week);
+      if (parsed && !slots) {
+        refresh = { ok: false, reason: "empty" };
+      } else if (parsed) {
+        raw = fresh;
+        at = now;
+        if (writeCache) {
+          try { writePrivateJsonAtomic(stateDir, "agy-cache.json", { at, raw }); } catch { refresh = { ok: true, warning: "cache-write" }; }
+        }
+      } else {
+        refresh = { ok: false, reason: "malformed" };
       }
     }
+    if (!raw && cached?.raw && typeof cached.at === "number") {
+      raw = cached.raw;
+      at = cached.at;
+    }
   }
-  if (!raw) return { status: "unavailable", source: "agy-cli", at: null, fiveHour: null, week: null, subgroups: null };
-  const parsed = parseAgyPayload(raw, now);
-  if (!parsed) return { status: "unavailable", source: "agy-cli", at: null, fiveHour: null, week: null, subgroups: null };
+  const extra = refresh ? { refresh } : {};
+  const parsed = raw ? parseAgyPayload(raw, now) : null;
+  if (!parsed) return { status: "unavailable", source: "agy-cli", at: null, fiveHour: null, week: null, expired: { fiveHour: false, week: false }, subgroups: null, ...extra };
   return {
     status: "ready",
     source: "agy-cli",
     at,
     fiveHour: parsed.gemini.fiveHour,
     week: parsed.gemini.week,
+    expired: parsed.gemini.expired,
     subgroups: parsed,
+    ...extra,
   };
 }
 
 function decorateSeat(seat, reading, now) {
-  const { status, source, at, fiveHour, week, subgroups } = reading;
+  const { status, source, at, fiveHour, week, subgroups, expired, refresh } = reading;
   const stale = typeof at === "number" ? now - at > STALE_MS : false;
   let tightest = null;
   let maxPct = -1;
@@ -462,6 +502,8 @@ function decorateSeat(seat, reading, now) {
     level,
     fiveHour: fiveHour ?? null,
     week: week ?? null,
+    expired: expired ?? { fiveHour: false, week: false },
+    ...(refresh ? { refresh } : {}),
     ...(subgroups ? { subgroups } : {}),
   };
 }
@@ -495,7 +537,7 @@ export function collectQuotas({
         ? readClaudeSeat(seat, stateDir, now)
         : seat.provider === "codex"
           ? readCodexSeat(seat, { stateDir, now, codexCacheMs: agyCacheMs, forceRefresh, runCodex })
-          : readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy });
+          : readAgySeat({ stateDir, now, agyCacheMs, forceRefresh, runAgy, writeCache: writeQuotas });
 
     const quotaFile = `${seat.provider}-${seat.id}.json`;
     if (writeQuotas && (reading.fiveHour || reading.week) && !sameQuota(readJson(join(quotasDir, quotaFile)), reading)) {

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildAccountLaunchEnv, collectQuotas, discoverAccounts, runLaunch } from "./collect.mjs";
+import { buildAccountLaunchEnv, classifyWindow, collectQuotas, discoverAccounts, runLaunch } from "./collect.mjs";
 
 function makeFixture(t) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-usage-test-"));
@@ -313,4 +313,182 @@ test("collectQuotas reads Codex app-server rateLimits for freshly logged-in alt 
   const alt2 = second.seats.find((s) => s.key === "codex:alt");
   assert.equal(alt2.week.pct, 12);
   assert.equal(codexCalls, 1, "codex app-server quota should reuse 120s cached file");
+});
+
+// ---- window classification, expiry evidence, refresh reasons, read-only mode (B2 rev2) ----
+const NOW = Date.parse("2026-12-16T05:00:00Z");
+const iso = (ms) => new Date(ms).toISOString();
+const agyJson = (gem, tp = []) =>
+  JSON.stringify({ command: { data: { groups: [{ name: "Gemini Models", buckets: gem }, { name: "Claude and GPT models", buckets: tp }] } } });
+const okAgy = () => agyJson([{ window: "5h", remaining_fraction: 0.5, reset_time: iso(NOW + 3600_000) }]);
+const bySeat = (snap) => Object.fromEntries(snap.seats.map((s) => [s.key, s]));
+
+test("classifyWindow validates raw input before Number() and separates expired from invalid", () => {
+  const future = NOW + 3600_000;
+  assert.deepEqual(classifyWindow(50, future, NOW), { state: "valid", pct: 50, resets: future });
+  assert.equal(classifyWindow("42", future, NOW).state, "valid");
+  assert.equal(classifyWindow(0, future, NOW).state, "valid"); // a real 0% stays valid
+  for (const bad of [null, undefined, "", "  ", true, "abc", NaN, -1, 101]) {
+    assert.equal(classifyWindow(bad, future, NOW).state, "invalid", `pct=${String(bad)}`);
+  }
+  assert.equal(classifyWindow(99, NOW - 1000, NOW).state, "expired");
+  assert.equal(classifyWindow(99, NOW, NOW).state, "expired");
+  assert.equal(classifyWindow(99, null, NOW).state, "invalid");
+});
+
+test("an expired 5h window with a valid 0% week reports expiry separately and keeps valid-only quota files", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  writeFileSync(
+    join(userHome, ".claude/statusline_cache.json"),
+    JSON.stringify({
+      cached_at: iso(NOW - 30_000),
+      five_hour: { utilization: 99, resets_at: iso(NOW - 60_000) },
+      seven_day: { utilization: 0, resets_at: iso(NOW + 3600_000) },
+    }),
+  );
+  const seat = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: okAgy }))["claude:default"];
+  assert.equal(seat.fiveHour, null);
+  assert.equal(seat.week.pct, 0);
+  assert.deepEqual(seat.expired, { fiveHour: true, week: false });
+  assert.equal(seat.tightest, "week");
+  assert.equal(seat.level, "ok");
+  const q = JSON.parse(readFileSync(join(stateDir, "quotas/claude-default.json"), "utf8"));
+  assert.equal(q.fiveHour, undefined);
+  assert.equal(q.week.pct, 0);
+});
+
+test("a seat never borrows another seat's data and a logged-in seat without data is missing, not 0", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  writeFileSync(
+    join(userHome, ".claude/statusline_cache.json"),
+    JSON.stringify({ cached_at: iso(NOW), seven_day: { utilization: 40, resets_at: iso(NOW + 3600_000) } }),
+  );
+  writeFileSync(join(userHome, ".claude/accounts/alt/.claude.json"), "{}");
+  const alt = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: okAgy }))["claude:alt"];
+  assert.equal(alt.status, "ready");
+  assert.equal(alt.fiveHour, null);
+  assert.equal(alt.week, null);
+  assert.deepEqual(alt.expired, { fiveHour: false, week: false });
+});
+
+test("AGY null remaining_fraction is invalid (no false 100%) and expired buckets are flagged per group", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const raw = agyJson(
+    [
+      { window: "weekly", remaining_fraction: null, reset_time: iso(NOW + 3600_000) },
+      { window: "5h", remaining_fraction: 0.5, reset_time: iso(NOW - 1000) },
+    ],
+    [{ window: "weekly", remaining_fraction: 0.75, reset_time: iso(NOW + 3600_000) }],
+  );
+  const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => raw }))["agy:default"];
+  assert.equal(agy.week, null);
+  assert.equal(agy.fiveHour, null);
+  assert.deepEqual(agy.subgroups.gemini.expired, { fiveHour: true, week: false });
+  assert.equal(agy.subgroups.thirdParty.week.pct, 25);
+  assert.deepEqual(agy.subgroups.thirdParty.expired, { fiveHour: false, week: false });
+});
+
+test("a failed codex refresh keeps the last value, reports a fixed reason code and never leaks CLI text", (t) => {
+  const cases = [
+    [Object.assign(new Error("RAW-CLI-TEXT-DO-NOT-LEAK"), { code: "ETIMEDOUT" }), "timeout"],
+    [Object.assign(new Error("RAW-CLI-TEXT-DO-NOT-LEAK"), { code: "ENOENT" }), "missing-binary"],
+    [new Error("RAW-CLI-TEXT-DO-NOT-LEAK"), "spawn-failed"],
+    [Object.assign(new Error("RAW-CLI-TEXT-DO-NOT-LEAK"), { status: 1 }), "empty"],
+    [Object.assign(new Error("RAW-CLI-TEXT-DO-NOT-LEAK"), { code: "MALFORMED" }), "malformed"],
+    [null, "empty"],
+  ];
+  for (const [failure, reason] of cases) {
+    const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+    writeFileSync(join(userHome, ".codex/auth.json"), "{}");
+    mkdirSync(join(stateDir, "quotas"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(stateDir, "quotas/codex-default.json"),
+      JSON.stringify({ v: 1, provider: "codex", source: "codex-app-server", account: "default", at: NOW - 10_000, week: { pct: 20, resets: NOW + 3600_000 } }),
+    );
+    const runCodex = () => { if (failure) throw failure; return null; };
+    const snap = collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: okAgy, runCodex, forceRefresh: true });
+    const seat = bySeat(snap)["codex:default"];
+    assert.equal(seat.week.pct, 20, `last value kept (${reason})`);
+    assert.deepEqual(seat.refresh, { ok: false, reason });
+    assert.equal(JSON.stringify(snap).includes("RAW-CLI-TEXT"), false);
+  }
+});
+
+test("a malformed AGY answer never throws, never replaces the cache and keeps the last good value", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const good = okAgy();
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const cacheFile = join(stateDir, "agy-cache.json");
+  writeFileSync(cacheFile, JSON.stringify({ at: NOW - 300_000, raw: good }));
+  const before = readFileSync(cacheFile, "utf8");
+  const withGroups = (groups) => JSON.stringify({ command: { data: { groups } } });
+  for (const bad of [
+    "not json{",
+    withGroups("x"),
+    withGroups([]),
+    withGroups([{ name: "Gemini Models", buckets: "x" }]),
+    withGroups([{ name: "Gemini Models", buckets: {} }, { name: "Claude and GPT models", buckets: null }]),
+    withGroups([{ name: "Unrelated", buckets: [] }]),
+  ]) {
+    const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => bad }))["agy:default"];
+    assert.equal(agy.status, "ready");
+    assert.equal(agy.fiveHour.pct, 50);
+    assert.deepEqual(agy.refresh, { ok: false, reason: "malformed" });
+    assert.equal(readFileSync(cacheFile, "utf8"), before);
+  }
+  rmSync(cacheFile);
+  const none = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => "not json{" }))["agy:default"];
+  assert.equal(none.status, "unavailable");
+  assert.deepEqual(none.refresh, { ok: false, reason: "malformed" });
+  assert.equal(existsSync(cacheFile), false);
+  const gone = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } }))["agy:default"];
+  assert.deepEqual(gone.refresh, { ok: false, reason: "missing-binary" });
+});
+
+test("an AGY cache write failure keeps the valid value and only warns", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  symlinkSync(join(userHome, "elsewhere.json"), join(stateDir, "agy-cache.json"));
+  const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: okAgy }))["agy:default"];
+  assert.equal(agy.status, "ready");
+  assert.equal(agy.fiveHour.pct, 50);
+  assert.deepEqual(agy.refresh, { ok: true, warning: "cache-write" });
+});
+
+test("writeQuotas:false (--no-write) writes nothing: no state dir, no agy cache, existing files untouched", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: okAgy, writeQuotas: false }))["agy:default"];
+  assert.equal(agy.fiveHour.pct, 50);
+  assert.equal(existsSync(stateDir), false);
+
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const cacheFile = join(stateDir, "agy-cache.json");
+  writeFileSync(cacheFile, JSON.stringify({ at: NOW - 300_000, raw: agyJson([{ window: "5h", remaining_fraction: 0.9, reset_time: iso(NOW + 3600_000) }]) }));
+  utimesSync(cacheFile, new Date(NOW - 400_000), new Date(NOW - 400_000));
+  const bytes = readFileSync(cacheFile, "utf8");
+  const mtime = statSync(cacheFile).mtimeMs;
+  collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: okAgy, writeQuotas: false });
+  assert.equal(readFileSync(cacheFile, "utf8"), bytes);
+  assert.equal(statSync(cacheFile).mtimeMs, mtime);
+  assert.equal(existsSync(join(stateDir, "quotas")), false);
+});
+
+test("recognised AGY groups without any valid or expired slot are empty: reason code, cache kept; one usable group is enough", (t) => {
+  const { userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const good = okAgy();
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const cacheFile = join(stateDir, "agy-cache.json");
+  writeFileSync(cacheFile, JSON.stringify({ at: NOW - 300_000, raw: good }));
+  const before = readFileSync(cacheFile, "utf8");
+  const groups = (g, c) => JSON.stringify({ command: { data: { groups: [{ name: "Gemini Models", buckets: g }, { name: "Claude and GPT models", buckets: c }] } } });
+  for (const empty of [groups([], []), groups([{}], [{}]), groups([{ window: "5h", remaining_fraction: null }], [])]) {
+    const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => empty }))["agy:default"];
+    assert.deepEqual(agy.refresh, { ok: false, reason: "empty" });
+    assert.equal(agy.fiveHour.pct, 50, "last good value kept");
+    assert.equal(readFileSync(cacheFile, "utf8"), before);
+  }
+  const one = groups([], [{ window: "weekly", remaining_fraction: 0.5, reset_time: iso(NOW + 3600_000) }]);
+  const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => one }))["agy:default"];
+  assert.equal(agy.refresh, undefined);
+  assert.equal(agy.subgroups.thirdParty.week.pct, 50);
 });

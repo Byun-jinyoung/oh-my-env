@@ -11,6 +11,8 @@ import {
   buildSidebarRows,
   parseUsageSnapshot,
   resolveUsageBin,
+  shouldRefresh,
+  shouldTick,
 } from "./state.js";
 
 function findNode(node, id) {
@@ -46,6 +48,7 @@ export default class AgentUsage extends View {
     this.inFlight = false;
     this.error = null;
     this.lastPollAt = 0;
+    this.lastRenderAt = Date.now();
 
     if (checking()) return;
 
@@ -54,7 +57,7 @@ export default class AgentUsage extends View {
       this.refresh(cx, false);
     }
     cx.timer.every(POLL_MS, (cx) => {
-      if (this.closed || window()?.visible === false) return;
+      if (this.closed || !shouldTick({ now: Date.now(), windowVisible: window()?.visible, lastRenderAt: this.lastRenderAt })) return;
       this.refresh(cx, false);
     });
   }
@@ -65,8 +68,15 @@ export default class AgentUsage extends View {
 
   async refresh(cx, force = false) {
     if (this.closed || this.inFlight) return;
+    // layout.toggle hides only the node; the window stays visible, so the node flag is what stops a side block.
+    if (this.role === "side" && findNode(layout(), "usage-side")?.hidden) return;
+    const now = Date.now();
+    if (!shouldRefresh({ now, force, claim: shared("usage.claim"), snapshotAt: shared("usage.snapshot")?.at })) return;
+    // One collection at a time across views: claim before the first await, release only our own claim.
+    const token = `${now}-${Math.random().toString(36).slice(2, 8)}`;
+    setShared("usage.claim", { id: token, t: now });
     this.inFlight = true;
-    this.lastPollAt = Date.now();
+    this.lastPollAt = now;
     cx?.notify();
     try {
       const bin = resolveUsageBin(home(), shared("usage.bin"));
@@ -78,10 +88,11 @@ export default class AgentUsage extends View {
       }
       const snap = parseUsageSnapshot(res.stdout);
       this.error = null;
-      setShared("usage.snapshot", snap);
+      if (!((shared("usage.snapshot")?.at ?? 0) > snap.at)) setShared("usage.snapshot", snap);
     } catch (e) {
       if (!this.closed) this.error = String(e?.message ?? e).slice(0, 140);
     } finally {
+      if (shared("usage.claim")?.id === token) setShared("usage.claim", null);
       this.inFlight = false;
       if (!this.closed) cx?.notify();
     }
@@ -229,24 +240,18 @@ export default class AgentUsage extends View {
           .child(div().flex_1().child("Account / Bucket"))
           .child(div().w(120).child("5-Hour"))
           .child(div().w(120).child("Weekly"))
-          .child(div().w(96).text_right().child("State")),
+          .child(div().w(120).text_right().child("State")),
       )
       .children(
         rows.map((r) => {
-          const badge =
-            r.status === "login-pending"
-              ? "login-pending"
-              : r.status === "unavailable"
-                ? "unavailable"
-                : r.stale
-                  ? "stale *"
-                  : "ready";
           const badgeColor =
             r.status === "login-pending"
               ? t.working
-              : r.status === "unavailable"
+              : r.status === "unavailable" || r.health === "missing"
                 ? t.dim
-                : riskColor(t, r.level);
+                : r.health === "refresh-failed" || r.health === "expired"
+                  ? t.working
+                  : riskColor(t, r.level);
           return v_flex()
             .id(`dialog-row-${r.key}`)
             .px(10)
@@ -282,7 +287,7 @@ export default class AgentUsage extends View {
                     .text_color(r.weekLevel === "none" ? t.dim : riskColor(t, r.weekLevel))
                     .child(r.weekText),
                 )
-                .child(div().w(96).text_size(11.5).text_right().text_color(badgeColor).child(badge)),
+                .child(div().w(120).text_size(11.5).text_right().text_color(badgeColor).child(r.badge)),
             )
             .when(r.status === "ready" && r.level !== "none", (el) =>
               el.child(
@@ -300,6 +305,7 @@ export default class AgentUsage extends View {
                   ),
               ),
             )
+            .when(Boolean(r.detail), (el) => el.child(div().text_size(11).text_color(t.dim).child(r.detail)))
             .when(Boolean(r.hint), (el) =>
               el.child(div().text_size(11).text_color(t.dim).child(`One-time login: ${r.hint}`)),
             );
@@ -310,6 +316,7 @@ export default class AgentUsage extends View {
   render(cx) {
     const t = theme();
     const now = Date.now();
+    this.lastRenderAt = now;
     const snap = shared("usage.snapshot") ?? null;
     if (
       !checking() &&

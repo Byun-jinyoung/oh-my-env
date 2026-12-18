@@ -281,7 +281,7 @@ install_herdr_files() {
   done
 }
 
-# Idempotently merge Stage 1 Herdr keybindings (cmd-g -> go-to, cmd-shift-u -> agent-usage,
+# Idempotently merge Stage 1 Herdr keybindings (cmd-g -> go-to, cmd-shift-u -> agent-usage, cmd-alt-u -> usage-side toggle,
 # mod:go-to > Input up/down) into keys.json while preserving existing bindings (e.g. cmd-p -> picker).
 merge_herdr_keys() {
   local target="$1"
@@ -304,6 +304,7 @@ desired = {
     "global": {
         "cmd-g": "mod.open:go-to",
         "cmd-shift-u": "mod.open:agent-usage",
+        "cmd-alt-u": "layout.toggle:usage-side",
     },
     "mod:go-to > Input": {
         "up": "go-to.up",

@@ -51,6 +51,7 @@ test("merge_herdr_keys merges cmd-g, cmd-shift-u, and mod:go-to > Input idempote
   assert.equal(merged.global["cmd-t"], "tab.new");
   assert.equal(merged.global["cmd-g"], "mod.open:go-to");
   assert.equal(merged.global["cmd-shift-u"], "mod.open:agent-usage");
+  assert.equal(merged.global["cmd-alt-u"], "layout.toggle:usage-side");
   assert.deepEqual(merged["mod:go-to > Input"], { up: "go-to.up", down: "go-to.down" });
   assert.deepEqual(merged.terminal, { "cmd-f": "terminal.search" });
 
@@ -81,4 +82,12 @@ test("agent-clis.sh install_herdr_files includes herdr-usage, mods/agent-usage, 
   assert.match(src, /\bherdr-usage\b/);
   assert.match(src, /mods\/agent-usage\/\{main\.js,state\.js,mod\.json\}/);
   assert.match(src, /mods\/go-to\/\{alias\.js,attention\.js,fieldkeys\.js,main\.js,mod\.json,preview\.js,rows\.js,LICENSE,NOTICE\}/);
+});
+
+test("agent-usage palette offers a usage-side toggle that targets the my-layout node", () => {
+  const modJson = JSON.parse(readFileSync(join(REPO, "runtimes/herdr-app/mods/agent-usage/mod.json"), "utf8"));
+  const entry = modJson.palette.find((p) => p.command === "layout.toggle");
+  assert.deepEqual(entry?.args, { id: "usage-side" });
+  const layout = JSON.parse(readFileSync(join(REPO, "runtimes/herdr-app/layouts/my-layout.json"), "utf8"));
+  assert.match(JSON.stringify(layout), /"id":\s*"usage-side"/);
 });
