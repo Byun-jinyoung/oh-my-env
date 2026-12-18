@@ -369,3 +369,37 @@ export function collectStandWarnings(diagnostics, now, state, graceMs = MISSING_
   }
   return warnings;
 }
+
+// Fold memory: id -> name seen when folded (agent address or group id). The name guards address reuse.
+export function parseFolded(raw) {
+  const m = new Map();
+  try {
+    const o = JSON.parse(raw ?? "{}");
+    if (o && typeof o === "object" && !Array.isArray(o)) {
+      for (const [id, name] of Object.entries(o)) if (typeof name === "string") m.set(id, name);
+    }
+  } catch {}
+  return m;
+}
+
+export const serializeFolded = (m) => JSON.stringify(Object.fromEntries(m));
+
+export function isFolded(m, id, name = "") {
+  if (!m.has(id)) return false;
+  if (m.get(id) === name) return true;
+  m.delete(id);
+  return false;
+}
+
+// Returns true when the row is open after the toggle.
+export function toggleFold(m, id, name = "") {
+  if (isFolded(m, id, name)) {
+    m.delete(id);
+    return true;
+  }
+  m.set(id, name);
+  return false;
+}
+
+// AgentInfo has no name; the terminal row does. Toggle and lookup must read it from the same place.
+export const foldName = (a, byAddr) => byAddr.get(a.address)?.name ?? "";

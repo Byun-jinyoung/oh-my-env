@@ -4,7 +4,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, notify } from "herdr";
-import { resolveStands, collectStandWarnings, agentClickAction, buildAgentOrder, buildParentMap, treeRows, rootAgents, groupAgents } from "./stand.js";
+import { resolveStands, collectStandWarnings, agentClickAction, buildAgentOrder, buildParentMap, treeRows, rootAgents, groupAgents, parseFolded, serializeFolded, isFolded, toggleFold, foldName } from "./stand.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -79,7 +79,10 @@ export default class Agents extends View {
   init(_props, cx) {
     this.closed = false;
     if (props()?.sortMenu) return;
-    this.folded = new Set();
+    // Folded rows survive a restart; a broken stored value starts empty.
+    this.folded = parseFolded(localStorage.getItem("folded"));
+    this.foldSaved = serializeFolded(this.folded);
+    this.byAddr = new Map();
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]");
@@ -91,6 +94,19 @@ export default class Agents extends View {
       if (this.closed || window()?.visible === false) return;
       cx.notify();
     });
+  }
+
+  toggleFold(id, name = "") {
+    toggleFold(this.folded, id, name);
+    this.saveFolds();
+  }
+
+  // Also persists entries dropped by a reused-address mismatch, so a reload cannot bring them back.
+  saveFolds() {
+    const now = serializeFolded(this.folded);
+    if (now === this.foldSaved) return;
+    this.foldSaved = now;
+    localStorage.setItem("folded", now);
   }
 
   close() {
@@ -233,6 +249,7 @@ export default class Agents extends View {
     const sort = sortOf();
     const all = terminals();
     const byAddr = new Map(all.map((k) => [k.address, k]));
+    this.byAddr = byAddr;
     const ps = panes();
     const allSpaces = spaces();
     const focusState = focused();
@@ -278,7 +295,7 @@ export default class Agents extends View {
     const withKids = (a, i) => {
       const subs = collapsed ? [] : trees.get(a.address);
       const r = row(a, i, subs);
-      if (this.folded.has(a.address)) return [r];
+      if (isFolded(this.folded, a.address, foldName(a, this.byAddr))) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };
 
@@ -286,7 +303,7 @@ export default class Agents extends View {
     const fold = (a, subs) => {
       const sts = subs.map((s) => kidStatus(s.t, this.listed));
       const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-      const open = !this.folded.has(a.address);
+      const open = !isFolded(this.folded, a.address, foldName(a, this.byAddr));
       return div()
         .id(`fold-${a.address}`)
         .h(18)
@@ -301,7 +318,7 @@ export default class Agents extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          open ? this.folded.add(a.address) : this.folded.delete(a.address);
+          this.toggleFold(a.address, foldName(a, this.byAddr));
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
@@ -385,7 +402,7 @@ export default class Agents extends View {
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
-            this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
+            this.toggleFold(a.address, foldName(a, this.byAddr));
             cx.notify();
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
@@ -412,7 +429,7 @@ export default class Agents extends View {
       : grouped;
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
     const header = (g) => {
-      const open = !this.folded.has(g.id);
+      const open = !isFolded(this.folded, g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
       return h_flex()
         .id(g.id)
@@ -427,7 +444,7 @@ export default class Agents extends View {
         .cursor_pointer()
         .hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => {
-          open ? this.folded.add(g.id) : this.folded.delete(g.id);
+          this.toggleFold(g.id);
           cx.notify();
         })
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
@@ -439,7 +456,8 @@ export default class Agents extends View {
     };
     const rows = collapsed
       ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+      : groups.flatMap((g) => [header(g), ...(isFolded(this.folded, g.id) ? [] : g.members.flatMap(withKids))]);
+    this.saveFolds();
 
     return v_flex()
       .size_full()

@@ -19,6 +19,11 @@ const {
   treeRows,
   rootAgents,
   groupAgents,
+  parseFolded,
+  serializeFolded,
+  toggleFold,
+  isFolded,
+  foldName,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(standSrc).toString('base64')}`
 );
@@ -676,5 +681,52 @@ function runTests() {
   }
 }
 
+
+function testFoldMemory() {
+  // fold -> restart -> restored; unfold persists too
+  let m = parseFolded(null);
+  assert.equal(m.size, 0, 'no stored value: nothing folded (new trees default to open)');
+  assert.equal(toggleFold(m, 'lcdd-master/t1', 'main'), false, 'first toggle folds (returns open=false)');
+  assert.equal(toggleFold(m, 'pinned', ''), false, 'group ids fold too');
+  const saved = serializeFolded(m);
+  const restored = parseFolded(saved);
+  assert.equal(isFolded(restored, 'lcdd-master/t1', 'main'), true);
+  assert.equal(isFolded(restored, 'pinned', ''), true);
+  assert.equal(isFolded(restored, 'lcdd-master/t9', 'other'), false, 'unknown agents stay open');
+  assert.equal(toggleFold(restored, 'lcdd-master/t1', 'main'), true, 'second toggle unfolds');
+  assert.equal(isFolded(parseFolded(serializeFolded(restored)), 'lcdd-master/t1', 'main'), false, 'unfold persists');
+
+  // broken stored values recover to empty instead of throwing
+  for (const bad of ['not json{', '[1,2]', '"x"', '{"a":1}', '{"a":{"b":1}}', '', '123']) {
+    assert.equal(parseFolded(bad).size, 0, `broken value ignored: ${bad}`);
+  }
+  // a remote that vanished keeps its entry (no pruning, no cap) and returns folded
+  const many = new Map();
+  for (let i = 0; i < 300; i++) toggleFold(many, `r/t${i}`, `n${i}`);
+  assert.equal(parseFolded(serializeFolded(many)).size, 300, 'no cap');
+  assert.equal(isFolded(parseFolded(serializeFolded(many)), 'r/t7', 'n7'), true);
+  // address reuse by a different agent: stale entry is dropped, not applied
+  const reused = parseFolded(serializeFolded(new Map([['lcdd-master/t5', 'old-name']])));
+  assert.equal(isFolded(reused, 'lcdd-master/t5', 'new-name'), false);
+  assert.equal(reused.has('lcdd-master/t5'), false, 'mismatch deletes the entry');
+}
+
+function testFoldName() {
+  // AgentInfo has no name; the terminal does. Both toggle and lookup must use the same source.
+  const byAddr = new Map([['r/t5', { name: 'worker-a' }], ['r/t6', {}]]);
+  assert.equal(foldName({ address: 'r/t5' }, byAddr), 'worker-a');
+  assert.equal(foldName({ address: 'r/t6' }, byAddr), '');
+  assert.equal(foldName({ address: 'r/t9' }, byAddr), '');
+  // address reuse: folded as worker-a, then a different agent takes t5
+  const m = new Map();
+  toggleFold(m, 'r/t5', foldName({ address: 'r/t5' }, byAddr));
+  assert.equal(isFolded(m, 'r/t5', foldName({ address: 'r/t5' }, byAddr)), true);
+  const reused = new Map([['r/t5', { name: 'worker-b' }]]);
+  assert.equal(isFolded(m, 'r/t5', foldName({ address: 'r/t5' }, reused)), false, 'new agent is not shown folded');
+  assert.equal(m.has('r/t5'), false);
+}
+
+testFoldMemory();
+testFoldName();
 runTests();
 console.log('my-agents stand tests: PASS');
