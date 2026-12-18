@@ -5,6 +5,7 @@ import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, exec, home, layout, props, run, setShared, shared, theme, window } from "herdr";
 import {
+  CLAIM_TTL_MS,
   EXEC_TIMEOUT_MS,
   POLL_MS,
   buildDialogRows,
@@ -77,23 +78,25 @@ export default class AgentUsage extends View {
     setShared("usage.claim", { id: token, t: now });
     this.inFlight = true;
     this.lastPollAt = now;
-    cx?.notify();
     try {
+      cx?.notify();
       const bin = resolveUsageBin(home(), shared("usage.bin"));
       const args = force ? ["--refresh"] : [];
-      const res = await exec(bin, args, { timeout: EXEC_TIMEOUT_MS });
+      // race abandons a stuck exec, it does not cancel it; its late answer lands in the race and is ignored.
+      const res = await Promise.race([exec(bin, args, { timeout: EXEC_TIMEOUT_MS }), cx.sleep(CLAIM_TTL_MS).then(() => null)]);
       if (this.closed) return;
+      if (!res) throw new Error("herdr-usage timed out");
       if (res.code !== 0) {
         throw new Error((res.stderr || res.stdout || `herdr-usage exited ${res.code}`).trim());
       }
       const snap = parseUsageSnapshot(res.stdout);
       this.error = null;
-      if (!((shared("usage.snapshot")?.at ?? 0) > snap.at)) setShared("usage.snapshot", snap);
+      if (shared("usage.claim")?.id === token && !((shared("usage.snapshot")?.at ?? 0) > snap.at)) setShared("usage.snapshot", snap);
     } catch (e) {
       if (!this.closed) this.error = String(e?.message ?? e).slice(0, 140);
     } finally {
-      if (shared("usage.claim")?.id === token) setShared("usage.claim", null);
       this.inFlight = false;
+      if (shared("usage.claim")?.id === token) setShared("usage.claim", null);
       if (!this.closed) cx?.notify();
     }
   }
