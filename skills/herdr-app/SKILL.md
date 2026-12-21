@@ -121,7 +121,7 @@ herdr-usage launch --account <claude|codex>:<id> -- <cmd> [...]  # run a CLI und
 
 ## CPU cap on shared hosts
 
-Hosts keep Herdr terminals on a CPU subset: lcdd-local 6 CPUs (`0-5`), lcdd-server, lcdd-ai-master and lcdd-master 10 (`0-9`). It is a guard, not a sandbox: it covers terminals opened after it is applied, not existing terminals, their tmux servers, or work started from them.
+Usable CPU counts are per login node (where Herdr terminals run), not the host's total cores. Hosts keep Herdr terminals on a CPU subset: lcdd-local 6 CPUs (`0-5`), lcdd-server, lcdd-ai-master and lcdd-master 10 (`0-9`). It is a guard, not a sandbox: it covers terminals opened after it is applied, not existing terminals, their tmux servers, or work started from them.
 To size workers read `nproc` or `len(os.sched_getaffinity(0))`; never `os.cpu_count()` (it ignores the cap). Source and usage: vault `herdr/cpu-cap/`; `runtimes/herdr-app/bin/herdr-cpu-cap` is the byte-identical copy and is not installed by sync.
 
 ## Managed files

@@ -143,7 +143,7 @@ herdr-keep-missing --apply --main lcdd-master/t1k                # 그 Main 그�
 - peer 래퍼(`peer-ask` 등)가 내부에서 `--no-parent`를 쓰는지는 확인하지 않았다 `[미확인]`. 래퍼로 띄운 뒤 "확인" 절차를 수행한다.
 
 ## 공유 서버 CPU (2026-12-21)
-- 서버의 Herdr 터미널은 CPU 일부에만 올라간다: lcdd-local 6개(`0-5`), lcdd-server·lcdd-ai-master·lcdd-master 10개(`0-9`). 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿고 기존 터미널·기존 tmux 서버·거기서 시작한 계산에는 닿지 않는다.
+- 쓸 수 있는 CPU 수는 로그인 노드 기준이다(호스트 전체 코어 수가 아니다). 서버의 Herdr 터미널은 CPU 일부에만 올라간다: lcdd-local 6개(`0-5`), lcdd-server·lcdd-ai-master·lcdd-master 10개(`0-9`). 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿고 기존 터미널·기존 tmux 서버·거기서 시작한 계산에는 닿지 않는다.
 - 계산 스레드·프로세스 수는 `nproc` 또는 `len(os.sched_getaffinity(0))`로 읽는다. `os.cpu_count()`는 상한을 무시하므로 쓰지 않는다.
 - 적용·복구 도구와 절차: vault `herdr/cpu-cap/README.md`(`herdr-cpu-cap`, ssh stdin으로 실행, 호스트에 설치하지 않음).
 
