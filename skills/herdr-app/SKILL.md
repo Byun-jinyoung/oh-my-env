@@ -51,6 +51,8 @@ herdr-keep-missing --apply    # keep/move every Main group's sub-agents into the
 # opt-in only: --switch-layout, --adopt --only PEER, --move-across-spaces; exit 2 on bad arguments
 ```
 
+Source and test live in the vault repo at `herdr/keep-missing/`; `runtimes/herdr-app/bin/herdr-keep-missing` is the byte-identical deployed copy (refresh by copying, then `cmp`).
+
 - Layout must be `my-layout` (the `my-agents` mod draws children only under the parent).
   Switch with `herdr-app do layout.switch '{"name":"my-layout"}'`, then
   `herdr-app do layout.show '{"id":"sidebar"}'`. Never hide the sidebar.

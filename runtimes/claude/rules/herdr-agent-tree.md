@@ -56,6 +56,7 @@ herdr-app do space.select '{"id":"<원래 space id>"}'
 - 이미 main 탭에 pane으로 몰린 sub-agent를 자기 탭으로 옮기는 단일 명령은 없다(`tab.move`는 탭 순서만 바꿈, `herdr.d.ts:56`). `terminal.park` 직후 같은 space를 선택하고 `terminal.keep`하면 새 탭으로 다시 붙는다(park를 남겨 두는 것이 아니라 이동 용도). 2026-11-11 Mac 로컬 실측: main 탭에 split으로 넣은 시험 터미널이 이 순서로 자기 탭(탭 이름 = `--name`)으로 옮겨졌고, `live`·`parent`가 유지됐으며 `herdr.tab` 라벨은 새 탭 id로 바뀌었다. 원격도 같은 날 `herdr-keep-missing --apply --only worker_luna`로 확인했다: `lcdd-master/t20`이 main 탭에서 자기 탭 `worker_luna`로 옮겨졌고 `live`(codex)·`parent=t1k`가 유지됐다.
 
 ## 일괄 정리 도구: `herdr-keep-missing` (Mac `~/.local/bin`)
+소스·시험은 vault `herdr/keep-missing/`, 이 저장소 `runtimes/herdr-app/bin/herdr-keep-missing`은 byte 동일 배포 사본이다(갱신은 복사 후 `cmp`). 시험은 `python3 herdr/keep-missing/test_herdr_keep_missing.py`(`HKM_BIN`으로 배포 사본 지정 가능).
 위 절차 전체를 기계적으로 수행한다. 수작업보다 이 도구를 먼저 쓴다.
 ```sh
 herdr-keep-missing                     # dry-run: 할 일만 출력
