@@ -1,6 +1,6 @@
 // viewer-fetch: one local or remote file -> a copy under <appHome>/viewer-cache/<subdir>/<sha256>.<ext> that the
 // image mod can show with image(). HEIC, TIFF and BMP become PNG; raster images over --max-px are scaled down.
-// Prints exactly one JSON line; the contract is frozen (docs/spec-viewer.md).
+// Prints exactly one JSON line; the contract is frozen (docs/spec/viewer.md).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants, copyFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";

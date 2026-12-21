@@ -109,7 +109,20 @@ herdr-view <files...>                                          # Remote/local he
 - **`viewer-html` features**: 30 px toolbar (`◀`/`▶`, `Fill`/`16:9` slide fit, `↻`, `Live`/`Net` badges), full keyboard forwarding (`Arrow*`/`Space`/`Home`/`End` + `<input>` typing, `Cmd-R`/`F5` reload), local auto Live Reload (`fs.watch`, `--no-watch` opt-out) + remote `--watch` (2 s mtime poll), local sibling assets ON by default (`--no-assets` opt-out; remote `--assets` opt-in), and opt-in `--allow-net` (`https:` CDNs only inside opaque sandbox).
 - **Safety & cache**: `.pml` and `.pse` execution is blocked; HTML runs in an opaque-origin sandbox (offline by default); `viewer-cache/{remote,pymol,image,copies}` uses bounded LRU eviction without touching `3d/` or `html/` active frames or symlinks; `viewer-3d` and `viewer-html` shut down headless Chrome after idle grace (`--quit` stops immediately).
 
+## Quota and go-to
+
+```sh
+herdr-usage [--refresh] [--pretty] [--no-write]                  # quotas per seat as JSON; --no-write writes nothing
+herdr-usage launch --account <claude|codex>:<id> -- <cmd> [...]  # run a CLI under that seat
+```
+
+- `cmd-shift-u` opens the Agent Usage dialog; the `usage-side` rail in `my-layout` shows the same seats. `stale` = measurement older than 10 minutes.
+- `cmd-g` opens the go-to picker: jump to a terminal, ordered by what needs attention; `cmd-p` (shipped picker) is unchanged.
+
 ## Managed files
 
 All of the above is installed by oh-my-env `setup.sh sync` from
-`runtimes/herdr-app/`; edit there, not in the installed copies.
+`runtimes/herdr-app/`; edit there, not in the installed copies. Files that
+also exist in the vault `herdr/` tree (viewers, xmsg, usage, go-to,
+keep-missing) are edited in the vault first and copied here byte-identically.
+Per-feature guides, specs and the current handoff: vault `herdr/README.md`.
