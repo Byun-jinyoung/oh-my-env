@@ -3189,7 +3189,12 @@ echo "[40] globally linked research-ppt finds the vault by content, not by its i
 # vault; deriving the vault from the install path silently lost SecondBrain/ppt/*.
 t40="$TMP/t40"; h40="$t40/home"; v40="$h40/PROject/vault"; e40="$t40/empty"
 mkdir -p "$h40/.claude/skills" "$v40/SecondBrain/ppt" "$e40" "$t40/elsewhere"
-ln -s "$ROOT/skills/research-ppt" "$h40/.claude/skills/research-ppt"
+# skills/research-ppt is itself a symlink into the vault (the vault is the SSOT), and
+# vault_root.py resolves through symlinks, so the "no vault reachable" cases below need a
+# real copy living outside any vault.
+cp -RL "$ROOT/skills/research-ppt" "$t40/skill-copy"
+find "$t40/skill-copy" -name __pycache__ -prune -exec rm -rf {} +
+ln -s "$t40/skill-copy" "$h40/.claude/skills/research-ppt"
 printf '%s\n' '20 pt' 'One sentence = one slide' 'Front-loaded Claim DAG' 'result figures dominate' \
   'method papers' 'PowerPoint' > "$v40/SecondBrain/ppt/design-profile.md"
 printf '%s\n' '## Simplified problem model' '## Repeat prevention' '## Verification' 'technical-depth profile' \
@@ -3221,7 +3226,7 @@ case "$out40" in *standalone*) ;; *) fail "[40] --standalone did not say so: $ou
 if out40="$(rp40 "$e40")"; then fail "[40] missing vault without --standalone exited 0"; fi
 case "$out40" in *Traceback*) fail "[40] missing vault raised a traceback: $out40" ;; esac
 case "$out40" in *--vault-root*--standalone*) ;; *) fail "[40] missing-vault message names no remedy: $out40" ;; esac
-[ -z "$(find "$ROOT/skills/research-ppt" -name __pycache__)" ] || fail "[40] bytecode written into the skill"
+[ -z "$(find "$t40/skill-copy" -name __pycache__)" ] || fail "[40] bytecode written into the skill"
 # Skill sync links the skill root, not a same-named content subdir: research-ppt/agents
 # (openai.yaml only) once became ~/.agents/skills/research-ppt with no SKILL.md.
 s40="$t40/sync"; mkdir -p "$s40"

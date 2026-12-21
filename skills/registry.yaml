@@ -59,6 +59,9 @@ multi-agent-review:
 
 # Vault-origin skills promoted to global (2026-12-11). research-ppt reads
 # ${VAULT_ROOT}/SecondBrain/ppt/* at run time, so it needs a synced vault.
+# research-ppt's source of truth is the vault's skills/research-ppt (since
+# 2026-12-21); skills/research-ppt here is a symlink to it, valid only in a
+# checkout at ~/.oh-my-env with the vault at ~/PROject/vault.
 submission-audit:
   path: skills/submission-audit
   runtimes: [claude, agents]
