@@ -24,7 +24,7 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - 이미 main 탭에 몰린 pane도 같은 명령이 각자의 탭으로 옮긴다. 옮기지 않을 터미널은 `--skip <name>`으로 제외한다.
 
 ## 공유 서버 CPU
-- 쓸 수 있는 CPU 수는 로그인 노드 기준이다(호스트 전체 코어 수가 아니다). 서버의 Herdr 터미널은 CPU 일부에만 올라간다: lcdd-local 6개(`0-5`), lcdd-server·lcdd-ai-master·lcdd-master 10개(`0-9`). 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿는다.
+- 쓸 수 있는 CPU 수는 로그인 노드(Herdr 터미널이 도는 서버) 기준이다: lcdd-local 12개 중 6개(`0-5`), lcdd-server·lcdd-ai-master 24개 중 10개, lcdd-master 48개 중 10개(`0-9`). Herdr 터미널은 이 CPU 일부에만 올라간다. 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿는다.
 - 계산 스레드·프로세스 수는 `nproc` 또는 `len(os.sched_getaffinity(0))`로 읽는다. `os.cpu_count()`는 상한을 무시하므로 쓰지 않는다. 근거·절차: vault `herdr/cpu-cap/README.md`.
 
 ## Background computer use (never take the user's mouse, keyboard or focus)
