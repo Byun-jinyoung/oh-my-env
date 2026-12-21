@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Cap the CPUs of the herdr-core holder (and so of every terminal it forks later) on a remote login node.
+
+A guard, not a sandbox: a process may widen its own affinity again. Terminals that already exist, the
+compute they started and tmux servers that already run are not changed. Nothing restarts.
+
+  herdr-cpu-cap status
+  herdr-cpu-cap apply --cpus N [--dry-run] [--pid PID]   # --pid: a throwaway probe, no unit, no drop-in
+  herdr-cpu-cap restore --record FILE
+
+apply records the unit, MainPID, start time and every TID's Cpus_allowed_list first, sets each TID, rechecks
+the same PID and start time, rolls each TID back to its recorded mask on any mismatch, then installs the
+systemd drop-in that applies at the next holder restart. Exit: 0 ok, 1 rolled back, 2 usage, 3 hold (original
+masks differ, nothing changed), 4 holder not found or not unique, 5 rollback incomplete.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DROPIN_REL = '.config/systemd/user/hc-hold-.service.d/cpu-cap.conf'
+STATE_REL = '.local/state/herdr-cpu-cap'
+THREAD_ENV = ('OMP', 'MKL', 'OPENBLAS', 'NUMEXPR')
+PASSES = 5
+
+
+class HolderError(Exception):
+    pass
+
+
+def parse_cpus(text):
+    out = set()
+    for part in text.split(','):
+        lo, _, hi = part.strip().partition('-')
+        out.update(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def fmt_cpus(cpus):
+    runs, ordered = [], sorted(cpus)
+    for c in ordered:
+        if runs and c == runs[-1][1] + 1:
+            runs[-1][1] = c
+        else:
+            runs.append([c, c])
+    return ','.join(str(a) if a == b else f'{a}-{b}' for a, b in runs)
+
+
+def cpu_range(n):
+    return fmt_cpus(range(n))
+
+
+def read_masks(proc, pid):
+    masks = {}
+    task = Path(proc) / str(pid) / 'task'
+    try:
+        tids = os.listdir(task)
+    except OSError:
+        return masks
+    for tid in tids:
+        try:
+            for line in (task / tid / 'status').read_text().splitlines():
+                if line.startswith('Cpus_allowed_list:'):
+                    masks[tid] = line.split(':', 1)[1].strip()
+        except OSError:
+            pass  # the thread exited
+    return masks
+
+
+def start_time(proc, pid):
+    # Field 22 of stat; comm may hold spaces and parentheses, so split after the last ')'.
+    return int((Path(proc) / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[19])
+
+
+def snapshot(proc, pid):
+    return {'pid': pid, 'start': start_time(proc, pid), 'masks': read_masks(proc, pid)}
+
+
+def set_masks(setter, pending):
+    for tid, cpus in pending:
+        try:
+            setter(int(tid), cpus)
+        except OSError:
+            pass  # exited; the next pass re-reads the thread list
+
+
+def apply_affinity(proc, rec, target, setter):
+    want = parse_cpus(target)
+    if len(set(rec['masks'].values())) != 1:
+        return 'hold'
+    for _ in range(PASSES):
+        if start_time(proc, rec['pid']) != rec['start']:
+            break
+        pending = [(t, want) for t, m in read_masks(proc, rec['pid']).items() if parse_cpus(m) != want]
+        if not pending:
+            break
+        set_masks(setter, pending)
+    masks = read_masks(proc, rec['pid'])
+    try:
+        same = start_time(proc, rec['pid']) == rec['start']
+    except OSError:
+        same = False
+    if same and masks and all(parse_cpus(m) == want for m in masks.values()):
+        return 'ok'
+    return 'rolled_back' if restore_affinity(proc, rec, setter) else 'rollback_failed'
+
+
+def restore_affinity(proc, rec, setter):
+    try:
+        if start_time(proc, rec['pid']) != rec['start']:
+            return False  # another process reuses the PID
+    except OSError:
+        return False
+    originals = set(rec['masks'].values())
+    for _ in range(PASSES):
+        pending = []
+        for tid, mask in read_masks(proc, rec['pid']).items():
+            orig = rec['masks'].get(tid) or (next(iter(originals)) if len(originals) == 1 else None)
+            if orig is None:
+                return False  # a thread born after the record and no single original to give it
+            if parse_cpus(mask) != parse_cpus(orig):
+                pending.append((tid, parse_cpus(orig)))
+        if not pending:
+            return True
+        set_masks(setter, pending)
+    return False
+
+
+def holder(run):
+    out = run(['systemctl', '--user', 'list-units', '--plain', '--no-legend', 'hc-hold-*.service'])
+    units = [ln.split()[0] for ln in out.splitlines() if ln.startswith('hc-hold-')]
+    if len(units) != 1:
+        raise HolderError(f'units={len(units)}')
+    pid = int(run(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', units[0]]).strip() or 0)
+    if pid <= 0:
+        raise HolderError('no-main-pid')
+    return units[0], pid
+
+
+def dropin_text(n):
+    env = ' '.join(f'{name}_NUM_THREADS={n}' for name in THREAD_ENV)
+    return (f'# Managed by herdr-cpu-cap (vault herdr/cpu-cap). Applies at the next holder restart only.\n'
+            f'[Service]\nCPUAffinity={cpu_range(n)}\nEnvironment={env}\n')
+
+
+def install_dropin(home, text, run):
+    path = Path(home) / DROPIN_REL
+    prev = path.read_text() if path.exists() else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(text)
+    os.replace(tmp, path)
+    run(['systemctl', '--user', 'daemon-reload'])
+    return prev
+
+
+def remove_dropin(home, prev, run):
+    path = Path(home) / DROPIN_REL
+    if prev is None:
+        path.unlink(missing_ok=True)
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass  # other drop-ins live there
+    else:
+        path.write_text(prev)
+    run(['systemctl', '--user', 'daemon-reload'])
+
+
+def sh(args):
+    env = dict(os.environ)
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    return subprocess.run(args, capture_output=True, text=True, check=True, timeout=30, env=env).stdout
+
+
+def short(path, home):
+    return str(path).replace(home, '~', 1)
+
+
+def write_record(home, rec):
+    d = Path(home) / STATE_REL
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = d / f"{rec.get('unit') or 'probe'}-{rec['pid']}-{rec['start']}-{int(time.time())}.json"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(rec, f, indent=1)
+    return path
+
+
+def rewrite_record(path, rec):
+    path.write_text(json.dumps(rec, indent=1))
+
+
+def cmd_status(a, home, proc, run):
+    unit, pid = holder(run)
+    masks = read_masks(proc, pid)
+    print(json.dumps({'unit': unit, 'pid': pid, 'start': start_time(proc, pid), 'tids': len(masks),
+                      'masks': sorted(set(masks.values())), 'dropin': (Path(home) / DROPIN_REL).exists()}))
+    return 0
+
+
+def cmd_apply(a, home, proc, run):
+    n = a.cpus
+    if not 1 <= n <= len(os.sched_getaffinity(0)):
+        print(f'--cpus {n} outside 1..{len(os.sched_getaffinity(0))}', file=sys.stderr)
+        return 2
+    unit = None
+    if a.pid:
+        pid = a.pid
+    else:
+        try:
+            unit, pid = holder(run)
+        except HolderError as e:
+            print(f'holder: {e}', file=sys.stderr)
+            return 4
+    rec = snapshot(proc, pid)
+    rec.update(unit=unit, target=cpu_range(n), at=int(time.time()), dropin_written=False, dropin_prev=None)
+    if len(set(rec['masks'].values())) != 1:
+        print(json.dumps({'status': 'hold', 'masks': sorted(set(rec['masks'].values()))}))
+        return 3
+    if a.dry_run:
+        print(json.dumps({'status': 'dry-run', 'unit': unit, 'pid': pid, 'tids': len(rec['masks']),
+                          'from': sorted(set(rec['masks'].values())), 'to': rec['target']}))
+        return 0
+    path = write_record(home, rec)
+    status = apply_affinity(proc, rec, rec['target'], os.sched_setaffinity)
+    if status == 'ok' and unit:
+        try:
+            rec['dropin_prev'] = install_dropin(home, dropin_text(n), run)
+            rec['dropin_written'] = True
+            rewrite_record(path, rec)
+            if holder(run) != (unit, pid):
+                raise HolderError('changed')
+        except (OSError, subprocess.SubprocessError, HolderError):
+            if rec['dropin_written']:
+                remove_dropin(home, rec['dropin_prev'], run)
+            status = 'rolled_back' if restore_affinity(proc, rec, os.sched_setaffinity) else 'rollback_failed'
+    print(json.dumps({'status': status, 'unit': unit, 'pid': pid, 'start': rec['start'], 'to': rec['target'],
+                      'record': short(path, home)}))
+    return {'ok': 0, 'rolled_back': 1, 'rollback_failed': 5}[status]
+
+
+def cmd_restore(a, home, proc, run):
+    path = Path(a.record).expanduser()
+    rec = json.loads(path.read_text())
+    ok = restore_affinity(proc, rec, os.sched_setaffinity)
+    if ok and rec.get('dropin_written'):
+        remove_dropin(home, rec['dropin_prev'], run)
+    print(json.dumps({'status': 'restored' if ok else 'rollback_failed', 'pid': rec['pid']}))
+    return 0 if ok else 5
+
+
+def main(argv=None, home=None, proc='/proc', run=sh):
+    ap = argparse.ArgumentParser(prog='herdr-cpu-cap', description=__doc__.split('\n')[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('status')
+    p = sub.add_parser('apply')
+    p.add_argument('--cpus', type=int, required=True)
+    p.add_argument('--pid', type=int)
+    p.add_argument('--dry-run', action='store_true')
+    p = sub.add_parser('restore')
+    p.add_argument('--record', required=True)
+    a = ap.parse_args(argv)
+    return {'status': cmd_status, 'apply': cmd_apply, 'restore': cmd_restore}[a.cmd](
+        a, home or str(Path.home()), proc, run)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

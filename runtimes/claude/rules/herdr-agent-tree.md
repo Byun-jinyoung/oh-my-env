@@ -142,6 +142,11 @@ herdr-keep-missing --apply --main lcdd-master/t1k                # 그 Main 그�
 - keep한 터미널은 프로그램이 사라지면 원래 명령을 재실행하지 않고 셸을 남긴다(`AGENTS.md:136`).
 - peer 래퍼(`peer-ask` 등)가 내부에서 `--no-parent`를 쓰는지는 확인하지 않았다 `[미확인]`. 래퍼로 띄운 뒤 "확인" 절차를 수행한다.
 
+## 공유 서버 CPU (2026-12-21)
+- 서버의 Herdr 터미널은 CPU 일부에만 올라간다: lcdd-local 6개(`0-5`), lcdd-server·lcdd-ai-master·lcdd-master 10개(`0-9`). 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿고 기존 터미널·기존 tmux 서버·거기서 시작한 계산에는 닿지 않는다.
+- 계산 스레드·프로세스 수는 `nproc` 또는 `len(os.sched_getaffinity(0))`로 읽는다. `os.cpu_count()`는 상한을 무시하므로 쓰지 않는다.
+- 적용·복구 도구와 절차: vault `herdr/cpu-cap/README.md`(`herdr-cpu-cap`, ssh stdin으로 실행, 호스트에 설치하지 않음).
+
 ## oms panel 재부착 (fork `09fbbd3`, 2026-11-15)
 - 증상: panel 탭을 닫고 새 탭에서 `oms panel`을 다시 열면, tmux 안의 omo main은 옛 `HC_TERMINAL_ID`를 그대로 쥐고 있다. 그래서 새 탭이 agent로 표시되지 않고(`status=None`), main이 `hc run`으로 띄운 peer의 parent가 닫힌 터미널이 된다.
 - herdr 인식은 ID가 아니라 OSC 7501이 tmux passthrough를 거쳐 attach된 클라이언트로 가는 방식이다. 문제는 omo가 idle이면 다시 보고하지 않는다는 점이다.

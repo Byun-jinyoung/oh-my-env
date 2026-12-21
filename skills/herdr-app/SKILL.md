@@ -119,6 +119,11 @@ herdr-usage launch --account <claude|codex>:<id> -- <cmd> [...]  # run a CLI und
 - `cmd-shift-u` opens the Agent Usage dialog; the `usage-side` rail in `my-layout` shows the same seats. `stale` = measurement older than 10 minutes.
 - `cmd-g` opens the go-to picker: jump to a terminal, ordered by what needs attention; `cmd-p` (shipped picker) is unchanged.
 
+## CPU cap on shared hosts
+
+Hosts keep Herdr terminals on a CPU subset: lcdd-local 6 CPUs (`0-5`), lcdd-server, lcdd-ai-master and lcdd-master 10 (`0-9`). It is a guard, not a sandbox: it covers terminals opened after it is applied, not existing terminals, their tmux servers, or work started from them.
+To size workers read `nproc` or `len(os.sched_getaffinity(0))`; never `os.cpu_count()` (it ignores the cap). Source and usage: vault `herdr/cpu-cap/`; `runtimes/herdr-app/bin/herdr-cpu-cap` is the byte-identical copy and is not installed by sync.
+
 ## Managed files
 
 All of the above is installed by oh-my-env `setup.sh sync` from

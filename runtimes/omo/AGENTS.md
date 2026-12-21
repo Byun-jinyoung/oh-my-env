@@ -23,6 +23,10 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - **oms-panel**(이름이 `oms-panel`로 시작)은 자기 탭이 아니라 main과 같은 탭에서 main의 왼쪽 분할로 둔다. 같은 명령이 이것도 처리하므로 따로 할 일은 없다.
 - 이미 main 탭에 몰린 pane도 같은 명령이 각자의 탭으로 옮긴다. 옮기지 않을 터미널은 `--skip <name>`으로 제외한다.
 
+## 공유 서버 CPU
+- 서버의 Herdr 터미널은 CPU 일부에만 올라간다: lcdd-local 6개(`0-5`), lcdd-server·lcdd-ai-master·lcdd-master 10개(`0-9`). 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿는다.
+- 계산 스레드·프로세스 수는 `nproc` 또는 `len(os.sched_getaffinity(0))`로 읽는다. `os.cpu_count()`는 상한을 무시하므로 쓰지 않는다. 근거·절차: vault `herdr/cpu-cap/README.md`.
+
 ## Background computer use (never take the user's mouse, keyboard or focus)
 - With the `cua-driver` MCP, use `delivery_mode="background"` (default). On macOS, if background input fails or an isolated canvas is needed, use `agent_display` + `set_window_frame` and remove the display when done.
 - Without explicit user approval this turn, never use `delivery_mode="foreground"`, `bring_to_front`, `osascript ... activate`, a focus-taking headed browser, or built-in foreground `computer_*` tools.
