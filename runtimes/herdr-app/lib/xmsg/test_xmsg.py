@@ -1108,11 +1108,31 @@ time.sleep(60)
 
         refuse("missing", "--terminal", "t2", error="unknown member")
         refuse("near", "--terminal", "t2", error="expected a remote terminal id")
-        for terminal in ("", "bad"):
+        for terminal in ("", "bad", "t", "T1", "t1\n"):
             with self.subTest(terminal=terminal):
                 refuse("peer", "--terminal", terminal, error="expected a remote terminal id")
         refuse("peer", "--terminal", "t2", "--host", "other",
                error="host change requires unregister and register")
+
+        valid = path.read_bytes()
+        state = json.loads(valid)
+        with self.subTest(route="invalid role"):
+            state["routes"]["peer"]["role"] = "invalid"
+            path.write_text(json.dumps(state))
+            refuse("peer", "--terminal", "t2", error="member peer: invalid stored role")
+        path.write_bytes(valid)
+
+        state = json.loads(valid)
+        for limits, error in (
+            ({"hosts": {"example": {"enabled": False}}}, "host example is disabled"),
+            ({"strict_hosts": True}, "unknown host example (strict_hosts is on)"),
+        ):
+            with self.subTest(limits=limits):
+                state["limits"] = limits
+                path.write_text(json.dumps(state))
+                refuse("peer", "--terminal", "t2", error=error)
+        path.write_bytes(valid)
+
         self.cli("pause")
         refuse("peer", "--terminal", "t2", error="project is paused")
         self.cli("resume")
