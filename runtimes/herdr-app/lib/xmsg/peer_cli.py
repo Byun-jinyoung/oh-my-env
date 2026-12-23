@@ -50,6 +50,27 @@ def _add_target_flags(subparser):
     subparser.add_argument("--box", default=argparse.SUPPRESS)
 
 
+def opt_in(args):
+    import optin  # lazy: gate.py embeds this file where optin.py is absent
+
+    if args.revoke:
+        return optin.revoke(args.project, args.box)
+    try:
+        box_id = args.box if args.box is not None else discover_box(args.project)  # "" is refused
+        with mailbox(args.project, box_id, create=False) as folder:
+            binding = exchange(folder, {}).get("binding")
+        if not isinstance(binding, dict):
+            raise ValueError("mailbox is not bound")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        if not args.status:
+            raise
+        return 1, {"ok": False, "reason": "mailbox_unavailable"}
+    if args.status:
+        return optin.status(args.project, box_id, binding, args.repo, args.kind)
+    ttl = {} if args.ttl_days is None else {"ttl_days": args.ttl_days}
+    return optin.grant(args.project, box_id, binding, args.repo, args.kinds.split(","), **ttl)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default=None)
@@ -81,10 +102,33 @@ def main():
     handoff.add_argument("--next", default=None)
     handoff.add_argument("--needs", default=None)
 
+    optin_cmd = commands.add_parser("opt-in")
+    _add_target_flags(optin_cmd)
+    mode = optin_cmd.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true")
+    mode.add_argument("--revoke", action="store_true")
+    optin_cmd.add_argument("--repo")
+    optin_cmd.add_argument("--kinds")
+    optin_cmd.add_argument("--kind")
+    optin_cmd.add_argument("--ttl-days", type=int)
+
     args = parser.parse_args()
     if not args.project:
         parser.error("--project is required")
     args.project = identifier(args.project)
+    if args.command == "opt-in":
+        given = {name for name in ("repo", "kinds", "kind", "ttl_days") if getattr(args, name) is not None}
+        if args.revoke:
+            valid = not given
+        elif args.status:
+            valid = given == {"repo", "kind"}
+        else:
+            valid = {"repo", "kinds"} <= given <= {"repo", "kinds", "ttl_days"}
+        if not valid:
+            parser.error("opt-in takes --repo --kinds [--ttl-days], --status --repo --kind, or --revoke")
+        code, result = opt_in(args)
+        print(json.dumps(result))
+        sys.exit(code)
     box_id = args.box if args.box else discover_box(args.project)
 
     with mailbox(args.project, box_id, create=False) as folder:

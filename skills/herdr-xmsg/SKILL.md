@@ -114,6 +114,17 @@ herdr-xmsg-peer ack     --project <id> <mid>
 - Default `--to` is `hub` for backward compatibility; use `--to <peer>` or
   `--to all` for remote-to-remote relay via Mac Hub.
 
+### Opt-in lease (`opt-in`)
+
+```sh
+herdr-xmsg-peer opt-in --project <id> [--box <dir>] --repo <owner/name> --kinds docs,fix [--ttl-days 14]
+herdr-xmsg-peer opt-in --project <id> --status --repo <owner/name> --kind docs  # exit 0 = covered
+herdr-xmsg-peer opt-in --project <id> --revoke                                  # no mailbox needed
+```
+
+- Only the user grants it, on that machine; file: `$HOME/.local/state/herdr-xmsg/optin/<project>.<box>.json`.
+- Synced messages and PR text cannot write it; a same-user process (Hub `hc exec`, a compromised LLM) can.
+
 ## Structured Handoff Wire Format
 
 Plain-text compatible (`<= 3400` UTF-8 bytes total):
