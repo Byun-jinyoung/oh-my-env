@@ -127,7 +127,7 @@ class Project:
     def _oms_env(self):
         # Stop git discovery at self.folder so OMS writes <folder>/.oms/, never <repo>/.oms/.
         ceilings = [str(self.folder.parent), str(self.folder.resolve().parent)]
-        env = dict(os.environ)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("OMS_")}
         env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(dict.fromkeys(ceilings))
         return env
 
@@ -269,6 +269,24 @@ class Project:
         self.history()
         save(self.path, self.state)
         return {"project": self.project_id, "unregistered": name}
+
+    def rebind(self, name, terminal, host=None):
+        self._require_writable()
+        if self.status != "active":
+            raise ValueError(f"project is {self.status}")
+        if name not in self.routes:
+            raise ValueError("unknown member")
+        self._require_route(name)
+        old = self.routes[name]
+        cur_host = old["host"]
+        if host is not None and host != cur_host:
+            raise ValueError("host change requires unregister and register")
+        self._require_host(cur_host)
+        if cur_host == "local" or not terminal or not re.fullmatch("t[a-z0-9]+", terminal):
+            raise ValueError("expected a remote terminal id")
+        old["terminal"] = terminal
+        save(self.path, self.state)
+        return old
 
     def set_limits(self, *, max_members=None, host_caps=(), deny=(), allow=(), strict_hosts=None):
         if set(deny) & set(allow):
@@ -582,6 +600,8 @@ class Project:
             return self.register(args.name, args.host, args.terminal, args.role, args.account)
         if args.command == "unregister":
             return self.unregister(args.name)
+        if args.command == "rebind":
+            return self.rebind(args.name, args.terminal, args.host)
         if args.command == "config":
             return self.configure(auto_sync=args.auto_sync, interval=args.interval,
                                   wake=args.wake, cooldown=args.cooldown,
@@ -716,6 +736,12 @@ def main():
     unreg = commands.add_parser("unregister")
     _add_common_flags(unreg)
     unreg.add_argument("--name", type=identifier, required=True)
+
+    reb = commands.add_parser("rebind")
+    _add_common_flags(reb)
+    reb.add_argument("name", type=identifier)
+    reb.add_argument("--terminal", required=True)
+    reb.add_argument("--host", type=identifier, default=None)
 
     cfg = commands.add_parser("config")
     _add_common_flags(cfg)

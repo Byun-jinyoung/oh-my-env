@@ -50,6 +50,39 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_oms_children_do_not_inherit_oms_environment(self):
+        home = self.root.resolve()
+        fake_oms = home / "oms"
+        fake_oms.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+with Path(sys.argv[0]).with_name("oms-calls.jsonl").open("a") as log:
+    print(json.dumps({
+        "args": sys.argv[1:],
+        "oms_keys": sorted(k for k in os.environ if k.startswith("OMS_")),
+        "home": os.environ["HOME"],
+        "path": os.environ["PATH"],
+        "git_ceiling": os.environ["GIT_CEILING_DIRECTORIES"],
+    }), file=log)
+print("{}")
+""")
+        fake_oms.chmod(0o700)
+        folder = home / ".local/state/herdr-xmsg" / self.project
+        path = str(home) + os.pathsep + os.environ["PATH"]
+        with patch.dict(os.environ, {
+            "PATH": path, "GIT_CEILING_DIRECTORIES": str(home),
+            "OMS_ROOM": "room-parent", "OMS_REPO": str(home), "OMS_PARTICIPANT": "parent",
+            "OMS_AGENT": "parent", "OMS_PANEL_ID": "parent-panel", "OMS_OWNER": "parent",
+            "OMS_XMSG_TEST_UNKNOWN": "future-key",
+        }):
+            room = self.run_cli("--project", self.project, "init-project", "--expect", "peer", home=home)
+        new, join = (json.loads(line) for line in (home / "oms-calls.jsonl").read_text().splitlines())
+        for call, action in ((new, "new"), (join, "join")):
+            self.assertEqual(call["oms_keys"], [])
+            self.assertEqual((call["home"], call["path"]), (str(home), path))
+            self.assertEqual(call["git_ceiling"], str(folder.parent))
+            self.assertEqual(call["args"][:7], ["room", action, "--repo", str(folder), "--id", room, "--json"])
+
     def test_installed_commands_and_default_root(self):
         home = self.root.resolve()
         root = home / ".local/state/herdr-xmsg"
@@ -1022,6 +1055,92 @@ time.sleep(60)
         self.cli("send", "--to", "all", "--message-id", "m2", "--text", "hi")
         self.cli("unregister", "--name", "a", error="unknown member")
         reg("a", "local")
+
+    def _seed_rebind_project(self):
+        folder = self.root / self.project
+        folder.mkdir(mode=0o700)
+        threads = folder / ".oms" / "threads"
+        threads.mkdir(parents=True)
+        (threads / "room-rebind.jsonl").touch()
+        path = folder / "project.json"
+        path.write_text(json.dumps({
+            "v": 2, "project": self.project, "room": "room-rebind", "status": "active",
+            "expected": ["peer", "near", "waiting"],
+            "routes": {
+                "peer": {"host": "example", "terminal": "t1", "box": "xmsg-" + "1" * 32,
+                         "role": "reviewer", "account": "claude:alt", "last_error": "previous sync failed"},
+                "near": {"host": "local", "terminal": None, "box": "xmsg-" + "2" * 32},
+            },
+            "cursor": {"peer": 7}, "woken": ["peer:m1"],
+        }))
+        path.chmod(0o600)
+        return path
+
+    def test_rebind_preserves_remote_route_and_project_state(self):
+        path = self._seed_rebind_project()
+        expected = json.loads(path.read_text())
+        route = expected["routes"]["peer"]
+        route["terminal"] = "t2"
+
+        self.assertEqual(self.cli("rebind", "peer", "--terminal", "t2", "--host", "example"), route)
+        self.assertEqual(self.cli("rebind", "peer", "--terminal", "t2"), route)
+        self.assertEqual(json.loads(path.read_text()), expected)
+
+        board = self.cli("board")
+        peer = next(member for member in board["members"] if member["name"] == "peer")
+        self.assertEqual(peer, {"name": "peer", "host": "example", "terminal": "t2",
+                                "role": "reviewer", "account": "claude:alt",
+                                "last_error": "previous sync failed", "pending_out": 0})
+        self.assertEqual(board["waiting"], ["waiting"])
+        status = self.cli("status")
+        self.assertEqual(status["members"], ["peer", "near"])
+        self.assertEqual(status["cursor"], {"peer": 7})
+        self.assertEqual(status["waiting"], ["waiting"])
+        self.assertEqual(status["room"], expected["room"])
+
+    def test_rebind_rejects_invalid_requests_without_writing(self):
+        path = self._seed_rebind_project()
+
+        def refuse(*args, error):
+            before = path.read_bytes()
+            self.cli("rebind", *args, error=error)
+            self.assertEqual(path.read_bytes(), before)
+
+        refuse("missing", "--terminal", "t2", error="unknown member")
+        refuse("near", "--terminal", "t2", error="expected a remote terminal id")
+        for terminal in ("", "bad", "t", "T1", "t1\n"):
+            with self.subTest(terminal=terminal):
+                refuse("peer", "--terminal", terminal, error="expected a remote terminal id")
+        refuse("peer", "--terminal", "t2", "--host", "other",
+               error="host change requires unregister and register")
+
+        valid = path.read_bytes()
+        state = json.loads(valid)
+        with self.subTest(route="invalid role"):
+            state["routes"]["peer"]["role"] = "invalid"
+            path.write_text(json.dumps(state))
+            refuse("peer", "--terminal", "t2", error="member peer: invalid stored role")
+        path.write_bytes(valid)
+
+        state = json.loads(valid)
+        for limits, error in (
+            ({"hosts": {"example": {"enabled": False}}}, "host example is disabled"),
+            ({"strict_hosts": True}, "unknown host example (strict_hosts is on)"),
+        ):
+            with self.subTest(limits=limits):
+                state["limits"] = limits
+                path.write_text(json.dumps(state))
+                refuse("peer", "--terminal", "t2", error=error)
+        path.write_bytes(valid)
+
+        self.cli("pause")
+        refuse("peer", "--terminal", "t2", error="project is paused")
+        self.cli("resume")
+        self.cli("config", "--deny-host", "example")
+        refuse("peer", "--terminal", "t2", error="host example is denied")
+        self.cli("config", "--allow-host", "example")
+        self.cli("archive")
+        refuse("peer", "--terminal", "t2", error="project is archived")
 
     def test_s32_sync_rejects_readonly_writes_and_never_contacts_denied_hosts(self):
         env, log = self._stage3_env()
