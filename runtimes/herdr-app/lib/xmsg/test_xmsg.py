@@ -1,6 +1,7 @@
 """Run with python3 -B -m unittest -v test_xmsg in this directory."""
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import fcntl
 import io
 import json
@@ -611,6 +612,156 @@ time.sleep(60)
             (projects / "beta").symlink_to(projects / "alpha")
             with self.assertRaises(OSError), mailbox("beta", key):
                 self.fail("symlink accepted")
+
+    def test_peer_optin_lease(self):
+        from peer_cli import main
+        import optin
+
+        home = self.root.resolve()
+        for part in (".local", ".local/state"):
+            (home / part).mkdir()
+            (home / part).chmod(0o755)
+        state = home / ".local/state/herdr-xmsg/optin"
+        key, key2 = "xmsg-" + "a" * 32, "xmsg-" + "b" * 32
+        binding = {"project": "alpha", "room": "room-a", "sender": "member"}
+        lease = state / f"alpha.{key}.json"
+        flags = ("--repo", "owner/name", "--kind", "fix")
+        grant_flags = ("--repo", "owner/name", "--kinds", "docs,fix")
+
+        def peer(*args, box=key):
+            argv = ["peer_cli.py", "--project", "alpha", *(("--box", box) if box is not None else ()), "opt-in", *args]
+            with patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                main()
+            text = out.getvalue()
+            return stop.exception.code, json.loads(text) if text else None
+
+        def check(reason=None, now=None, repo="owner/name", kind="fix", bound=binding):
+            code, result = optin.status("alpha", key, bound, repo, kind, now=now)
+            self.assertEqual((code, result.get("reason")), (0 if reason is None else 1, reason), result)
+
+        with patch.object(Path, "home", return_value=home):
+            self.assertEqual(peer("--status", *flags), (1, {"ok": False, "reason": "mailbox_unavailable"}))
+            self.assertEqual(peer("--status", *flags, box=None), (1, {"ok": False, "reason": "mailbox_unavailable"}))
+            mail = home / ".cache/herdr-xmsg/projects/alpha" / key / "mail.json"
+            with mailbox("alpha", key):
+                pass
+            for body in (None, "[]", "[" * 100000):  # no binding, then damaged mailboxes
+                if body:
+                    mail.write_text(body)
+                    mail.chmod(0o600)
+                self.assertEqual(peer("--status", *flags), (1, {"ok": False, "reason": "mailbox_unavailable"}))
+            mail.unlink()
+            with self.assertRaisesRegex(ValueError, "not bound"):
+                peer(*grant_flags)
+            with mailbox("alpha", key, False) as directory:
+                exchange(directory, {"binding": binding})
+            check("missing")
+
+            # A bad box id is refused before it can reach a file name.
+            for bad in (grant_flags, ("--revoke",)):
+                for box in ("../escape", ""):
+                    with self.assertRaisesRegex(ValueError, "invalid mailbox"):
+                        peer(*bad, box=box)
+            self.assertEqual(peer("--status", *flags, box=""), (1, {"ok": False, "reason": "mailbox_unavailable"}))
+            with self.assertRaisesRegex(ValueError, "invalid mailbox"):
+                optin.grant("alpha", "../escape", binding, "owner/name", ["fix"])
+            self.assertEqual(optin.status("alpha", "../escape", binding, "owner/name", "fix")[1]["reason"],
+                             "invalid_request")
+            self.assertFalse(state.exists())  # neither refusals nor status create state
+
+            code, granted = peer("--repo", "Owner/Name", "--kinds", "docs,fix", box=None)
+            self.assertEqual(granted["repo"], "owner/name")
+            check(repo="OWNER/name")
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                {k: granted[k] for k in ("box", "room", "member", "allowed_kinds", "push_allowed", "revoked")},
+                {"box": key, "room": "room-a", "member": "member", "allowed_kinds": ["docs", "fix"],
+                 "push_allowed": False, "revoked": False})
+            self.assertEqual(peer("--status", *flags)[0], 0)
+            self.assertEqual(lease.stat().st_mode & 0o777, 0o600)
+            for folder in (state, state.parent):
+                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((home / ".local/state").stat().st_mode & 0o777, 0o755)
+
+            later = datetime.now(timezone.utc) + timedelta(days=15)
+            check("expired", now=later)
+            check("not_yet_valid", now=later - timedelta(days=30))
+            check("repo_mismatch", repo="owner/other")
+            check("kind_not_allowed", kind="feat")
+            check("invalid_request", repo="owner/..")
+            check("binding_mismatch", bound=dict(binding, room="room-b"))
+            check("binding_mismatch", bound=dict(binding, sender="other"))
+            check("binding_mismatch", bound=None)
+
+            good = json.loads(lease.read_text())
+            forged = [
+                dict(good, push_allowed=True), dict(good, v=2), dict(good, extra=1),
+                dict(good, allowed_kinds="docsfix"),
+                dict(good, expires_at=(later + timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ]
+            for body in [json.dumps(item) for item in forged] + [
+                    json.dumps(good)[:-1] + ', "revoked": false}', json.dumps(good) + " " * 4096, "[" * 4000, "{"]:
+                lease.write_text(body)
+                check("unsafe" if len(body) > 4096 else "invalid_lease")
+            lease.write_text(json.dumps(good))
+            check()
+
+            lease.chmod(0o644)
+            check("unsafe")
+            lease.chmod(0o600)
+            os.link(lease, state / "second-link")
+            check("unsafe")
+            (state / "second-link").unlink()
+            lease.rename(state / "real")
+            lease.symlink_to(state / "real")
+            check("unsafe")
+            lease.unlink()
+            (state / "real").rename(lease)
+
+            (home / ".local/state").chmod(0o775)
+            check("unsafe")
+            with self.assertRaisesRegex(ValueError, "unsafe state directory"):
+                peer(*grant_flags)
+            (home / ".local/state").chmod(0o755)
+            state.chmod(0o755)
+            check("unsafe")
+            state.chmod(0o700)
+
+            for bad in (("--repo", "owner", "--kinds", "docs"), ("--repo", "owner/name", "--kinds", "docs,docs"),
+                        ("--repo", "owner/name", "--kinds", "docs,"), (*grant_flags, "--ttl-days", "31"),
+                        (*grant_flags, "--ttl-days", "0")):
+                with self.assertRaises(ValueError):
+                    peer(*bad)
+            for bad in ((), ("--repo", "owner/name"), ("--status", "--repo", "owner/name"),
+                        ("--status", "--revoke"), ("--status", *flags, "--ttl-days", "1"),
+                        ("--revoke", "--repo", "owner/name"), (*grant_flags, "--kind", "fix")):
+                self.assertEqual(peer(*bad), (2, None), bad)
+
+            # A second box and a project literally named "project" keep separate files.
+            optin.grant("alpha", key2, binding, "owner/name", ["docs"])
+            optin.grant("project", key, dict(binding, project="project"), "owner/name", ["docs"])
+            self.assertEqual({p.name for p in state.iterdir()},
+                             {f"alpha.{key}.json", f"alpha.{key2}.json", f"project.{key}.json"})
+
+            # Revoke needs no mailbox and never reads the old file; only a new grant restores it.
+            shutil.rmtree(home / ".cache")
+            lease.write_text("{")
+            self.assertEqual(peer("--revoke"), (0, {"ok": True, "project": "alpha", "revoked": [key]}))
+            check("revoked")
+            self.assertEqual(peer("--revoke", box=None)[1]["revoked"], [key, key2])
+            self.assertTrue(json.loads((state / f"alpha.{key2}.json").read_text())["revoked"])
+            self.assertNotIn("revoked_at", json.loads((state / f"project.{key}.json").read_text()))
+            optin.grant("alpha", key, binding, "owner/name", ["fix"])
+            check()
+
+        # Deployed shape: a bin symlink to peer_cli.py still finds the lazily imported module.
+        (home / "bin-link").symlink_to(PEER_CLI.resolve())
+        result = subprocess.run(
+            [home / "bin-link", "--project", "alpha", "--box", key, "opt-in", "--status", *flags],
+            text=True, capture_output=True, timeout=25, env=dict(os.environ, HOME=str(home)))
+        self.assertEqual((result.returncode, json.loads(result.stdout)["reason"]), (1, "mailbox_unavailable"),
+                         result.stderr)
 
     def test_doctor_readonly_local_and_remote(self):
         home = (self.root / "doc-home").resolve()
