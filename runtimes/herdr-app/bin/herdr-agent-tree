@@ -20,13 +20,13 @@ change or recovery call for another. --main ADDR (repeatable) picks groups; a no
 
 After a park, any failure ends with a RECOVER line (re-run for that terminal) and exit 1.
 
-Usage: herdr-keep-missing [--apply] [--main ADDR]... [--skip ADDR|NAME]... [--only ADDR|NAME]...
+Usage: herdr-agent-tree [--apply] [--main ADDR]... [--skip ADDR|NAME]... [--only ADDR|NAME]...
                           [--adopt] [--switch-layout] [--move-across-spaces]
 Dry run by default. Exit 0 ok, 1 something failed or is still wrong, 2 bad arguments."""
 import argparse, json, os, subprocess, sys, time
 
 LAYOUT = 'my-layout'
-POLL = float(os.environ.get('HKM_SLEEP', '1'))
+POLL = float(os.environ.get('HAT_SLEEP', '1'))
 
 
 class Usage(Exception):
@@ -222,7 +222,7 @@ def fix(a, p, cross):
     except Exception as e:
         print(f'  FAIL {a}: {e if isinstance(e, RuntimeError) else type(e).__name__}')
         if parked and not placed:
-            print(f'  IT IS PARKED\n  RECOVER: herdr-keep-missing --main {p} --only {a} --apply')
+            print(f'  IT IS PARKED\n  RECOVER: herdr-agent-tree --main {p} --only {a} --apply')
         return False
 
 
@@ -335,7 +335,7 @@ def run(opt):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog='herdr-keep-missing', allow_abbrev=False, description='tree + own tab per live sub-agent, per Main group')
+    ap = argparse.ArgumentParser(prog='herdr-agent-tree', allow_abbrev=False, description='tree + own tab per live sub-agent, per Main group')
     ap.add_argument('--apply', action='store_true')
     ap.add_argument('--main', action='append', default=[])
     ap.add_argument('--skip', action='append', default=[])
