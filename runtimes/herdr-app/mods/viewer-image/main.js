@@ -20,11 +20,16 @@ import {
 import {
   ZOOM_STEP,
   buildFetchArgs,
+  buildPdfArgs,
   clampScale,
   computeDisplaySize,
   formatHeaderMeta,
+  normalizeTarget,
   parseFetchResult,
+  parsePdfResult,
   resolveFetcherBin,
+  resolvePdfBin,
+  turnPage,
 } from "./state.js";
 
 const FETCH_TIMEOUT_MS = 120000; // > viewer-fetch 110 s total helper deadline
@@ -55,15 +60,8 @@ export default class ViewerImage extends View {
       if (typeof initProps.fetcher === "string" && initProps.fetcher.trim()) {
         setShared("viewer.fetchBin", initProps.fetcher.trim());
       }
-      if (typeof initProps.path === "string" && initProps.path.trim()) {
-        setShared("viewer.image.target", {
-          path: initProps.path.trim(),
-          machine: initProps.machine ?? null,
-          cwd: initProps.cwd ?? null,
-          cacheSubdir: initProps.cacheSubdir ?? "image",
-          nonce: initProps.nonce ?? Date.now(),
-        });
-      }
+      const seeded = normalizeTarget(initProps, Date.now());
+      if (seeded) setShared("viewer.image.target", seeded);
     }
 
     this.listenCommands(cx);
@@ -90,17 +88,11 @@ export default class ViewerImage extends View {
       const raw = await readTextFile(`${appHome()}/viewer-cache/image/target.json`);
       if (raw) {
         const data = JSON.parse(raw);
-        if (data && typeof data === "object" && typeof data.path === "string" && data.path.trim()) {
+        const next = normalizeTarget(data, Date.now());
+        if (next) {
           if (typeof data.fetcher === "string" && data.fetcher.trim()) {
             setShared("viewer.fetchBin", data.fetcher.trim());
           }
-          const next = {
-            path: data.path.trim(),
-            machine: data.machine ?? null,
-            cwd: data.cwd ?? null,
-            cacheSubdir: data.cacheSubdir ?? "image",
-            nonce: data.nonce ?? Date.now(),
-          };
           setShared("viewer.image.target", next);
           this.loadTarget(next, cx, true);
           return;
@@ -113,31 +105,11 @@ export default class ViewerImage extends View {
   }
 
   desiredTarget() {
-    const sh = shared("viewer.image.target");
-    if (sh && typeof sh === "object" && typeof sh.path === "string" && sh.path.trim()) {
-      return {
-        path: sh.path.trim(),
-        machine: sh.machine ?? null,
-        cwd: sh.cwd ?? null,
-        cacheSubdir: sh.cacheSubdir ?? "image",
-        nonce: sh.nonce ?? 0,
-      };
-    }
-    const p = props();
-    if (p && typeof p === "object" && typeof p.path === "string" && p.path.trim()) {
-      return {
-        path: p.path.trim(),
-        machine: p.machine ?? null,
-        cwd: p.cwd ?? null,
-        cacheSubdir: p.cacheSubdir ?? "image",
-        nonce: 0,
-      };
-    }
-    return null;
+    return normalizeTarget(shared("viewer.image.target")) ?? normalizeTarget(props());
   }
 
   keyOf(target) {
-    return target ? JSON.stringify([target.machine ?? null, target.cwd ?? null, target.path, target.cacheSubdir ?? "image", target.nonce ?? 0]) : null;
+    return target ? JSON.stringify([target.machine ?? null, target.cwd ?? null, target.path, target.cacheSubdir ?? "image", Boolean(target.pdf), target.nonce ?? 0]) : null;
   }
 
   loadTarget(target, cx, force = false) {
@@ -157,6 +129,11 @@ export default class ViewerImage extends View {
 
     cx.spawn(async (cx) => {
       try {
+        if (target.pdf) {
+          this.asset = await this.fetchPdf({ path: target.path, machine: target.machine, cwd: target.cwd, page: 1 }, fetcher, reqId);
+          this.error = null;
+          return;
+        }
         const args = buildFetchArgs({
           path: target.path,
           machine: target.machine,
@@ -179,6 +156,46 @@ export default class ViewerImage extends View {
       } catch (err) {
         if (reqId !== this.requestSeq) return;
         this.asset = null;
+        this.error = String(err?.message ?? err);
+      } finally {
+        if (reqId === this.requestSeq) {
+          this.loading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  // One PDF page as a PNG. A remote PDF is copied by the first call; later pages ask for the local copy (`source`).
+  async fetchPdf(spec, fetcher, reqId) {
+    const res = await exec(resolvePdfBin(fetcher), buildPdfArgs(spec), { timeout: FETCH_TIMEOUT_MS });
+    if (reqId !== this.requestSeq) throw new Error("superseded");
+    if (res.code !== 0) {
+      const out = (res.stdout || "").trim();
+      if (out.startsWith("{")) parsePdfResult(out); // its own {ok:false,error}
+      throw new Error((res.stderr || "").trim() || out || `viewer-pdf exited ${res.code}`);
+    }
+    return parsePdfResult(res.stdout);
+  }
+
+  turn(dir, cx) {
+    const a = this.asset;
+    if (!a?.pages || this.loading) return;
+    const page = turnPage(a.page, a.pages, dir);
+    if (page === a.page) return;
+    const reqId = ++this.requestSeq;
+    const fetcher = resolveFetcherBin(props(), shared("viewer.fetchBin"), home());
+    this.loading = true;
+    this.mode = "fit";
+    this.panX = 0;
+    this.panY = 0;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        this.asset = await this.fetchPdf({ path: a.source, page }, fetcher, reqId);
+        this.error = null;
+      } catch (err) {
+        if (reqId !== this.requestSeq) return;
         this.error = String(err?.message ?? err);
       } finally {
         if (reqId === this.requestSeq) {
@@ -239,6 +256,8 @@ export default class ViewerImage extends View {
     else if (e.key === "1") this.setActual(cx);
     else if (e.key === "+" || e.key === "=") this.zoomBy(ZOOM_STEP, cx);
     else if (e.key === "-") this.zoomBy(1 / ZOOM_STEP, cx);
+    else if (e.key === "]" || e.key === "pagedown" || e.key === "n") this.turn(1, cx);
+    else if (e.key === "[" || e.key === "pageup" || e.key === "p") this.turn(-1, cx);
     else if (e.key === "r" && this.target) this.loadTarget(this.target, cx, true);
     else if (e.key === "left") { this.panX += 40; cx.notify(); }
     else if (e.key === "right") { this.panX -= 40; cx.notify(); }
@@ -331,6 +350,11 @@ export default class ViewerImage extends View {
                 .text_color(t.accent)
                 .child(this.target.machine),
             ),
+          )
+          .when(Boolean(this.asset?.pages), (el) =>
+            el
+              .child(this.btn(t, "pdf-prev", "◀", false, (_e, cx) => this.turn(-1, cx)))
+              .child(this.btn(t, "pdf-next", "▶", false, (_e, cx) => this.turn(1, cx))),
           )
           .child(this.btn(t, "img-fit", "Fit", this.mode === "fit", (_e, cx) => this.setFit(cx)))
           .child(this.btn(t, "img-100", "100%", this.mode === "actual", (_e, cx) => this.setActual(cx)))

@@ -11,6 +11,19 @@ function nonEmpty(v) {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
 }
 
+/** One shape for a target coming from props, shared state or target.json, so no field (pdf) is dropped on the way to loadTarget. */
+export function normalizeTarget(raw, nonce = 0) {
+  if (!raw || typeof raw !== "object" || typeof raw.path !== "string" || !raw.path.trim()) return null;
+  return {
+    path: raw.path.trim(),
+    machine: raw.machine ?? null,
+    cwd: raw.cwd ?? null,
+    cacheSubdir: raw.cacheSubdir ?? "image",
+    pdf: raw.pdf === true,
+    nonce: raw.nonce ?? nonce,
+  };
+}
+
 /** Resolve viewer-fetch executable path from props, shared state, or ~/.local/bin/viewer-fetch. */
 export function resolveFetcherBin(modProps, sharedBin, userHome = null) {
   const p = modProps && typeof modProps === "object" ? modProps : {};
@@ -84,6 +97,53 @@ export function parseFetchResult(rawStdout) {
     sha256: nonEmpty(parsed.sha256) ?? "",
     cached: Boolean(parsed.cached),
   };
+}
+
+/** viewer-pdf sits next to viewer-fetch. */
+export function resolvePdfBin(fetcher) {
+  return String(fetcher).replace(/viewer-fetch$/, "viewer-pdf");
+}
+
+/** Frozen `viewer-pdf` argv: [--on <machine>] [--cwd <dir>] --page N <path>. */
+export function buildPdfArgs({ path, machine = null, cwd = null, page = 1 }) {
+  const target = nonEmpty(path);
+  if (!target) throw new Error("Missing PDF target path");
+  if (!Number.isInteger(page) || page < 1) throw new Error("PDF page must be a whole number from 1");
+  const args = [];
+  if (nonEmpty(machine)) args.push("--on", machine.trim());
+  if (nonEmpty(cwd)) args.push("--cwd", cwd.trim());
+  args.push("--page", String(page), target);
+  return args;
+}
+
+/** Validate viewer-pdf's one JSON line; the result has the shape of a viewer-fetch image plus page, pages and source. */
+export function parsePdfResult(rawStdout) {
+  const line = typeof rawStdout === "string" ? rawStdout.trim().split(/\r?\n/).findLast((l) => l.trim().length > 0) : null;
+  if (!line) throw new Error("viewer-pdf produced empty output");
+  let p;
+  try { p = JSON.parse(line); } catch (err) { throw new Error(`Malformed viewer-pdf JSON: ${String(err.message ?? err)}`); }
+  if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error("viewer-pdf output must be a JSON object");
+  if (p.ok === false) throw new Error(nonEmpty(p.error) ?? "viewer-pdf failed");
+  const rel = nonEmpty(p.rel);
+  if (p.ok !== true || !rel || !rel.startsWith("viewer-cache/") || rel.includes("..") || rel.startsWith("/")) {
+    throw new Error(`Unsafe or invalid viewer-cache relative path: ${String(p.rel)}`);
+  }
+  if (!Number.isInteger(p.pages) || p.pages < 1 || !Number.isInteger(p.page) || p.page < 1 || p.page > p.pages) {
+    throw new Error("viewer-pdf returned an invalid page");
+  }
+  const source = nonEmpty(p.source);
+  if (!source || !source.startsWith("/")) throw new Error("viewer-pdf returned no source file");
+  const dim = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null);
+  return {
+    ok: true, file: null, rel, name: `page ${p.page}`, kind: "image", format: "png",
+    width: dim(p.width), height: dim(p.height), bytes: Math.max(0, Number(p.bytes) || 0),
+    sha256: nonEmpty(p.sha256) ?? "", cached: Boolean(p.cached), page: p.page, pages: p.pages, source,
+  };
+}
+
+/** The page after turning by `dir` (+1/-1), kept inside 1..pages. */
+export function turnPage(page, pages, dir) {
+  return Math.min(pages, Math.max(1, page + dir));
 }
 
 /** Clamp zoom scale to [MIN_SCALE, MAX_SCALE]. */
@@ -170,7 +230,7 @@ export function formatBytes(bytes) {
 /** Format header summary `<name> · <W>×<H> · <size> · <pct>%`. */
 export function formatHeaderMeta(asset, effectiveScale) {
   if (!asset) return "";
-  const parts = [asset.name];
+  const parts = [asset.pages ? `page ${asset.page}/${asset.pages}` : asset.name];
   if (asset.width && asset.height) parts.push(`${asset.width}×${asset.height}`);
   if (asset.bytes > 0) parts.push(formatBytes(asset.bytes));
   if (Number.isFinite(effectiveScale) && effectiveScale > 0) {

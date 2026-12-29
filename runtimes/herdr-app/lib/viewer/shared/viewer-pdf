@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// viewer-pdf [--on <machine>] [--cwd <dir>] [--page N] <path | machine:path>: one PDF page as a PNG for the image mod.
+// A remote PDF is copied first; `source` is the local PDF to ask again for another page.
+import("./pdf-cli.mjs").then((m) => m.main(process.argv.slice(2)));

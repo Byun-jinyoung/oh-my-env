@@ -9,11 +9,16 @@ export async function handleLink(click) {
   const payload = { ...target, cacheSubdir: "image", nonce: Date.now() };
   setShared("viewer.image.target", payload);
 
-  const existing = panes().find((p) => p.mod === "viewer-image");
+  const existing = panes().find((p) => p.mod === "viewer-image" && (!click.source?.tab || p.tab === click.source.tab));
   if (existing?.pane) {
     run("pane.focus", { pane: existing.pane });
   } else {
-    run("pane.split", { direction: "right", mod: "viewer-image", props: payload });
+    run("pane.split", {
+      direction: "right",
+      mod: "viewer-image",
+      ...(click.source?.pane ? { pane: click.source.pane } : {}),
+      props: payload,
+    });
   }
   return "handled";
 }
