@@ -147,7 +147,7 @@ export function createCdpLauncher({
     }
     install(false);
     const { views } = await engine();
-    if (!views) {
+    if (!views || rawLink?.source?.needSplit) {
       const pane = rawLink?.source?.pane || resolveTerminalPane((args) => herdr(...args));
       const before = JSON.parse(herdr("status")).focused_pane;
       await split(2500, pane);

@@ -94,15 +94,19 @@ Check: `hc get <addr>` status, `herdr-app ls` (pane, space), `herdr-app status`.
 
 Viewers reuse one right `pane.split` per role and accept local paths or remote `<machine>:<path>` (`lcdd-local`, `lcdd-ai-master`, `lcdd-server`).
 
+- **Mac-only commands**: `viewer-image`, `viewer-3d`, `viewer-html`, `viewer-pdf`, `pymol-render`, and `viewer-fetch` run only on the Mac (where `herdr-app` lives). Never invoke them on a remote Linux server.
+- **From a remote Linux server session (`lcdd-*`)**: run `herdr-view <file>` (never `viewer-html`/`viewer-image`/`viewer-3d`). It sets `herdr.view` via `hc label` so the Mac `viewer-view` block mod automatically opens the file in the right pane of that terminal's working space/tab (and prints a Cmd-clickable fallback link).
+
 ```sh
-viewer-image <path | machine:path>                             # Native GPUI image (0 Chrome RAM)
-viewer-3d <pdb|cif|mmcif|gif | machine:path>                   # In-pane Mol* 3D / animated GIF (--stats, --quit)
+viewer-image <path | machine:path>                             # Mac-only: Native GPUI image (0 Chrome RAM)
+viewer-3d <pdb|cif|mmcif|gif | machine:path>                   # Mac-only: In-pane Mol* 3D / animated GIF (--stats, --quit)
 viewer-html <html|htm | machine:path> [--no-assets|--assets] \
-  [--watch|--no-watch] [--allow-net]                           # Interactive HTML & 16:9 slides (Live Reload, keys, --stats, --quit)
+  [--watch|--no-watch] [--allow-net]                           # Mac-only: Interactive HTML & 16:9 slides (Live Reload, keys, --stats, --quit)
 pymol-render <pdb|cif|mmcif> [--on <m> --cwd <dir>] \
   [--preset cartoon|surface|plddt|pocket|orbit90] [--open [--open-via image|3d]]
 viewer-fetch [--on <m> --cwd <dir>] [--cache-subdir image|pymol|remote] [--max-px 4096] <path | machine:path>
-herdr-view <files...>                                          # Remote/local helper printing Cmd-clickable paths
+viewer-pdf [--on <m> --cwd <dir>] [--page N] <path | machine:path>  # Mac-only: one PDF page as PNG
+herdr-view [--print] <files...>                                # Remote & local: auto-open in that terminal's space/tab + print Cmd-clickable link
 ```
 
 - **Cmd-click routing**: `my-layout.json` registers 3 disjoint `link_handlers: ["viewer-image", "viewer-3d", "viewer-html"]` (images -> `viewer-image`; 3D structures/GIF -> `viewer-3d`; `.html`/`.htm` -> `viewer-html`).

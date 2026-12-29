@@ -23,6 +23,16 @@
           "window_drag": true
         },
         {
+          "id": "view-watch",
+          "type": "block",
+          "content": {
+            "mod": "viewer-view"
+          },
+          "size": {
+            "px": 1
+          }
+        },
+        {
           "id": "usage-side",
           "type": "block",
           "content": {
