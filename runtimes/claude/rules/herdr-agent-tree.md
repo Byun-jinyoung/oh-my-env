@@ -53,26 +53,26 @@ herdr-app do space.select '{"id":"<원래 space id>"}'
 - space id는 `herdr-app ls`의 `spaces[].id`다(원격은 `<machine>/` 접두사 포함).
 - 원격에서 연속으로 keep하면 두 번째부터 `A terminal's pane must stay on its own machine`로 거부된 적이 있다. 터미널마다 space를 다시 선택하고 확인한 뒤 실행한다.
 - **라벨 방식은 탭을 만들지 못한다(2026-11-11 실측, lcdd-master RX_sequence-design).** `hc run --keep --label herdr.tab=<새로 지어낸 tb id>`로 띄운 sub-agent 10개는 라벨에 `where: …/3·4·5`가 찍혔지만, 그 tab id는 앱에 생기지 않았고 pane은 전부 main 탭(`1`)에 split으로 몰렸다. `herdr.tab=<main 탭 id>`로 띄워도 main 탭에 몰린다. 탭은 앱 명령(`terminal.keep`, `tab.new`)으로만 생긴다.
-- 이미 main 탭에 pane으로 몰린 sub-agent를 자기 탭으로 옮기는 단일 명령은 없다(`tab.move`는 탭 순서만 바꿈, `herdr.d.ts:56`). `terminal.park` 직후 같은 space를 선택하고 `terminal.keep`하면 새 탭으로 다시 붙는다(park를 남겨 두는 것이 아니라 이동 용도). 2026-11-11 Mac 로컬 실측: main 탭에 split으로 넣은 시험 터미널이 이 순서로 자기 탭(탭 이름 = `--name`)으로 옮겨졌고, `live`·`parent`가 유지됐으며 `herdr.tab` 라벨은 새 탭 id로 바뀌었다. 원격도 같은 날 `herdr-keep-missing --apply --only worker_luna`로 확인했다: `lcdd-master/t20`이 main 탭에서 자기 탭 `worker_luna`로 옮겨졌고 `live`(codex)·`parent=t1k`가 유지됐다.
+- 이미 main 탭에 pane으로 몰린 sub-agent를 자기 탭으로 옮기는 단일 명령은 없다(`tab.move`는 탭 순서만 바꿈, `herdr.d.ts:56`). `terminal.park` 직후 같은 space를 선택하고 `terminal.keep`하면 새 탭으로 다시 붙는다(park를 남겨 두는 것이 아니라 이동 용도). 2026-11-11 Mac 로컬 실측: main 탭에 split으로 넣은 시험 터미널이 이 순서로 자기 탭(탭 이름 = `--name`)으로 옮겨졌고, `live`·`parent`가 유지됐으며 `herdr.tab` 라벨은 새 탭 id로 바뀌었다. 원격도 같은 날 `herdr-agent-tree --apply --only worker_luna`로 확인했다: `lcdd-master/t20`이 main 탭에서 자기 탭 `worker_luna`로 옮겨졌고 `live`(codex)·`parent=t1k`가 유지됐다.
 
-## 일괄 정리 도구: `herdr-keep-missing` (Mac `~/.local/bin`)
-소스·시험은 vault `herdr/keep-missing/`, 이 저장소 `runtimes/herdr-app/bin/herdr-keep-missing`은 byte 동일 배포 사본이다(갱신은 복사 후 `cmp`). 시험은 `python3 herdr/keep-missing/test_herdr_keep_missing.py`(`HKM_BIN`으로 배포 사본 지정 가능).
+## 일괄 정리 도구: `herdr-agent-tree` (Mac `~/.local/bin`)
+소스·시험은 vault `herdr/agent-tree/`, 이 저장소 `runtimes/herdr-app/bin/herdr-agent-tree`는 byte 동일 배포 사본이다(갱신은 복사 후 `cmp`). 시험은 `python3 herdr/agent-tree/test_herdr_agent_tree.py`(`HAT_BIN`으로 배포 사본 지정 가능).
 위 절차 전체를 기계적으로 수행한다. 수작업보다 이 도구를 먼저 쓴다.
 ```sh
-herdr-keep-missing                     # dry-run: 할 일만 출력
-herdr-keep-missing --apply             # 실행 후 전체 재검증, 남은 문제가 있으면 exit 1
-herdr-keep-missing --apply --skip oms-panel --only worker_luna   # 주소나 name으로 제외·한정 (반복 가능, 범위 안에서 정확히 1개로 풀려야 하며 아니면 변경 전 exit 2)
-herdr-keep-missing --apply --main lcdd-master/t1k                # 그 Main 그룹만 (반복 가능, Main이 아니면 exit 2)
+herdr-agent-tree                       # dry-run: 할 일만 출력
+herdr-agent-tree --apply               # 실행 후 전체 재검증, 남은 문제가 있으면 exit 1
+herdr-agent-tree --apply --skip oms-panel --only worker_luna   # 주소나 name으로 제외·한정 (반복 가능, 범위 안에서 정확히 1개로 풀려야 하며 아니면 변경 전 exit 2)
+herdr-agent-tree --apply --main lcdd-master/t1k                # 그 Main 그룹만 (반복 가능, Main이 아니면 exit 2)
 ```
 - **범위(2026-12-18 사용자 "모든 Main 각각")**: Main = parent 없는 live 터미널 중 live 자식이 있는 것. 그룹 = Main + 직접 자식. 기본은 모든 Main 그룹을 각각 처리하고 출력은 `[main <주소>]`로 구분한다. 한 그룹의 실패는 다른 그룹에 영향이 없다. 부모가 Main이 아닌 중첩 자식은 처리하지 않는다. 알 수 없는 플래그·약어는 exit 2.
 - **옵트인(기본 OFF)**: 레이아웃 전환은 `--switch-layout`일 때만(`my-layout`으로 1회 전환 + `layout.show sidebar`). ADOPT는 `--adopt --only <peer>`일 때만. 다른 space의 pane을 옮기는 MOVE/PANEL은 `--move-across-spaces`일 때만, 아니면 park 전에 `XSKIP`으로 보고만 한다. `--no-adopt`는 호환용 no-op.
 - pane 없는 sub-agent → `KEEP`(부모 space 선택 → keep).
-- 부모나 형제와 같은 탭에 있거나 다른 space에 있는 sub-agent → `MOVE`(부모 space 선택 → 소속 재확인 → park → keep). park 뒤 어떤 단계든 실패하면 `IT IS PARKED`와 `RECOVER: herdr-keep-missing --main <Main> --only <주소> --apply`를 출력하고 exit 1이다(재실행하면 KEEP 경로로 복구된다). park 뒤 keep 전에는 부모·대상 space를 다시 확인하고 바뀌었으면 더 변경하지 않는다.
+- 부모나 형제와 같은 탭에 있거나 다른 space에 있는 sub-agent → `MOVE`(부모 space 선택 → 소속 재확인 → park → keep). park 뒤 어떤 단계든 실패하면 `IT IS PARKED`와 `RECOVER: herdr-agent-tree --main <Main> --only <주소> --apply`를 출력하고 exit 1이다(재실행하면 KEEP 경로로 복구된다). park 뒤 keep 전에는 부모·대상 space를 다시 확인하고 바뀌었으면 더 변경하지 않는다.
 - **oms-panel은 예외다(2026-11-12 사용자 지시).** 이름이 `oms-panel`로 시작하거나 agent가 `oms`인 sub-agent는 자기 탭을 만들지 않고 **부모(main)와 같은 탭에서 좌우 분할로 부모의 왼쪽**에 둔다 → `PANEL`. 순서: 부모 space 선택 → 소속 재확인 → (pane이 있으면 park) → `pane.focus`(부모 pane) → 재확인 → `terminal.keep {terminal, place:"right"}` → `pane.swap {pane:<패널>, target:<부모 pane>}`. 이미 부모 탭에 있으면 건드리지 않는다(좌우 위치는 API로 읽을 수 없어 재실행 시 뒤집히지 않게 하려는 것). Mac에서 시험 터미널로 `herdr-app shot` 캡처를 보고 좌측 배치를 확인했고, lcdd-master `t22`에도 적용했다(`live`·`parent=t1k` 유지).
 - 대상은 Main 그룹의 live 직접 자식이다. 부모에 pane이 없으면 space를 알 수 없어 SKIP한다. 끝나면 원래 활성 space·포커스로 되돌리고(복원 실패도 exit 1), swap 실패 시 패널의 좌우는 `UNKNOWN`으로 표시하며 성공으로 단정하지 않는다. exit 0 정상, 1 실패·잔여 문제, 2 인자 오류.
 
 ## 이미 떠 있는 peer 정리
-- `parent`가 있으면 `herdr-keep-missing`을 실행한다(원격 Main 그룹도 Mac에서 같은 명령으로, `--main <머신/주소>`로 한정 가능)(수작업이라면 위 "탭이 생기는 위치" 절차로 `keep`). `park`했던 것도 `keep`으로 복구된다.
+- `parent`가 있으면 `herdr-agent-tree`를 실행한다(원격 Main 그룹도 Mac에서 같은 명령으로, `--main <머신/주소>`로 한정 가능)(수작업이라면 위 "탭이 생기는 위치" 절차로 `keep`). `park`했던 것도 `keep`으로 복구된다.
 - `parent`가 없는 세션을 나중에 main 밑으로 옮기는 명령은 없다(`hc run --help`에도 re-parent가 없다). herdr-app의 `tab.new`와 `terminal.open`에도 parent 인자가 없어서, 사용자가 herdr-app 새 탭으로 띄운 peer는 항상 `parent: null`이다(2026-11-15 lcdd-master `t5m` 등 10개 실측).
   - 사이드바 트리만 필요하면 `hc label <peer> herdr.parent=<main 주소>`를 붙인다. `my-agents`의 `parentOf()`가 core `parent`가 없을 때 이 라벨을 쓴다.
   - 원격 라벨 값은 접두사 없이 쓴다(`t54`). mod가 peer 주소의 `machine/` 접두사를 붙여 비교한다(2026-11-15 수정).
@@ -81,7 +81,7 @@ herdr-keep-missing --apply --main lcdd-master/t1k                # 그 Main 그�
 ## 원격 머신에서 읽을 때 (lcdd-local / lcdd-server / lcdd-master / lcdd-ai-master)
 - 원격 네 머신에는 `herdr-app`이 없고 `hc`만 있다(2026-11-10 실측, `lcdd-server`는 2026-11-11 실측: `command -v herdr-app` 비어 있음, `~/.config/herdr-app` 없음). 이 문서의 `herdr-app do …`, `mods/`, `layouts/` 경로는 **Mac**에 있다.
 - mod·layout은 사이드바를 그리는 Mac 앱 쪽 설정이라 원격에 복사할 필요가 없다. 원격에서 띄운 세션도 Mac 사이드바에서 같은 규칙으로 그려진다.
-- 원격 main이 할 일: `hc run --bg --name <이름> -- <명령>`까지(트리 = 조건 1). `--keep`·`--label herdr.*`는 붙이지 않는다(붙이면 main 탭에 pane으로 몰림). 탭(조건 2)은 Mac에서 `herdr-keep-missing --apply`로 만든다. 원격 main은 띄운 뒤 사용자에게 이 한 줄을 알리고, 앱 구조 조사나 우회 시도를 하지 않는다.
+- 원격 main이 할 일: `hc run --bg --name <이름> -- <명령>`까지(트리 = 조건 1). `--keep`·`--label herdr.*`는 붙이지 않는다(붙이면 main 탭에 pane으로 몰림). 탭(조건 2)은 Mac에서 `herdr-agent-tree --apply`로 만든다. 원격 main은 띄운 뒤 사용자에게 이 한 줄을 알리고, 앱 구조 조사나 우회 시도를 하지 않는다.
 - **omo(pi) main은 이 파일을 읽지 않는다.** senpi rules 확장은 `~/.claude/rules/*.md` 중 frontmatter에 `alwaysApply: true`나 `globs`가 있는 것만 주입한다(`senpi/dist/core/extensions/builtin/rules/rules/matcher.js:6-16`, Mac omo 5.1.48 기준). omo가 매 세션 읽는 전역 파일은 agentDir의 `~/.omo/agent/AGENTS.md`다(`senpi/dist/core/context-files.js:147-156`). 그래서 이 문서의 원격 main 몫을 요약해 그 파일에 넣었다(2026-11-11, 5대).
 - 원격 main은 옛 `herdr` CLI(legacy server)를 쓰지 않는다. 그 pane은 herdr-app에 보이지 않는다(2026-11-11 lcdd-master에서 실제로 9개가 보이지 않는 곳에 생겼다).
 - `hc keep <t>`는 `herdr-app do terminal.keep`과 다르다. `hc --help` 설명은 "replace lost programs with a shell"이고, 탭을 만드는지는 시험하지 않았다 `[미확인]`. 탭 생성 대용으로 쓰지 않는다.

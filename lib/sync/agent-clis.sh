@@ -231,7 +231,7 @@ install_herdr_files() {
   local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view herdr-xmsg-peer)
   local -a dirs=("$HOME/.local" "$bin") files=()
   if command -v herdr-app >/dev/null 2>&1; then
-    commands+=(herdr-keep-missing viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board herdr-usage)
+    commands+=(herdr-agent-tree viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board herdr-usage)
     dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-3d"
            "$app/mods/viewer-html" "$app/mods/xmsg-board" "$app/mods/agent-usage" "$app/mods/go-to" "$app/layouts")
     files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json}
@@ -267,6 +267,9 @@ install_herdr_files() {
     [ -L "$dst" ] || make_link "$src/bin/$name" "$dst"
     [ "$(readlink "$dst")" = "$src/bin/$name" ] || return 1
   done
+  if [ -L "$bin/herdr-keep-missing" ] && [ "$(readlink "$bin/herdr-keep-missing")" = "$src/bin/herdr-keep-missing" ]; then
+    rm -f "$bin/herdr-keep-missing"
+  fi
   for rel in ${files[@]+"${files[@]}"}; do
     dst="$app/$rel"
     # Repair older 0600 installs by replacement, without chmod on a possible hard link.

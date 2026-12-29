@@ -209,7 +209,7 @@ tracked configuration under `runtimes/{herdr,omo}` and the top-level `gjc/` bund
   than a blanket `set-option -u` — then revert the C3 commits in the
   `oh-my-env` source and run `setup.sh sync` because sync unconditionally
   runs `herdr-tmux-osc install`, leaving `[77]` intact),
-  and on a Mac with `herdr-app` also links `herdr-keep-missing` and copies the
+  and on a Mac with `herdr-app` also links `herdr-agent-tree` and copies the
   `my-agents` mod and `my-layout` layout.
 
 Network installation is skipped by `setup.sh sync --skip-network`, but all

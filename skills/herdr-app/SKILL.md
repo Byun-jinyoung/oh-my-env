@@ -46,12 +46,12 @@ A peer must be (1) a child of main in the tree, (2) in its own tab, (3) shown on
 After starting peers, create their tabs on the Mac with:
 
 ```sh
-herdr-keep-missing            # dry run
-herdr-keep-missing --apply    # keep/move every Main group's sub-agents into their own tabs (--main ADDR to limit)
+herdr-agent-tree              # dry run
+herdr-agent-tree --apply      # keep/move every Main group's sub-agents into their own tabs (--main ADDR to limit)
 # opt-in only: --switch-layout, --adopt --only PEER, --move-across-spaces; exit 2 on bad arguments
 ```
 
-Source and test live in the vault repo at `herdr/keep-missing/`; `runtimes/herdr-app/bin/herdr-keep-missing` is the byte-identical deployed copy (refresh by copying, then `cmp`).
+Source and test live in the vault repo at `herdr/agent-tree/`; `runtimes/herdr-app/bin/herdr-agent-tree` is the byte-identical deployed copy (refresh by copying, then `cmp`).
 
 - Layout must be `my-layout` (the `my-agents` mod draws children only under the parent).
   Switch with `herdr-app do layout.switch '{"name":"my-layout"}'`, then
@@ -129,5 +129,5 @@ To size workers read `nproc` or `len(os.sched_getaffinity(0))`; never `os.cpu_co
 All of the above is installed by oh-my-env `setup.sh sync` from
 `runtimes/herdr-app/`; edit there, not in the installed copies. Files that
 also exist in the vault `herdr/` tree (viewers, xmsg, usage, go-to,
-keep-missing) are edited in the vault first and copied here byte-identically.
+agent-tree) are edited in the vault first and copied here byte-identically.
 Per-feature guides, specs and the current handoff: vault `herdr/README.md`.
