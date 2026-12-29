@@ -110,6 +110,7 @@ herdr-view [--print] <files...>                                # Remote & local:
 ```
 
 - **Cmd-click routing**: `my-layout.json` registers 3 disjoint `link_handlers: ["viewer-image", "viewer-3d", "viewer-html"]` (images -> `viewer-image`; 3D structures/GIF -> `viewer-3d`; `.html`/`.htm` -> `viewer-html`).
+- **Smart split & ratio controls**: `viewer-html`, `viewer-image`, and `viewer-3d` pick `right` or `down` split automatically to minimize empty space (flipping when the alternate split gains >=15% content area) and resize via `pane.resize` while preserving minimum terminal space (65% viewer cap). Toolbars expose `⇅`/`⇄` (flip split), `Ratio` (re-fit), and `⤢` (`pane.zoom`).
 - **`viewer-html` features**: 30 px toolbar (`◀`/`▶`, `Fill`/`16:9` slide fit, `↻`, `Live`/`Net` badges), full keyboard forwarding (`Arrow*`/`Space`/`Home`/`End` + `<input>` typing, `Cmd-R`/`F5` reload), local auto Live Reload (`fs.watch`, `--no-watch` opt-out) + remote `--watch` (2 s mtime poll), local sibling assets ON by default (`--no-assets` opt-out; remote `--assets` opt-in), and opt-in `--allow-net` (`https:` CDNs only inside opaque sandbox).
 - **Safety & cache**: `.pml` and `.pse` execution is blocked; HTML runs in an opaque-origin sandbox (offline by default); `viewer-cache/{remote,pymol,image,copies}` uses bounded LRU eviction without touching `3d/` or `html/` active frames or symlinks; `viewer-3d` and `viewer-html` shut down headless Chrome after idle grace (`--quit` stops immediately).
 

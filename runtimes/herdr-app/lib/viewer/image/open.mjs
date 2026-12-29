@@ -34,8 +34,8 @@ const MOD_SRC = join(HERE, "mod");
 const HAS_BUNDLED_MOD = existsSync(join(MOD_SRC, "main.js"));
 const FETCHER_BIN = resolve(HERE, "../shared/viewer-fetch");
 const MOD_NAME = "viewer-image";
-const STAGED_MOD_FILES = ["main.js", "state.js"];
-const SYNCED_MOD_FILES = ["main.js", "state.js", "link.js", "mod.json"];
+const STAGED_MOD_FILES = ["main.js", "state.js", "layout.js"];
+const SYNCED_MOD_FILES = ["main.js", "state.js", "link.js", "layout.js", "mod.json"];
 const TARGET_REL = ["viewer-cache", "image", "target.json"];
 
 export function guardAppHome(homeInfo, allowLive) {
@@ -163,7 +163,7 @@ export function main(argv, env = process.env) {
     syncModDir(MOD_SRC, plan.modDir, plan.appHome);
   }
 
-  const payload = { ...plan.props, nonce: Date.now() };
+  const payload = { ...plan.props, nonce: Date.now(), splitDir: "right", autoLayout: true };
   writeTargetJson(plan.appHome, payload);
   const mode = openOrReusePane({ modName: MOD_NAME, payload, execEnv });
   const out = { ok: true, action: "open", mode, mod: MOD_NAME, target: payload.path, machine: payload.machine };

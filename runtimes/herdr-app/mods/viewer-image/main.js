@@ -9,14 +9,17 @@ import {
   exec,
   home,
   nextCommand,
+  panes,
   pickFiles,
   props,
   readTextFile,
+  run,
   setShared,
   settings,
   shared,
   theme,
 } from "herdr";
+import { findOwnAndSiblingPane, oppositeResizeDir, planViewerLayout } from "./layout.js";
 import {
   ZOOM_STEP,
   buildFetchArgs,
@@ -50,12 +53,20 @@ export default class ViewerImage extends View {
     this.requestSeq = 0;
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
+    const initProps = props() || {};
+    this.splitDir = initProps.splitDir === "down" ? "down" : "right";
+    this.sourcePane = initProps.sourcePane ?? null;
+    this.sourceTab = initProps.sourceTab ?? null;
+    this.autoLayout = initProps.autoLayout ?? false;
+    this.estTabSize = null;
+    this.autoDone = false;
+    this.pendingResize = null;
+    this.rootSize = null;
 
     // `herdr-app check` runs init() for real: guard all exec/spawn side effects.
     if (checking()) return;
 
     // Seed shared state from fresh split props before desiredTarget() so recreated panes never show a stale shared target (P1 #5).
-    const initProps = props();
     if (initProps && typeof initProps === "object") {
       if (typeof initProps.fetcher === "string" && initProps.fetcher.trim()) {
         setShared("viewer.fetchBin", initProps.fetcher.trim());
@@ -160,6 +171,7 @@ export default class ViewerImage extends View {
       } finally {
         if (reqId === this.requestSeq) {
           this.loading = false;
+          if (this.asset) this.maybeAutoLayout();
           cx.notify();
         }
       }
@@ -200,6 +212,7 @@ export default class ViewerImage extends View {
       } finally {
         if (reqId === this.requestSeq) {
           this.loading = false;
+          if (this.asset) this.maybeAutoLayout();
           cx.notify();
         }
       }
@@ -242,6 +255,101 @@ export default class ViewerImage extends View {
         cx.notify();
       }
     });
+  }
+
+  onRootSize(size) {
+    this.rootSize = size;
+    if (!this.estTabSize && size.width > 50 && size.height > 50) {
+      this.estTabSize = {
+        w: this.splitDir === "right" ? size.width * 2 : size.width,
+        h: this.splitDir === "down" ? size.height * 2 : size.height,
+      };
+    }
+    if (this.pendingResize) {
+      const p = this.pendingResize;
+      const curAxis = p.splitDir === "right" ? size.width : size.height;
+      const actualDelta = curAxis - p.prevAxis;
+      if (Math.abs(actualDelta) > 8 && actualDelta * p.expectedSign < 0 && !p.calibrated) {
+        this.pendingResize = null;
+        setShared("viewer.resizeSignInverted", true);
+        run("pane.resize", {
+          pane: p.pane,
+          direction: oppositeResizeDir(p.dir),
+          px: Math.min(Math.abs(actualDelta) + p.px, 800),
+        });
+      } else if (Math.abs(actualDelta) > 8) {
+        this.pendingResize = null;
+      }
+    }
+    this.maybeAutoLayout();
+  }
+
+  maybeAutoLayout() {
+    if (!this.autoLayout || this.autoDone || !this.rootSize || this.rootSize.width <= 50 || this.rootSize.height <= 50) return;
+    if (!this.asset?.width || !this.asset?.height) return;
+    this.autoDone = true;
+    this.applyLayout({ allowFlip: this.autoLayout === true });
+  }
+
+  applyLayout({ allowFlip = false } = {}) {
+    if (!this.rootSize) return;
+    const { ownPane, siblingPane } = findOwnAndSiblingPane(panes(), "viewer-image", {
+      sourceTab: this.sourceTab,
+      sourcePane: this.sourcePane,
+    });
+    if (!ownPane) return;
+    const aspect = this.asset?.width && this.asset?.height ? this.asset.width / this.asset.height : 4 / 3;
+    const plan = planViewerLayout({
+      paneW: this.rootSize.width,
+      paneH: this.rootSize.height,
+      splitDir: this.splitDir,
+      contentAspect: aspect,
+      toolbarH: 42,
+      tabW: this.estTabSize?.w ?? null,
+      tabH: this.estTabSize?.h ?? null,
+      allowFlip,
+      invertSign: Boolean(shared("viewer.resizeSignInverted")),
+    });
+    if (plan.shouldFlip && siblingPane) {
+      this.flipSplit(plan.flipTo);
+    } else if (plan.resizeDir && plan.resizePx > 0) {
+      this.pendingResize = {
+        pane: ownPane,
+        dir: plan.resizeDir,
+        px: plan.resizePx,
+        splitDir: this.splitDir,
+        prevAxis: this.splitDir === "right" ? this.rootSize.width : this.rootSize.height,
+        expectedSign: plan.deltaPx >= 0 ? 1 : -1,
+        calibrated: Boolean(shared("viewer.resizeSignInverted")),
+      };
+      run("pane.resize", { pane: ownPane, direction: plan.resizeDir, px: plan.resizePx });
+    }
+  }
+
+  flipSplit(nextDir = this.splitDir === "right" ? "down" : "right") {
+    const { ownPane, siblingPane, tab } = findOwnAndSiblingPane(panes(), "viewer-image", {
+      sourceTab: this.sourceTab,
+      sourcePane: this.sourcePane,
+    });
+    if (!ownPane || !siblingPane) return;
+    const reopen = {
+      ...(this.target ?? {}),
+      nonce: Date.now(),
+      splitDir: nextDir,
+      sourcePane: siblingPane,
+      sourceTab: tab,
+      autoLayout: "resize-only",
+    };
+    run("pane.split", { direction: nextDir, pane: siblingPane, mod: "viewer-image", props: reopen });
+    run("pane.close", { pane: ownPane });
+  }
+
+  zoomPane() {
+    const { ownPane } = findOwnAndSiblingPane(panes(), "viewer-image", {
+      sourceTab: this.sourceTab,
+      sourcePane: this.sourcePane,
+    });
+    if (ownPane) run("pane.zoom", { pane: ownPane });
   }
 
   display() {
@@ -307,6 +415,7 @@ export default class ViewerImage extends View {
       .id("viewer-image-root")
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .on_size_change((size) => this.onRootSize(size))
       .on_drop((e, cx) => {
         if (e.paths && e.paths[0]) {
           const next = { path: e.paths[0], machine: null, cwd: null, cacheSubdir: "image", nonce: Date.now() };
@@ -361,6 +470,9 @@ export default class ViewerImage extends View {
           .child(this.btn(t, "img-out", "−", false, (_e, cx) => this.zoomBy(1 / ZOOM_STEP, cx)))
           .child(div().w(42).text_center().text_size(11.5).text_color(t.muted).child(pct))
           .child(this.btn(t, "img-in", "+", false, (_e, cx) => this.zoomBy(ZOOM_STEP, cx)))
+          .child(this.btn(t, "img-flip", this.splitDir === "down" ? "⇄" : "⇅", false, () => this.flipSplit()))
+          .child(this.btn(t, "img-ratio", "Ratio", false, () => this.applyLayout({ allowFlip: false })))
+          .child(this.btn(t, "img-zoom", "⤢", false, () => this.zoomPane()))
           .child(
             this.btn(t, "img-reload", "↻", false, (_e, cx) => {
               if (this.target) this.loadTarget(this.target, cx, true);

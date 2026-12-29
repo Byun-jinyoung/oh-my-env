@@ -2275,8 +2275,8 @@ for pass34 in 1 2; do
     test "$(readlink "$h34_app/.local/bin/$cmd34")" = "$ROOT/runtimes/herdr-app/bin/$cmd34" \
       && test -x "$h34_app/.local/bin/$cmd34" || fail "[34] bad $cmd34 link"
   done
-  for f34 in mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json} \
-    mods/viewer-3d/{main.js,link.js,mod.json} mods/viewer-html/{main.js,link.js,mod.json} \
+  for f34 in mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,layout.js,mod.json} \
+    mods/viewer-3d/{main.js,link.js,layout.js,mod.json} mods/viewer-html/{main.js,link.js,layout.js,mod.json} \
     mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json} layouts/my-layout.json; do
     cmp -s "$ROOT/runtimes/herdr-app/$f34" "$app34/$f34" || fail "[34] sync $pass34 changed $f34"
   done
