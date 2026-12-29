@@ -17,7 +17,13 @@ export async function handleLink(click) {
       direction: "right",
       mod: "viewer-image",
       ...(click.source?.pane ? { pane: click.source.pane } : {}),
-      props: payload,
+      props: {
+        ...payload,
+        splitDir: "right",
+        autoLayout: true,
+        ...(click.source?.pane ? { sourcePane: click.source.pane } : {}),
+        ...(click.source?.tab ? { sourceTab: click.source.tab } : {}),
+      },
     });
   }
   return "handled";

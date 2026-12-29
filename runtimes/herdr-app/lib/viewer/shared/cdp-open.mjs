@@ -25,7 +25,7 @@ export function createCdpLauncher({
   enginePath,
   openPath,
   modSource = null,
-  modFiles = ["mod.json", "main.js", "link.js"],
+  modFiles = ["mod.json", "main.js", "link.js", "layout.js"],
   extraFlags = [],
   allowKinds = null,
   rejectHint = null,
@@ -68,11 +68,11 @@ export function createCdpLauncher({
     return null;
   }
 
-  async function split(wait = 2500, pane = null) {
+  async function split(wait = 2500, pane = null, splitProps = null) {
     try {
       return splitPaneWithRetry(
         (args) => herdr(...args),
-        ["do", "pane.split", JSON.stringify({ direction: "right", mod: modName, ...(pane ? { pane } : {}) })],
+        ["do", "pane.split", JSON.stringify({ direction: "right", mod: modName, ...(pane ? { pane } : {}), ...(splitProps ? { props: splitProps } : {}) })],
         { modName, maxWaitMs: wait },
       );
     } catch (e) {
@@ -150,7 +150,12 @@ export function createCdpLauncher({
     if (!views || rawLink?.source?.needSplit) {
       const pane = rawLink?.source?.pane || resolveTerminalPane((args) => herdr(...args));
       const before = JSON.parse(herdr("status")).focused_pane;
-      await split(2500, pane);
+      await split(2500, pane, {
+        splitDir: "right",
+        autoLayout: true,
+        ...(pane ? { sourcePane: pane } : {}),
+        ...(rawLink?.source?.tab ? { sourceTab: rawLink.source.tab } : {}),
+      });
       if (before) herdr("do", "pane.focus", JSON.stringify({ pane: before }));
     }
     const result = await ask({ t: "open", ...what, assets, watch, allowNet, wait: !clicked });

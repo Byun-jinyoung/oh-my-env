@@ -3,7 +3,8 @@ import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { Buffer } from "buffer";
 import { connect } from "net";
-import { appHome, checking, nextCommand, readTextFile, theme, window } from "herdr";
+import { appHome, checking, nextCommand, panes, props, readTextFile, run, setShared, shared, theme, window } from "herdr";
+import { findOwnAndSiblingPane, oppositeResizeDir, planViewerLayout } from "./layout.js";
 
 const DIR = "viewer-cache/html";
 const BUTTONS = { left: 1, right: 2, middle: 4 };
@@ -59,6 +60,15 @@ export default class HtmlPane extends View {
     this.socket = null;
     this.closed = false;
     this.handle = cx.focus_handle();
+    const initProps = props() || {};
+    this.splitDir = initProps.splitDir === "down" ? "down" : "right";
+    this.sourcePane = initProps.sourcePane ?? null;
+    this.sourceTab = initProps.sourceTab ?? null;
+    this.autoLayout = initProps.autoLayout ?? false;
+    this.estTabSize = null;
+    this.autoDone = false;
+    this.pendingResize = null;
+    this.rootSize = null;
     if (checking()) return;
     this.listenCommands(cx);
     cx.spawn((cx) => this.stay(cx));
@@ -175,6 +185,93 @@ export default class HtmlPane extends View {
     this.pointer("mouseReleased", e, button);
   }
 
+  onRootSize(size) {
+    this.rootSize = size;
+    if (!this.estTabSize && size.width > 50 && size.height > 50) {
+      this.estTabSize = {
+        w: this.splitDir === "right" ? size.width * 2 : size.width,
+        h: this.splitDir === "down" ? size.height * 2 : size.height,
+      };
+    }
+    if (this.pendingResize) {
+      const p = this.pendingResize;
+      const curAxis = p.splitDir === "right" ? size.width : size.height;
+      const actualDelta = curAxis - p.prevAxis;
+      if (Math.abs(actualDelta) > 8 && actualDelta * p.expectedSign < 0 && !p.calibrated) {
+        this.pendingResize = null;
+        setShared("viewer.resizeSignInverted", true);
+        run("pane.resize", {
+          pane: p.pane,
+          direction: oppositeResizeDir(p.dir),
+          px: Math.min(Math.abs(actualDelta) + p.px, 800),
+        });
+      } else if (Math.abs(actualDelta) > 8) {
+        this.pendingResize = null;
+      }
+    }
+    if (this.autoLayout && !this.autoDone && size.width > 50 && size.height > 50) {
+      this.autoDone = true;
+      this.applyLayout({ allowFlip: this.autoLayout === true });
+    }
+  }
+
+  applyLayout({ allowFlip = false } = {}) {
+    if (!this.rootSize) return;
+    const { ownPane, siblingPane } = findOwnAndSiblingPane(panes(), "viewer-html", {
+      sourceTab: this.sourceTab,
+      sourcePane: this.sourcePane,
+    });
+    if (!ownPane) return;
+    const plan = planViewerLayout({
+      paneW: this.rootSize.width,
+      paneH: this.rootSize.height,
+      splitDir: this.splitDir,
+      contentAspect: 16 / 9,
+      toolbarH: 30,
+      tabW: this.estTabSize?.w ?? null,
+      tabH: this.estTabSize?.h ?? null,
+      allowFlip,
+      invertSign: Boolean(shared("viewer.resizeSignInverted")),
+    });
+    if (plan.shouldFlip && siblingPane) {
+      this.flipSplit(plan.flipTo);
+    } else if (plan.resizeDir && plan.resizePx > 0) {
+      this.pendingResize = {
+        pane: ownPane,
+        dir: plan.resizeDir,
+        px: plan.resizePx,
+        splitDir: this.splitDir,
+        prevAxis: this.splitDir === "right" ? this.rootSize.width : this.rootSize.height,
+        expectedSign: plan.deltaPx >= 0 ? 1 : -1,
+        calibrated: Boolean(shared("viewer.resizeSignInverted")),
+      };
+      run("pane.resize", { pane: ownPane, direction: plan.resizeDir, px: plan.resizePx });
+    }
+  }
+
+  flipSplit(nextDir = this.splitDir === "right" ? "down" : "right") {
+    const { ownPane, siblingPane, tab } = findOwnAndSiblingPane(panes(), "viewer-html", {
+      sourceTab: this.sourceTab,
+      sourcePane: this.sourcePane,
+    });
+    if (!ownPane || !siblingPane) return;
+    run("pane.split", {
+      direction: nextDir,
+      pane: siblingPane,
+      mod: "viewer-html",
+      props: { splitDir: nextDir, sourcePane: siblingPane, sourceTab: tab, autoLayout: "resize-only" },
+    });
+    run("pane.close", { pane: ownPane });
+  }
+
+  zoomPane() {
+    const { ownPane } = findOwnAndSiblingPane(panes(), "viewer-html", {
+      sourceTab: this.sourceTab,
+      sourcePane: this.sourcePane,
+    });
+    if (ownPane) run("pane.zoom", { pane: ownPane });
+  }
+
   forwardKey(type, e, cx) {
     if (type === "keyDown" && (e.keystroke === "cmd-r" || e.key === "f5")) {
       cx.stop_propagation();
@@ -248,6 +345,7 @@ export default class HtmlPane extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.forwardKey("keyDown", e, cx))
       .on_key_up((e, cx) => this.forwardKey("keyUp", e, cx))
+      .on_size_change((size) => this.onRootSize(size))
       .size_full()
       .min_h(0)
       .overflow_hidden()
@@ -294,6 +392,9 @@ export default class HtmlPane extends View {
               this.fitMode === "16:9",
             ),
           )
+          .child(barBtn(t, "html-flip", this.splitDir === "down" ? "⇄" : "⇅", () => this.flipSplit()))
+          .child(barBtn(t, "html-ratio", "Ratio", () => this.applyLayout({ allowFlip: false })))
+          .child(barBtn(t, "html-zoom", "⤢", () => this.zoomPane()))
           .child(
             barBtn(t, "html-reload", "↻", (_e, cx) => {
               this.handle.focus();

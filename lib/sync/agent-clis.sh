@@ -234,8 +234,8 @@ install_herdr_files() {
     commands+=(herdr-agent-tree viewer-fetch viewer-pdf pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board herdr-usage)
     dirs+=("$HOME/.config" "$app" "$app/mods" "$app/mods/my-agents" "$app/mods/viewer-image" "$app/mods/viewer-view" "$app/mods/viewer-3d"
            "$app/mods/viewer-html" "$app/mods/xmsg-board" "$app/mods/agent-usage" "$app/mods/go-to" "$app/layouts")
-    files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,mod.json}
-            mods/viewer-view/{main.js,view.js,mod.json} mods/viewer-3d/{main.js,link.js,mod.json} mods/viewer-html/{main.js,link.js,mod.json}
+    files+=(mods/my-agents/{main.js,stand.js,mod.json} mods/viewer-image/{main.js,state.js,link.js,layout.js,mod.json}
+            mods/viewer-view/{main.js,view.js,mod.json} mods/viewer-3d/{main.js,link.js,layout.js,mod.json} mods/viewer-html/{main.js,link.js,layout.js,mod.json}
             mods/xmsg-board/{main.js,state.js,ui.js,views.js,mod.json}
             mods/agent-usage/{main.js,state.js,mod.json}
             mods/go-to/{alias.js,attention.js,fieldkeys.js,main.js,mod.json,preview.js,rows.js,LICENSE,NOTICE}

@@ -22,7 +22,18 @@ function openInImagePane(req) {
   if (target.existingPane) {
     if (!target.sourcePane) run("pane.focus", { pane: target.existingPane });
   } else {
-    run("pane.split", { direction: "right", mod: "viewer-image", ...(target.sourcePane ? { pane: target.sourcePane } : {}), props: payload });
+    run("pane.split", {
+      direction: "right",
+      mod: "viewer-image",
+      ...(target.sourcePane ? { pane: target.sourcePane } : {}),
+      props: {
+        ...payload,
+        splitDir: "right",
+        autoLayout: true,
+        ...(target.sourcePane ? { sourcePane: target.sourcePane } : {}),
+        ...(target.sourceTab ? { sourceTab: target.sourceTab } : {}),
+      },
+    });
   }
 }
 
