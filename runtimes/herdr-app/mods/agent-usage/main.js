@@ -146,8 +146,9 @@ export default class AgentUsage extends View {
     }
 
     const mono = monoFont(cx);
-    // Fixed slots (name, value, reset) keep the three rows in columns, also when a value is empty.
-    const slot = (text, color) => div().w(40).flex_none().font_family(mono).text_size(10.5).text_color(color).child(text);
+    // Fixed slots keep the three rows in columns, also when a value is empty. A name sits against its own value and a
+    // rule parts the two seats, so one seat's share never reads as the next seat's. 38 px holds "100%!*".
+    const slot = (width, text, color) => div().w(width).flex_none().font_family(mono).text_size(10.5).text_color(color).child(text);
 
     return v_flex()
       .id("usage-side-box")
@@ -177,17 +178,18 @@ export default class AgentUsage extends View {
                 .gap(6)
                 .items_center()
                 .children(
-                  r.items.map((it) =>
+                  r.items.flatMap((it, i) => [
+                    ...(i ? [div().w(1).h(10).flex_none().bg(t.border)] : []),
                     h_flex()
                       .flex_none()
-                      .gap(4)
+                      .gap(3)
                       .items_center()
-                      .child(slot(it.name, t.dim).truncate())
-                      .child(slot(it.value, it.level === "none" ? t.dim : riskColor(t, it.level)).text_right()),
-                  ),
+                      .child(slot(40, it.name, t.dim).text_right().truncate())
+                      .child(slot(38, it.value, it.level === "none" ? t.dim : riskColor(t, it.level)).text_left()),
+                  ]),
                 ),
             )
-            .child(slot(r.reset, t.dim).text_right()),
+            .child(slot(38, r.reset, t.dim).text_right()),
         ),
       );
   }

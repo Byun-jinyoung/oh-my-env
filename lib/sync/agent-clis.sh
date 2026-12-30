@@ -876,8 +876,8 @@ $rc_line" || { log_and_print "    [FAIL] shell block merge: $rc_file"; ERRORS=$(
   sync_gjc_hooks
   sync_omo_settings
   sync_omo_herdr_extension
-  sync_user_agent_rules
   sync_herdr_skill
+  sync_user_agent_rules
   sync_herdr_app
   retract_gjc_graft_mcp
   sync_graft_hooks
@@ -965,8 +965,8 @@ sync_agent_cli_install() {
   sync_gjc_hooks
   sync_omo_settings
   sync_omo_herdr_extension
-  sync_user_agent_rules
   sync_herdr_skill
+  sync_user_agent_rules
   sync_herdr_app
   retract_gjc_graft_mcp
   sync_graft_hooks

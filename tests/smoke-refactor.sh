@@ -2492,7 +2492,7 @@ grep -q '\[MISS\] OMO herdr agent-state extension' "$t34/doctor-ext.out" \
   || fail "[34] doctor did not detect missing OMO herdr extension"
 cp -a "$h34" "$t34/snapshot"
 run34
-diff -ru "$t34/snapshot" "$h34" >/dev/null \
+diff -ru "$t34/snapshot" "$h34" \
   || fail "[34] a second local config sync was not idempotent"
 grep -q 'https://herdr.dev/install.sh' "$ROOT/lib/sync/agent-clis.sh" \
   || fail "[34] Herdr installer is not wired"
@@ -3188,6 +3188,9 @@ cmp -s "$t39/keep-skill.orig" "$h39sl/.claude/skills/graphify/SKILL.md" \
   || fail "[39:sig-symlink] staging TMPDIR not cleaned up after SIGTERM"
 
 echo "[40] globally linked research-ppt finds the vault by content, not by its install path"
+if [ ! -d "$ROOT/skills/research-ppt" ]; then  # a link into the vault, which CI does not have
+  echo "  SKIP [40]: skills/research-ppt does not resolve here"
+else
 # sync links ~/.claude/skills/research-ppt to this checkout, whose parent is not a
 # vault; deriving the vault from the install path silently lost SecondBrain/ppt/*.
 t40="$TMP/t40"; h40="$t40/home"; v40="$h40/PROject/vault"; e40="$t40/empty"
@@ -3249,6 +3252,7 @@ for rt in .claude .agents; do
 done
 [ "$(readlink "$s40/.codex/skills/paper-analyzer")" = "$ROOT/skills/paper-analyzer/codex" ] \
   || fail "[40] paper-analyzer per-runtime variant lost: $(readlink "$s40/.codex/skills/paper-analyzer")"
+fi
 
 
 echo "[41] cua-driver MCP is wired into agy/claude/codex only where allowed, idempotently, and never over foreign config"
