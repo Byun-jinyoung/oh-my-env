@@ -143,14 +143,28 @@ function pickWindow(a, b) {
   return a.resets >= b.resets ? a : b;
 }
 
+const configHomeOf = (userHome) =>
+  process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME) ? process.env.XDG_CONFIG_HOME : join(userHome, ".config");
+
+const NICK_KEY = /^((claude|codex):[a-z0-9][a-z0-9_-]{0,63}|agy:(gemini|3p))$/;
+
+// Display-only names from <config>/herdr-usage/nicknames.json. A missing, broken, unreadable or symlinked
+// file yields {} so the mod draws default names; control characters never reach the UI.
+export function readNicknames(configHome) {
+  const doc = readJson(join(configHome, "herdr-usage", "nicknames.json"));
+  const out = {};
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return out;
+  for (const [key, value] of Object.entries(doc)) {
+    if (!NICK_KEY.test(key) || typeof value !== "string") continue;
+    const name = [...value.normalize("NFC").replace(/[\p{Cc}\p{Cf}]/gu, "").trim()].slice(0, 32).join("");
+    if (name) out[key] = name;
+  }
+  return out;
+}
+
 export function discoverAccounts({
   userHome = homedir(),
-  omsConfigDir = join(
-    process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME)
-      ? process.env.XDG_CONFIG_HOME
-      : join(userHome, ".config"),
-    "oh-my-setting",
-  ),
+  omsConfigDir = join(configHomeOf(userHome), "oh-my-setting"),
 } = {}) {
   const shared = readJson(join(omsConfigDir, "provider-accounts.json"));
   const claudeOnly = readJson(join(omsConfigDir, "provider-accounts.claude.json"));
@@ -519,6 +533,7 @@ function sameQuota(stored, reading) {
 export function collectQuotas({
   userHome = homedir(),
   omsConfigDir,
+  configHome = configHomeOf(userHome),
   stateDir = join(userHome, ".local/state/herdr-usage"),
   now = Date.now(),
   agyCacheMs = AGY_CACHE_MS,
@@ -554,7 +569,7 @@ export function collectQuotas({
     return decorateSeat(seat, reading, now);
   });
 
-  return { ok: true, at: now, seats };
+  return { ok: true, at: now, seats, nicknames: readNicknames(configHome) };
 }
 
 export function buildAccountLaunchEnv({

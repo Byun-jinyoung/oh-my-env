@@ -3,6 +3,7 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -10,11 +11,15 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import xmsg_spaces
+from xmsg_store import merge_limits
 from mailbox_io import discover_box, exchange, format_handoff_text, mailbox
 
 CLI = Path(__file__).with_name("herdr-xmsg")
@@ -301,6 +306,198 @@ time.sleep(60)
             self.assertEqual(send.call_args.args[0],
                              ["hc", "send", "--if", "idle", "example/t5", f"xmsg {self.root.name} {mid}"])
 
+    def _wake_project(self, names=("peer",)):
+        project = runpy.run_path(str(CLI))["Project"](self.root)
+        pol = {"wake_enabled": True, "wake_cooldown_s": 0}
+        project.state = {"room": "demo", "woken": [], "policy": pol}
+        project.routes = project.state["routes"] = {name: {"host": "example", "terminal": f"t-{name}"} for name in names}
+        project.history = lambda: None  # no room log behind this fake project
+        sent, probed = [], []
+
+        def wake(*probes, mids=("m1",), failure=None, during=None, clock_fn=time.time,
+                 output=b'{"started": true, "turn": 2}'):
+            replies = list(probes)
+
+            def fake_invoke(command, **kwargs):
+                saved = json.loads(project.path.read_text())
+                sent.append((command, {key: entry["state"] for key, entry in saved["wake_state"].items()}))
+                if during:
+                    during(saved)
+                    project.path.write_text(json.dumps(saved))
+                if failure:
+                    raise failure
+                return output
+
+            def look(address):
+                probed.append(address)
+                return replies.pop(0) if replies else self._probe()
+
+            with patch.dict(project._maybe_wake.__globals__, {"invoke": fake_invoke}):
+                due = project._maybe_wake({name: list(mids) for name in names}, pol)
+                project.deliver_wakes(due, probe_fn=look, sleep_fn=lambda seconds: None, clock_fn=clock_fn)
+
+        def entry(mid="m1", name="peer"):
+            got = project.state["wake_state"].get(f"{name}:{mid}")
+            return got and (got["state"], got["attempts"], got["reason"])
+
+        wake.probed = probed
+        return project, wake, entry, sent
+
+    @staticmethod
+    def _probe(status="idle", turn=1, state="live", front="claude"):
+        return {"state": state, "status": {"state": status}, "turn": turn,
+                "foreground": {"pid": 1, "name": front, "argv": [front], "cwd": "/w"}}
+
+    def test_a_target_behind_another_program_is_not_typed_at(self):
+        project, wake, entry, sent = self._wake_project()
+        behind = self._probe(front="oms")
+        wake(behind, behind)
+        self.assertEqual((sent, entry()), ([], ("not_sent", 1, "mux_target")))
+
+    def test_a_pointer_that_started_no_turn_is_never_retried(self):
+        project, wake, entry, sent = self._wake_project()
+        wake(output=b'{"started": false, "turn": 1}')
+        self.assertEqual((len(sent), entry()), (1, ("misrouted", 1, "misrouted")))
+        self.assertNotIn("peer:m1", project.state["woken"])
+        project.state["wake_state"]["peer:m1"]["last_ts"] -= 100000
+        wake()
+        self.assertEqual((len(sent), entry()), (1, ("misrouted", 1, "misrouted")))
+
+    def test_what_a_misrouted_pointer_covered_is_not_typed_either(self):
+        project, wake, entry, sent = self._wake_project()
+        wake(mids=("m1", "m2"), output=b"")
+        wake(mids=())
+        self.assertEqual((len(sent), entry("m1")[0], entry("m2")[0]), (1, "misrouted", "misrouted"))
+
+    def test_k8_resting_session_gets_one_pointer_claimed_before_the_send(self):
+        for status, head in (("idle", ["hc", "send", "--json", "--if", "idle"]), ("done", ["hc", "send", "--json"])):
+            with self.subTest(status=status):
+                project, wake, entry, sent = self._wake_project()
+                wake(self._probe(status), self._probe(status))
+                self.assertEqual(sent, [(head + ["example/t-peer", f"xmsg {self.root.name} m1"], {"peer:m1": "inflight"})])
+                self.assertEqual(entry(), ("sent", 1, ""))
+                self.assertEqual(project.state["woken"], ["peer:m1"])
+
+    def test_k8_busy_or_blocked_keeps_the_message_for_a_later_try(self):
+        project, wake, entry, sent = self._wake_project()
+        wake(self._probe("done"), self._probe("working"))
+        self.assertEqual((entry(), sent, project.state["woken"]), (("not_sent", 1, "busy"), [], []))
+        wake(mids=())  # still inside the 5 minute step: no probe
+        project.state["wake_state"]["peer:m1"]["last_ts"] -= 301
+        wake(self._probe("blocked"), self._probe("blocked"), mids=())
+        self.assertEqual(entry(), ("not_sent", 2, "blocked_or_gone"))
+        project.state["wake_state"]["peer:m1"]["last_ts"] -= 901
+        wake(self._probe(), self._probe(), mids=())
+        self.assertEqual((entry(), len(sent), project.state["woken"]), (("sent", 3, ""), 1, ["peer:m1"]))
+
+    def test_k8_three_non_sends_end_the_retries(self):
+        project, wake, entry, sent = self._wake_project()
+        for _ in range(3):
+            wake(self._probe("working"), self._probe("working"))
+            project.state["wake_state"]["peer:m1"]["last_ts"] -= 901
+        wake(mids=())
+        self.assertEqual((entry(), sent), (("not_sent", 3, "busy"), []))
+
+    def test_k8_a_timeout_is_unknown_and_never_resent(self):
+        project, wake, entry, sent = self._wake_project()
+        wake(self._probe(), self._probe(), failure=TimeoutError("hc timed out"))
+        self.assertEqual((entry(), project.state["woken"]), (("unknown", 1, "timeout"), []))
+        project.state["wake_state"]["peer:m1"]["last_ts"] -= 3600
+        wake()
+        self.assertEqual(len(sent), 1)
+
+    def test_k8_a_status_mismatch_exit_is_not_sent(self):
+        project, wake, entry, _sent = self._wake_project()
+        wake(self._probe(), self._probe(), failure=subprocess.CalledProcessError(10, "hc"))
+        self.assertEqual((entry(), project.state["woken"]), (("not_sent", 1, "busy"), []))
+
+    def test_k8_a_received_message_and_a_denied_host_are_left_alone(self):
+        project, wake, entry, sent = self._wake_project()
+        project.state["view"] = {"messages": {"m1": {"pending_for": []}}}
+        wake()
+        self.assertEqual((entry(), sent), (None, []))
+        project.routes["peer"]["host"] = "lcdd-master"
+        project.state["limits"] = {"denied_hosts": ["lcdd-master"]}
+        wake(mids=("m2",))
+        self.assertEqual((entry("m2"), sent), (("pending", 0, ""), []))
+
+    def test_k8_relay_tasks_are_left_to_the_bridge(self):
+        project, wake, entry, sent = self._wake_project()
+        project.state["view"] = {"messages": {"m1": {"pending_for": ["peer"], "text": "Relay task t0af\nrepo: a/b"}}}
+        wake()
+        self.assertEqual((entry(), sent), (None, []))
+
+    def test_k8_a_later_target_is_judged_when_its_turn_comes(self):
+        def received(state):
+            state["view"] = {"messages": {"m1": {"pending_for": ["peer"]}}}
+
+        def disabled(state):
+            state["policy"]["wake_enabled"] = False
+
+        def removed(state):
+            del state["routes"]["zed"]
+
+        for change in (received, disabled, removed):
+            with self.subTest(change=change.__name__):
+                project, wake, _entry, sent = self._wake_project(("peer", "zed"))
+                wake(during=change)
+                self.assertEqual((len(sent), set(wake.probed)), (1, {"example/t-peer"}))
+
+    def test_k8_the_outcome_keeps_later_arrivals_and_survives_a_removed_route(self):
+        def arrives(state):
+            state["wake_state"]["peer:m9"] = dict(state["wake_state"]["peer:m1"], state="pending", attempts=0)
+
+        def removed(state):
+            del state["routes"]["peer"]
+
+        project, wake, entry, _sent = self._wake_project()
+        wake(mids=("m0", "m1"), during=arrives)
+        self.assertEqual((entry("m0"), entry("m1")[0], entry("m9")[0]), (None, "sent", "pending"))
+        project, wake, entry, _sent = self._wake_project()
+        wake(during=removed)
+        self.assertEqual(json.loads(project.path.read_text())["wake_state"]["peer:m1"]["state"], "sent")
+
+    def test_k8_the_outcome_is_stamped_when_the_send_returns(self):
+        project, wake, _entry, _sent = self._wake_project()
+        start = time.time()
+        elapsed = [0]
+        wake(during=lambda state: elapsed.__setitem__(0, 70), clock_fn=lambda: start + elapsed[0])
+        self.assertEqual((project.state["wake_state"]["peer:m1"]["last_ts"], project.routes["peer"]["last_wake_ts"]),
+                         (start + 70, start + 70))
+
+    def test_k8_watch_looks_and_types_only_after_the_project_lock_is_released(self):
+        self.cli("init-project", "--expect", "w1")
+        ns = runpy.run_path(str(CLI))
+        folder = self.root / "alpha"
+        path = ns["Project"](folder).path
+        state = json.loads(path.read_text())
+        state.update(routes={"w1": {"host": "example", "terminal": "t5"}}, policy={"wake_enabled": True},
+                     wake_state={"w1:m1": {"state": "pending", "attempts": 0, "last_ts": 0, "base_turn": None, "reason": ""}})
+        path.write_text(json.dumps(state))
+        free = []
+
+        def fake_sync(project, *, allow_wake):
+            project.wake_jobs = ["w1"]
+            return {}
+
+        def fake_invoke(command, **kwargs):
+            if command[0] != "hc":
+                return real_invoke(command, **kwargs)
+            fd = os.open(folder / "lock", os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises while the watcher still holds it
+                free.append(command[1])
+            finally:
+                os.close(fd)
+            return json.dumps(self._probe())
+
+        real_invoke = ns["run_watch"].__globals__["invoke"]
+        args = SimpleNamespace(repo=None, project="alpha", root=self.root, once=True)
+        with patch.object(ns["Project"], "sync_all", fake_sync), \
+                patch.dict(ns["run_watch"].__globals__, {"invoke": fake_invoke}):
+            ns["run_watch"](args)
+        self.assertEqual(free, ["get", "get", "send"])
+
     def test_reject_links_and_public_mailbox(self):
         folder = self.root / "queue"
         folder.mkdir(mode=0o755)
@@ -483,14 +680,21 @@ time.sleep(60)
         project.state["routes"]["remote1"] = {"host": "lcdd-server", "box": "xmsg-" + "b" * 32, "terminal": "t9"}
         project.state["routes"]["remote2"] = {"host": "lcdd-local", "box": "xmsg-" + "c" * 32, "terminal": "t4"}
         project.state["policy"] = {"auto_sync": True, "sync_interval_s": 5, "wake_enabled": True, "wake_cooldown_s": 60}
-        mock_invoke = unittest.mock.Mock()
-        with patch.dict(project._maybe_wake.__globals__, {"invoke": mock_invoke}):
+        mock_invoke = unittest.mock.Mock(return_value=b'{"started": true, "turn": 2}')
+        look = self._probe()
+
+        def wake(delivered, pol):
+            project.state["policy"] = pol
+            project.deliver_wakes(project._maybe_wake(delivered, pol), probe_fn=lambda address: look,
+                                  sleep_fn=lambda seconds: None)
+        with patch.dict(project._maybe_wake.__globals__, {"invoke": mock_invoke}), \
+                patch.object(project, "history"):  # the wake recheck only; history() is tested for real below
             # P1 regression: broadcast msg-1 to 2 peers wakes BOTH without peer-1 starving peer-2.
-            project._maybe_wake({"remote1": ["msg-1"], "remote2": ["msg-1"]}, project.policy())
+            wake({"remote1": ["msg-1"], "remote2": ["msg-1"]}, project.policy())
             self.assertEqual(mock_invoke.call_count, 2)
             self.assertEqual([c.args[0] for c in mock_invoke.call_args_list], [
-                ["hc", "send", "--if", "idle", "lcdd-server/t9", "xmsg p-act msg-1"],
-                ["hc", "send", "--if", "idle", "lcdd-local/t4", "xmsg p-act msg-1"],
+                ["hc", "send", "--json", "--if", "idle", "lcdd-server/t9", "xmsg p-act msg-1"],
+                ["hc", "send", "--json", "--if", "idle", "lcdd-local/t4", "xmsg p-act msg-1"],
             ])
             saved = json.loads((r_active / ".xmsg/project.json").read_text())
             self.assertIn("remote1:msg-1", saved["woken"])
@@ -498,23 +702,23 @@ time.sleep(60)
             self.assertIn("last_wake_ts", saved["routes"]["remote1"])
             self.assertIn("last_wake_ts", saved["routes"]["remote2"])
             # Repeating same msg-1 suppresses both; new msg-2 within cooldown is suppressed.
-            project._maybe_wake({"remote1": ["msg-1", "msg-2"], "remote2": ["msg-1"]}, project.policy())
+            wake({"remote1": ["msg-1", "msg-2"], "remote2": ["msg-1"]}, project.policy())
             self.assertEqual(mock_invoke.call_count, 2)
             # After cooldown expires on remote1 only, remote1 wakes for msg-2 while remote2 stays quiet.
             project.routes["remote1"]["last_wake_ts"] -= 61
-            project._maybe_wake({"remote1": ["msg-2"], "remote2": ["msg-2"]}, project.policy())
+            wake({"remote1": ["msg-2"], "remote2": ["msg-2"]}, project.policy())
             self.assertEqual(mock_invoke.call_count, 3)
             self.assertEqual(mock_invoke.call_args.args[0],
-                             ["hc", "send", "--if", "idle", "lcdd-server/t9", "xmsg p-act msg-2"])
+                             ["hc", "send", "--json", "--if", "idle", "lcdd-server/t9", "xmsg p-act msg-2"])
             # Legacy bare mid compatibility: existing bare mid in woken is still respected.
             project.state["woken"].append("legacy-mid")
             project.routes["remote1"]["last_wake_ts"] -= 61
-            project._maybe_wake({"remote1": ["legacy-mid"]}, project.policy())
+            wake({"remote1": ["legacy-mid"]}, project.policy())
             self.assertEqual(mock_invoke.call_count, 3)
             # Bounded woken list: stays <= MAX_WOKEN (512).
             project.state["woken"] = [f"remote1:old-{i}" for i in range(600)]
             project.routes["remote1"]["last_wake_ts"] -= 61
-            project._maybe_wake({"remote1": ["msg-bound"]}, project.policy())
+            wake({"remote1": ["msg-bound"]}, project.policy())
             self.assertEqual(len(project.state["woken"]), ns["MAX_WOKEN"])
             self.assertEqual(project.state["woken"][-1], "remote1:msg-bound")
 
@@ -1066,9 +1270,9 @@ time.sleep(60)
         self.assertGreater(local["xmsg_bytes"], 0)
         self.assertIsInstance(local["viewer_procs"], list)
         self.assertEqual(rep["mem"]["remotes"], [])
-        self.assertIn("lcdd-master", rep["mem"]["skipped_hosts"])
+        self.assertEqual(rep["mem"]["skipped_hosts"], [])
 
-        # Remote mem probe via mock invoke_fn: probes 3 Linux hosts in parallel and NEVER touches lcdd-master.
+        # Remote mem probe via mock invoke_fn: probes the 4 Linux hosts; a host the project denies is never touched.
         probed = []
         def fake_invoke(cmd, limit=None):
             if cmd[:2] == ["hc", "exec"]:
@@ -1085,7 +1289,15 @@ time.sleep(60)
         finally:
             if old_home is not None:
                 os.environ["HOME"] = old_home
-        self.assertNotIn("lcdd-master", probed)
+        self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local", "lcdd-master", "lcdd-server"])
+        self.run_cli("--repo", str(repo), "config", "--deny-host", "lcdd-master", home=home)
+        probed.clear()
+        os.environ["HOME"] = str(home)
+        try:
+            run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
         self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local", "lcdd-server"])
         by_host = {r["host"]: r for r in rep2["mem"]["remotes"]}
         self.assertTrue(all(by_host[h]["reachable"] for h in ("lcdd-local", "lcdd-ai-master", "lcdd-server")))
@@ -1116,14 +1328,14 @@ time.sleep(60)
 
         self.assertEqual(merge_limits(None), {
             "max_total_members": 8, "default_host_cap": 2, "strict_hosts": False,
-            "denied_hosts": ["lcdd-master"],
+            "denied_hosts": [],
             "hosts": {"local": {"max_members": 4, "allow_write": True, "enabled": True}},
         })
         merged = merge_limits({"default_host_cap": 3, "hosts": {"gpu": {"allow_write": False}}})
         self.assertEqual(merged["hosts"]["gpu"], {"max_members": 3, "allow_write": False, "enabled": True})
         self.assertEqual(merged["hosts"]["local"]["max_members"], 4)
         merged["denied_hosts"].append("x")
-        self.assertEqual(DEFAULT_LIMITS["denied_hosts"], ["lcdd-master"])
+        self.assertEqual(DEFAULT_LIMITS["denied_hosts"], [])
         for bad in ([], {"denied_host": []}, {"max_total_members": 0}, {"max_total_members": True},
                     {"strict_hosts": "off"}, {"denied_hosts": "lcdd-master"},
                     {"hosts": {"gpu": {"max_members": -1}}}, {"hosts": {"gpu": {"enabled": 0}}},
@@ -1151,7 +1363,7 @@ time.sleep(60)
         slots = {row["host"]: row for row in board["slots"]}
         self.assertEqual(slots["local"], {"host": "local", "used": 2, "max": 4, "allow_write": True,
                                           "enabled": True, "denied": False, "over_cap": False})
-        self.assertEqual((slots["lcdd-master"]["used"], slots["lcdd-master"]["denied"]), (0, True))
+        self.assertNotIn("lcdd-master", slots)
 
     def test_s32_register_fail_closed_config_and_unregister(self):
         env, _log = self._stage3_env()
@@ -1160,6 +1372,7 @@ time.sleep(60)
             return self.cli("register", name, "--host", host, *extra, env=env, **kw)
 
         self.cli("init-project", "--expect", "a", "b")
+        self.cli("config", "--deny-host", "lcdd-master")
         reg("x", "lcdd-master", error="denied")
         reg("a", "gpu", "--terminal", "t1")
         reg("b", "gpu", "--terminal", "t2")
@@ -1348,7 +1561,7 @@ time.sleep(60)
 
         write(routes={"a": route("lcdd-master"), "b": route("ro-host"), "c": route("local"),
                       "d": route("local"), "e": route("ro-host", "readonly")},
-              limits={"max_total_members": 4,
+              limits={"max_total_members": 4, "denied_hosts": ["lcdd-master"],
                       "hosts": {"local": {"max_members": 1}, "ro-host": {"allow_write": False}}})
         issues = "\n".join(doctor())
         for expected in ("member a: host lcdd-master is denied",
@@ -1383,7 +1596,7 @@ time.sleep(60)
         boards = {slug: self.run_cli("--repo", str(repo), "board", home=home) for slug, repo in repos.items()}
         self.assertEqual(boards["one"]["limits"]["hosts"]["local"]["max_members"], 1)
         self.assertEqual(boards["two"]["limits"]["hosts"]["local"]["max_members"], 4)
-        self.assertEqual(boards["two"]["limits"]["denied_hosts"], ["lcdd-master"])
+        self.assertEqual(boards["two"]["limits"]["denied_hosts"], [])
         self.assertNotIn("limits", json.loads((repos["two"] / ".xmsg/project.json").read_text()))
 
     def test_s32_host_flipped_to_readonly_blocks_existing_worker_writes(self):
@@ -1418,7 +1631,7 @@ time.sleep(60)
         args = SimpleNamespace(repo=None, project="alpha", root=self.root, local_only=False, mem=True)
         with patch.dict(os.environ, {"HOME": str(self.root.resolve()), "HERDR_XMSG_MEM_HOSTS": ""}):
             report, _code = run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
-        self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local"])
+        self.assertEqual(sorted(probed), ["lcdd-ai-master", "lcdd-local", "lcdd-master"])
         self.assertIn("lcdd-server", report["mem"]["skipped_hosts"])
 
     def test_s32_invalid_persisted_role_or_account_fails_closed(self):
@@ -1497,6 +1710,347 @@ time.sleep(60)
             report, _code = run_doctor(args, invoke_fn=fake_invoke, deadline=time.monotonic() + 10)
         self.assertEqual(probed, [])
         self.assertIn("alpha", report["mem"]["error"])
+
+    def _space_env(self, terminals):
+        """A fake `hc` over a JSON world: ls (no labels), get (labels), exec (run here with HOME per host)."""
+        bin_dir = (self.root / "space-bin").resolve()
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "world.json").write_text(json.dumps(terminals))
+        fake = bin_dir / "hc"
+        fake.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+here = Path(sys.argv[0]).parent
+world = json.loads((here / "world.json").read_text())
+a = sys.argv[1:]
+with (here / "hc.log").open("a") as log:
+    log.write(json.dumps(a[:4]) + "\\n")
+if a[0] == "get" and (here / ("noget-" + a[1].replace("/", "-"))).exists():
+    sys.exit(1)
+if a[:2] == ["ls", "--json"]:
+    print(json.dumps([{k: v for k, v in t.items() if k != "labels"} for t in world]))
+elif a[0] == "get":
+    t = next(t for t in world if t["address"] == a[1])
+    if t.get("labels") is None:
+        sys.exit(1)
+    print(json.dumps(t))
+elif a[0] == "exec":
+    host = a[a.index("--on") + 1]
+    if (here / ("down-" + host)).exists():
+        sys.exit(1)
+    cmd = a[a.index("--") + 1:]
+    os.execvpe(sys.executable, [sys.executable, *cmd[1:]], dict(os.environ, HOME=str(here.parent / ("home-" + host))))
+else:
+    sys.exit(9)
+""")
+        fake.chmod(0o700)
+        return dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}"), bin_dir
+
+    def test_space_discovery_uses_the_own_label_then_live_parents(self):
+        sp1, sp2 = "sp" + "1" * 32, "sp" + "2" * 32
+
+        def term(address, space=None, parent=None, where="Proj / 1", **extra):
+            labels = {"herdr.space": space, "where": where} if space else {}
+            return {"address": address, "state": "live", "parent": parent, "where": where, "cwd": "/home/u/PROject/x",
+                    "labels": labels, **extra}
+
+        env, _ = self._space_env([
+            term("gpu/t1", sp1), term("gpu/t2", parent="t1"), term("gpu/t3", sp2, "t1"),
+            term("gpu/t4", parent="t3"), term("gpu/t5", parent="t99"), term("gpu/t6", parent="t7"),
+            term("gpu/t7", parent="t6"), term("gpu/t8", labels=None), term("gpu/t9"),
+            term("t1", sp1, where="Proj / 2"), {"address": "gpu/t10", "state": "finished"},
+        ])
+        out = self.cli("space-discover", env=env)
+        rows = {(r["host"], r["space"]): r for r in out["spaces"]}
+        self.assertEqual(sorted(rows), [("gpu", sp1), ("gpu", sp2), ("local", sp1)])  # same name, never merged
+        self.assertEqual((rows["gpu", sp1]["terminals"], rows["gpu", sp1]["inherited"]), (2, 1))
+        self.assertEqual((rows["gpu", sp2]["terminals"], rows["gpu", sp2]["inherited"]), (2, 1))  # own label wins
+        self.assertEqual(rows["gpu", sp1]["roots"], [{"address": "gpu/t1", "agent": None, "repo_hint": "~/PROject/x"}])
+        self.assertEqual({u["address"]: u["reason"] for u in out["unresolved"]}, {
+            "gpu/t5": "parent_not_live", "gpu/t6": "cycle", "gpu/t7": "cycle", "gpu/t8": "get_failed", "gpu/t9": "no_label"})
+        self.assertEqual([r["host"] for r in self.cli("space-discover", "--host", "local", env=env)["spaces"]], ["local"])
+        self.assertEqual(self.cli("space-discover", "--name", "nothing", env=env)["spaces"], [])
+
+    def test_space_bind_is_explicit_exclusive_and_leaves_the_board_alone(self):
+        space, other = "sp" + "a" * 32, "sp" + "b" * 32
+        env, _ = self._space_env([{"address": "gpu/t1", "state": "live", "parent": None, "where": "Proj / 1",
+                                   "labels": {"herdr.space": space}},
+                                  {"address": "gpu/t2", "state": "live", "parent": None, "where": "Q / 1",
+                                   "labels": {"herdr.space": other}}])
+        self.cli("init-project", "--expect", "w1")
+        self.cli("register", "w1", "--host", "gpu", "--terminal", "t1", env=env)
+        before = self.cli("board")
+        bind = ("space-bind", "--host", "gpu", "--space", space, "--repo", "~/repo", "--mac-repo", "~/clone")
+        row = self.cli(*bind, env=env)
+        self.assertEqual(row, {"host": "gpu", "space": space, "label": "Proj", "repo": "~/repo", "mac_repo": "~/clone"})
+        self.assertEqual(self.cli(*bind, env=env), row)
+        self.assertEqual(self.cli("space-bind", "--host", "gpu", "--space", space, env=env), row)
+        self.assertEqual(self.cli("board"), before)
+        self.assertEqual(json.loads((self.root / "alpha/project.json").read_text())["v"], 2)
+        self.cli("space-bind", "--host", "gpu", "--space", space, "--repo", "~/elsewhere", env=env, error="binding conflict")
+        for bad, message in ((("--space", "Proj"), "invalid space id"), (("--space", "sp" + "c" * 32), "no live terminal"),
+                             (("--space", other, "--repo", "~/a/../b"), "contain no '..'"),
+                             (("--space", other, "--repo", "relative"), "must start with")):
+            self.cli("space-bind", "--host", "gpu", *bad, env=env, error=message)
+        row = next(r for r in self.cli("space-discover", env=env)["spaces"] if r["space"] == space)
+        self.assertEqual((row["project"], row["registered"]), ("alpha", ["w1"]))
+
+        self.project = "beta"
+        self.cli("init-project", "--expect", "w1")
+        self.cli("space-bind", "--host", "gpu", "--space", space, env=env, error="already bound to project alpha")
+        self.cli("config", "--deny-host", "gpu")
+        self.cli("space-bind", "--host", "gpu", "--space", other, env=env, error="denied")
+        self.cli("config", "--allow-host", "gpu")
+        (self.root / "alpha/project.json").write_text("{not json")
+        self.cli("space-bind", "--host", "gpu", "--space", other, env=env, error="unreadable project(s)")
+        self.assertEqual(self.cli("space-discover", env=env)["unreadable_projects"], ["(project list)"])
+        self.cli("space-unbind", "--host", "gpu", "--space", other, error="unknown binding")
+
+    def test_space_unbind_keeps_members_and_archived_projects_are_frozen(self):
+        space = "sp" + "a" * 32
+        env, _ = self._space_env([{"address": "gpu/t1", "state": "live", "parent": None, "where": "Proj / 1",
+                                   "labels": {"herdr.space": space}}])
+        self.cli("init-project", "--expect", "w1")
+        self.cli("register", "w1", "--host", "gpu", "--terminal", "t1", env=env)
+        self.cli("space-bind", "--host", "gpu", "--space", space, env=env)
+        self.cli("space-unbind", "--host", "gpu", "--space", space)
+        self.assertEqual(self.cli("status")["members"], ["w1"])
+        self.cli("archive")
+        self.cli("space-bind", "--host", "gpu", "--space", space, env=env, error="archived")
+
+
+    def test_sync_plan_compares_committed_work_and_changes_nothing(self):
+        base = self.root.resolve()
+        env, bin_dir = self._space_env([])
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t",
+                       GIT_COMMITTER_EMAIL="t@e", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+
+        def git(repo, *args):
+            return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True,
+                                  env=git_env).stdout.strip()
+
+        def commit(repo, name, data, message="c"):
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", message)
+
+        def pair(name, url="https://user:token-secret@example.org/o/r.git"):
+            server = base / "home-gpu" / name
+            server.mkdir(parents=True)
+            git(server, "init", "-qb", "main")
+            commit(server, "a.txt", b"a")
+            mac = base / f"mac-{name}"
+            subprocess.run(["git", "clone", "-q", server, mac], check=True, env=git_env)
+            git(server, "remote", "add", "origin", url)
+            git(mac, "remote", "set-url", "origin", "git@example.org:o/r")
+            return server, mac
+
+        names = ("same", "server", "mac", "diverged", "unknown", "dirty", "detached", "origin", "samples")
+        repos = {name: pair(name, *(["https://example.org/other/r"] if name == "origin" else [])) for name in names}
+        commit(repos["server"][0], "tests/fixtures/toy.txt", b"toy")
+        commit(repos["mac"][1], "b.txt", b"b")
+        commit(repos["diverged"][0], "s.txt", b"s")
+        commit(repos["diverged"][1], "m.txt", b"m")
+        git(repos["diverged"][1], "fetch", "-q", repos["diverged"][0])
+        commit(repos["unknown"][0], "s.txt", b"s")
+        commit(repos["unknown"][1], "m.txt", b"m")
+        commit(repos["dirty"][0], "b.txt", b"b")
+        (repos["dirty"][1] / "a.txt").write_text("edited")
+        git(repos["detached"][1], "checkout", "-q", "--detach")
+        commit(repos["origin"][0], "b.txt", b"b")
+        big = repos["samples"][0]
+        (big / "samples").mkdir()
+        (big / "samples/link").symlink_to("../a.txt")
+        (big / "samples/big.bin").write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+        commit(big, "samples/pointer", b"version https://git-lfs.github.com/spec/v1\n")
+
+        self.cli("init-project", "--expect", "w1")
+        rows = [{"host": "gpu", "space": "sp" + f"{i:032x}", "label": name, "repo": f"~/{name}",
+                 "mac_repo": str(repos[name][1])} for i, name in enumerate(names)]
+        rows.append(dict(rows[0], space="sp" + "f" * 32, label="unbound", mac_repo=None))
+        self._edit_state(lambda st: st.update(spaces=rows))
+
+        def snapshot():
+            return [(git(r, "rev-parse", "HEAD"), git(r, "status", "--porcelain"), (r / ".git/index").read_bytes(),
+                     (r / ".git/FETCH_HEAD").exists()) for two in repos.values() for r in two]
+
+        before = snapshot()
+        out = self.cli("sync-plan", "--manifest", env=env)
+        self.assertNotIn("token-secret", json.dumps(out))
+        self.assertNotIn("example.org", json.dumps(out))
+        got = {e["label"]: e for e in out["spaces"]}
+        self.assertEqual({k: v["state"] for k, v in got.items()}, {
+            "same": "same", "server": "server_ahead", "mac": "mac_ahead", "diverged": "diverged", "unknown": "unknown",
+            "dirty": "server_ahead", "detached": "same", "origin": "server_ahead", "samples": "server_ahead",
+            "unbound": "unbound_repo"})
+        self.assertEqual([k for k, v in got.items() if v["eligible"]], ["server", "mac"])
+        self.assertEqual(got["dirty"]["reasons"], ["mac_dirty"])
+        self.assertIn("branch_mismatch", got["detached"]["reasons"])
+        self.assertEqual(got["origin"]["reasons"], ["other_origin"])
+        self.assertEqual(got["samples"]["reasons"], ["sample_file_too_big", "sample_lfs_pointer", "sample_symlink"])
+        self.assertEqual(got["server"]["samples"]["manifest"], [
+            {"path": "tests/fixtures/toy.txt", "bytes": 3, "sha256": hashlib.sha256(b"toy").hexdigest()}])
+        self.assertEqual(snapshot(), before)
+
+        for i in range(5):
+            commit(repos["samples"][0], f"samples/part{i}", bytes([i]) * (2 * 1024 * 1024))
+        entry = next(e for e in self.cli("sync-plan", env=env)["spaces"] if e["label"] == "samples")
+        self.assertIn("sample_total_too_big", entry["reasons"])
+        self.assertNotIn("manifest", entry["samples"])
+
+        # An unreachable host fails the run but keeps the other answers; a denied host is never contacted.
+        self._edit_state(lambda st: st["spaces"][1].update(host="down"))
+        (bin_dir / "down-down").touch()
+        res = subprocess.run([CLI, "--root", self.root, "--project", self.project, "sync-plan"], env=env,
+                             capture_output=True, text=True, timeout=25)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        got = {e["label"]: e for e in json.loads(res.stdout)["spaces"]}
+        self.assertEqual((got["server"]["reasons"], got["mac"]["state"]), (["server:unreachable"], "mac_ahead"))
+        self.cli("config", "--deny-host", "down")
+        (bin_dir / "hc.log").write_text("")
+        out = self.cli("sync-plan", "--host", "down", env=env)
+        self.assertEqual((out["spaces"][0]["state"], (bin_dir / "hc.log").read_text()), ("blocked", ""))
+
+    def test_sync_status_keeps_messages_and_code_apart_and_local_only_contacts_no_remote(self):
+        space = "sp" + "a" * 32
+        env, bin_dir = self._space_env([{"address": "gpu/t1", "state": "live", "parent": None, "where": "Proj / 1",
+                                         "labels": {"herdr.space": space}}])
+        self.cli("init-project", "--expect", "w1")
+        self.cli("register", "w1", "--host", "gpu", "--terminal", "t1", env=env)
+        self.cli("space-bind", "--host", "gpu", "--space", space, env=env)
+        self.cli("send", "--to", "w1", "--message-id", "m1", "--text", "hi")
+        out = self.cli("sync-status", env=env)
+        self.assertEqual((out["messages"]["pending"], out["messages"]["members"][0]["pending_out"]), (1, 1))
+        row = out["spaces"][0]
+        self.assertEqual((row["live"], row["main_registered"], row["code"]["state"]), (True, True, "unbound_repo"))
+        self.assertNotIn("synced", json.dumps(out))
+        (bin_dir / "hc.log").write_text("")
+        row = self.cli("sync-status", "--local-only", env=env)["spaces"][0]
+        self.assertEqual((row["live"], row["code"]["state"]), (None, "skipped"))
+        self.assertEqual((bin_dir / "hc.log").read_text(), "")
+
+
+    def test_sync_status_never_contacts_a_blocked_host_and_marks_only_the_failed_one_unknown(self):
+        space, other = "sp" + "a" * 32, "sp" + "b" * 32
+
+        def term(address, sp):
+            return {"address": address, "state": "live", "parent": None, "where": "P / 1", "labels": {"herdr.space": sp}}
+
+        env, bin_dir = self._space_env([term("gpu/t1", space), term("cpu/t1", other)])
+        self.cli("init-project", "--expect", "w1")
+        for host, sp in (("gpu", space), ("cpu", other)):
+            self.cli("space-bind", "--host", host, "--space", sp, env=env)
+
+        def status(code=0):
+            (bin_dir / "hc.log").write_text("")
+            res = subprocess.run([CLI, "--root", self.root, "--project", self.project, "sync-status"], env=env,
+                                 capture_output=True, text=True, timeout=25)
+            self.assertEqual(res.returncode, code, res.stderr)
+            rows = {r["host"]: r for r in json.loads(res.stdout)["spaces"]}
+            return rows, (bin_dir / "hc.log").read_text()
+
+        (bin_dir / "noget-gpu-t1").touch()
+        rows, _ = status(1)
+        self.assertEqual((rows["gpu"]["live"], rows["gpu"]["main_registered"]), (None, None))
+        self.assertEqual((rows["cpu"]["live"], rows["cpu"]["main_registered"]), (True, False))
+        (bin_dir / "noget-gpu-t1").unlink()
+
+        for limits in ({"denied_hosts": ["gpu"]}, {"hosts": {"gpu": {"enabled": False}}},
+                       {"strict_hosts": True, "hosts": {"cpu": {}}}):
+            self._edit_state(lambda st: st.update(limits=limits))
+            rows, log = status()
+            self.assertEqual((rows["gpu"]["live"], rows["gpu"]["main_registered"], rows["gpu"]["code"]["state"]),
+                             (None, None, "blocked"), limits)
+            self.assertNotIn("gpu", log, limits)
+            self.assertTrue(rows["cpu"]["live"], limits)
+
+    def test_sync_plan_does_not_trust_moved_heads_or_odd_answers(self):
+        limits = merge_limits(None)
+        row = {"host": "gpu", "space": "sp" + "a" * 32, "label": "p", "repo": "~/r", "mac_repo": "~/r"}
+        good = {"head": "a" * 40, "branch": "main", "origin": "o", "dirty": 0, "untracked": 0}
+
+        def plan(*answers):
+            queue = list(answers)
+            return xmsg_spaces.sync_plan([row], limits, invoke_fn=lambda *a, **k: json.dumps(queue.pop(0)))
+
+        server = dict(good, head="b" * 40, ahead=True, behind=False, has_other=True,
+                      samples={"files": 0, "bytes": 0, "reasons": [], "manifest": []})
+        entries, failed = plan(good, server, dict(good, head="c" * 40))
+        self.assertEqual((entries[0]["state"], entries[0]["eligible"], entries[0]["reasons"], failed),
+                         ("unknown", False, ["mac_head_changed"], False))
+        entries, failed = plan(good, server, good)
+        self.assertEqual((entries[0]["state"], entries[0]["eligible"], failed), ("server_ahead", True, False))
+        for error in ("ls_tree_failed", "cat_file_failed"):
+            entries, failed = plan(good, dict(server, samples={"error": error}), good)
+            self.assertEqual((entries[0]["eligible"], entries[0]["reasons"], failed), (False, [f"server:{error}"], True))
+        for bad in ({}, [], {"head": 1}, dict(good, samples={"files": 0})):
+            entries, failed = plan(good, server, bad)
+            self.assertEqual((entries[0]["reasons"], failed), (["mac:bad_answer"], True), bad)
+        entries, _ = plan(good, server, dict(good, untracked=1))
+        self.assertEqual((entries[0]["eligible"], entries[0]["reasons"]), (False, ["mac_untracked"]))
+
+    def test_sync_helper_needs_the_repository_root_and_keeps_ports(self):
+        repo = self.root.resolve() / "r"
+        (repo / "sub").mkdir(parents=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@e", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+
+        def git(*args):
+            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
+
+        def helper(path):
+            res = subprocess.run([sys.executable, "-B", "-c", xmsg_spaces.SYNC_HELPER, str(path)], check=True,
+                                 capture_output=True, text=True, env=env)
+            return json.loads(res.stdout)
+
+        git("init", "-qb", "main")
+        git("commit", "-qm", "c", "--allow-empty")
+        self.assertEqual(helper(repo / "sub"), {"error": "not_repo_root"})
+        (repo / "new.txt").write_text("x")
+        self.assertEqual((helper(repo)["dirty"], helper(repo)["untracked"]), (0, 1))
+
+        def origin(url):
+            git("config", "remote.origin.url", url)
+            return helper(repo)["origin"]
+
+        same = {origin(u) for u in ("git@h.example:o/r.git", "git@h.example:/o/r.git", "ssh://git@h.example:22/o/r",
+                                    "https://u:secret@H.example:443/o/r.git")}
+        self.assertEqual(len(same), 1)
+        ports = {origin(f"ssh://git@h.example:{port}/o/r") for port in (2222, 3333)}
+        self.assertEqual(len(ports | same), 3)
+
+
+    def test_sync_plan_rejects_each_malformed_answer_for_its_row_only(self):
+        limits = merge_limits(None)
+        rows = [{"host": "gpu", "space": "sp" + c * 32, "label": c, "repo": f"~/{c}", "mac_repo": f"~/{c}"} for c in "ab"]
+        good = {"head": "a" * 40, "branch": "main", "origin": "o", "dirty": 0, "untracked": 0}
+        entry = {"path": "samples/x", "bytes": 1, "sha256": "c" * 64}
+        samples = {"files": 1, "bytes": 1, "reasons": [], "manifest": [entry]}
+        ahead = dict(good, head="b" * 40, has_other=True, ahead=True, behind=False, samples=samples)
+
+        def plan(server_a):
+            def invoke(command, **_):
+                broken = command[0] == "hc" and command[-2] == "~/a"
+                return json.dumps(server_a if broken else good)
+
+            entries, failed = xmsg_spaces.sync_plan(rows, limits, invoke_fn=invoke)
+            self.assertEqual((entries[1]["state"], failed), ("same", entries[0]["reasons"] == ["server:bad_answer"]))
+            return entries[0]
+
+        self.assertTrue(plan(ahead)["eligible"])
+        refused = dict(samples, files=2, bytes=9, reasons=["sample_file_too_big"])
+        self.assertEqual(plan(dict(ahead, samples=refused))["reasons"], ["sample_file_too_big"])
+        for bad in (dict(ahead, ahead="false"), dict(ahead, behind=0), dict(ahead, has_other=1), dict(ahead, head="b"),
+                    dict(ahead, dirty=False), dict(ahead, untracked=-1),
+                    {k: v for k, v in ahead.items() if k != "samples"}, dict(ahead, samples=None),
+                    *(dict(ahead, samples=dict(samples, **change)) for change in (
+                        {"manifest": [None]}, {"files": -1, "bytes": -1}, {"files": True}, {"files": 2}, {"bytes": 2},
+                        {"reasons": [1]}, {"manifest": [dict(entry, sha256="c")]}, {"manifest": [dict(entry, bytes=-1)]}))):
+            row = plan(bad)
+            self.assertEqual((row["eligible"], row["reasons"]), (False, ["server:bad_answer"]), bad)
+
 
 if __name__ == "__main__":
     unittest.main()

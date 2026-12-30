@@ -228,7 +228,7 @@ sync_herdr_skill() {
 # directories, so leave unchanged files alone and publish changed files by rename.
 install_herdr_files() {
   local src="$1" app="$2" bin="$HOME/.local/bin" name dst rel tmp
-  local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view herdr-xmsg-peer)
+  local -a commands=(agy-app-herdr herdr-tmux-osc herdr-view herdr-xmsg-peer herdr-peer)
   local -a dirs=("$HOME/.local" "$bin") files=()
   if command -v herdr-app >/dev/null 2>&1; then
     commands+=(herdr-agent-tree viewer-fetch viewer-pdf pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board herdr-usage)

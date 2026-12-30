@@ -2,6 +2,8 @@
 """Trusted Mac operator CLI. Each project has a separate OMS repository."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -16,7 +18,9 @@ import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mailbox_io import exchange, format_handoff_text, identifier, message_key, private, read, save
+from wake_probe import PROBE_GAP_S, RETRY_LADDER_S, SEND_TIMEOUT_S, evaluate_probe, send_pointer
 from xmsg_doctor import run_doctor
+import xmsg_spaces
 from xmsg_store import (
     ACCOUNT_RE,
     DEFAULT_POLICY,
@@ -79,6 +83,23 @@ def invoke(command, *, data=None, limit=None, env=None):
         return output
 
 
+def probe_terminal(address):
+    try:
+        return json.loads(invoke(["hc", "get", address, "--json"], limit=6))
+    except (ValueError, OSError, TimeoutError, subprocess.SubprocessError):
+        return None
+
+
+@contextlib.contextmanager
+def project_lock(folder):
+    reset_deadline(22)
+    fd = open_lock(folder / "lock", DEADLINE)
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 def transport(project_id, folder, route, request):
     if route["host"] == "local":
         return exchange(folder / route["box"], request, deadline=DEADLINE)
@@ -94,6 +115,7 @@ class Project:
         self.path = folder / "project.json"
         self.state = read(self.path, {})
         self.routes = self.state.get("routes", {})
+        self.wake_jobs = []  # planned by sync_all, typed by deliver_wakes after the project lock is released
 
     @property
     def project_id(self):
@@ -119,6 +141,10 @@ class Project:
         blocked = host_block(self.limits(), host)
         if blocked:
             raise ValueError(blocked)
+
+    @staticmethod
+    def deadline():
+        return DEADLINE
 
     def _require_writable(self):
         if self.status == "archived":
@@ -543,33 +569,116 @@ class Project:
         if allow_wake:
             pol = self.policy()
             if pol["wake_enabled"]:
-                self._maybe_wake(delivered_map, pol)
+                self.wake_jobs = self._maybe_wake(delivered_map, pol)
         if any({"pending", "blocked", "rejected"} & r.keys() for r in results.values()):
             raise ValueError(json.dumps(results))
         return results
 
     def _maybe_wake(self, delivered_map, pol):
-        cooldown = pol["wake_cooldown_s"]
-        for name, mids in sorted(delivered_map.items()):
-            if not mids:
+        """Record newly delivered messages as waiting for a pointer and name the targets due for one."""
+        states = self.state.setdefault("wake_state", {})
+        messages = self.state.get("view", {}).get("messages", {})
+        for name, mids in delivered_map.items():
+            for mid in mids:
+                text = str(messages.get(mid, {}).get("text", ""))
+                if not self._is_woken(name, mid) and not text.startswith("Relay task t"):  # relay_bridge wakes those
+                    states.setdefault(f"{name}:{mid}", {"state": "pending", "attempts": 0, "last_ts": 0,
+                                                        "base_turn": None, "reason": ""})
+        for key in list(states)[:-MAX_WOKEN]:
+            del states[key]
+        limits, now = self.limits(), time.time()
+        due = [name for name in sorted(self.routes) if self._wake_due(name, pol, limits, now)]
+        save(self.path, self.state)
+        return due
+
+    def _wake_due(self, name, pol, limits, now):
+        """(address, due keys) if this target may get a pointer at now, else None. Drops entries already received."""
+        states = self.state.get("wake_state", {})
+        messages = self.state.get("view", {}).get("messages", {})
+        mine = {key: entry for key, entry in states.items() if key.split(":", 1)[0] == name}
+        for key in list(mine):
+            message = messages.get(key.split(":", 1)[1])
+            if message is not None and name not in message.get("pending_for", []):  # already received
+                del states[key], mine[key]
+        due = [key for key, e in mine.items()
+               if e["state"] in ("pending", "not_sent") and e["attempts"] < len(RETRY_LADDER_S)
+               and now - e["last_ts"] >= RETRY_LADDER_S[e["attempts"]]]
+        route = self.routes.get(name)
+        if not due or not route or route.get("host") == "local" or not route.get("terminal"):
+            return None
+        if route_error(route) or host_block(limits, route["host"]):
+            return None
+        if any(e["state"] == "inflight" and now - e["last_ts"] < RETRY_LADDER_S[1] for e in mine.values()):
+            return None  # another process is typing at this terminal
+        if now - (route.get("last_wake_ts") or 0) < pol["wake_cooldown_s"]:
+            return None
+        return route["host"] + "/" + route["terminal"], due
+
+    def _reload(self):
+        self.state = read(self.path, {})  # others may have written while no lock was held
+        self.routes = self.state.get("routes", {})
+
+    def _recheck_wake(self, name, now):
+        """Under the project lock: reread the state and the room log, then apply every wake condition again."""
+        self._reload()
+        pol = self.policy()
+        if self.status != "active" or not pol["wake_enabled"]:
+            return None
+        self.history()
+        due = self._wake_due(name, pol, self.limits(), now)
+        save(self.path, self.state)
+        return due
+
+    def deliver_wakes(self, names, lock=contextlib.nullcontext, *, probe_fn=None, sleep_fn=time.sleep,
+                      clock_fn=time.time):
+        """One target at a time, so each is judged on what is true when its turn comes: recheck under the lock, look
+        twice outside it, save `inflight` under it, type outside it (a draft can hold `hc send` for 60 s), record."""
+        probe_fn = probe_fn or probe_terminal
+        for name in names:
+            with lock():
+                seen = self._recheck_wake(name, clock_fn())
+            if not seen:
                 continue
-            route = self.routes.get(name)
-            if not route or route.get("host") == "local" or not route.get("terminal"):
-                continue
-            unwoken = [m for m in mids if not self._is_woken(name, m)]
-            if not unwoken:
-                continue
-            mid = unwoken[-1]
-            now = time.time()
-            if now - (route.get("last_wake_ts") or 0) < cooldown:
-                continue
-            # Persist per-target claim BEFORE invoking hc send.
-            self._record_wake(name, mid, now)
-            address = route["host"] + "/" + route["terminal"]
-            try:
-                invoke(["hc", "send", "--if", "idle", address, f"xmsg {self.project_id} {mid}"], limit=6)
-            except (TimeoutError, OSError, subprocess.SubprocessError):
-                pass
+            address = seen[0]
+            reset_deadline(22)
+            first = probe_fn(address)
+            sleep_fn(PROBE_GAP_S)
+            kind, status, turn = evaluate_probe(first, probe_fn(address))
+            with lock():
+                now = clock_fn()
+                due = self._recheck_wake(name, now)
+                if not due or due[0] != address:  # it changed while we looked
+                    continue
+                states, key = self.state["wake_state"], due[1][-1]  # one pointer: the session reads its whole inbox
+                entry = states[key]
+                entry.update(attempts=entry["attempts"] + 1, last_ts=now)
+                if kind != "ok":
+                    entry.update(state="not_sent", reason="busy" if kind == "defer" else status)
+                    save(self.path, self.state)
+                    continue
+                covered = [k for k, e in states.items()
+                           if k != key and k.split(":", 1)[0] == name and e["state"] in ("pending", "not_sent")]
+                entry.update(state="inflight", base_turn=turn, reason="")
+                save(self.path, self.state)
+            mid = key.split(":", 1)[1]
+            reset_deadline(SEND_TIMEOUT_S + 2)
+            outcome, reason = send_pointer(address, f"xmsg {self.project_id} {mid}", status,
+                                           lambda argv: invoke(argv, limit=SEND_TIMEOUT_S))
+            with lock():
+                self._reload()
+                done = clock_fn()
+                states = self.state.get("wake_state", {})
+                # a misrouted pointer is final: what it was meant to cover is not typed at that terminal either
+                for done_key in [key, *(covered if outcome == "misrouted" else ())]:
+                    if done_key in states:
+                        states[done_key].update(state=outcome, reason=reason, last_ts=done)
+                if outcome == "sent":
+                    for other in covered:  # only what was waiting when we typed, never a later arrival
+                        states.pop(other, None)
+                if outcome == "sent" and name in self.routes:
+                    self._record_wake(name, mid, done)
+                else:
+                    save(self.path, self.state)
 
     def board(self):
         room = self.oms("show")
@@ -600,6 +709,11 @@ class Project:
             return self.register(args.name, args.host, args.terminal, args.role, args.account)
         if args.command == "unregister":
             return self.unregister(args.name)
+        if args.command == "space-bind":
+            return xmsg_spaces.bind(self, args.host, args.space, args.space_repo, args.mac_repo,
+                                    root=args.root, invoke_fn=invoke)
+        if args.command == "space-unbind":
+            return xmsg_spaces.unbind(self, args.host, args.space)
         if args.command == "rebind":
             return self.rebind(args.name, args.terminal, args.host)
         if args.command == "config":
@@ -685,6 +799,7 @@ def run_watch(args):
                     soonest = min(soonest, due)
                     continue
                 reset_deadline(22)
+                proj = None
                 try:
                     private(folder, create=False)
                     fd = open_lock(folder / "lock", DEADLINE)
@@ -696,6 +811,11 @@ def run_watch(args):
                         os.close(fd)
                 except (ValueError, OSError, KeyError, TimeoutError, subprocess.SubprocessError) as exc:
                     cycle_results[slug] = {"error": str(exc)}
+                if proj is not None and proj.wake_jobs:  # also after a partial sync failure
+                    try:
+                        proj.deliver_wakes(proj.wake_jobs, functools.partial(project_lock, folder))
+                    except (ValueError, OSError, KeyError, TimeoutError, subprocess.SubprocessError) as exc:
+                        cycle_results[slug] = {"wake_error": str(exc)}
                 next_due[slug] = time.monotonic() + max(5, int(pol.get("sync_interval_s", 15)))
                 soonest = min(soonest, next_due[slug])
             if args.once:
@@ -705,6 +825,29 @@ def run_watch(args):
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
+
+
+def print_sync(args, folder, repo):
+    """Read the project under its lock, then release it: the remote queries are slow and write nothing."""
+    with project_lock(folder):
+        proj = Project(folder, repo=repo)
+        if not proj.state:
+            raise ValueError("initialize project first")
+        if args.project is not None and proj.project_id != args.project:
+            raise ValueError("project mismatch")
+        rows, routes, limits = proj.state.get("spaces", []), proj.routes, proj.limits()
+        board = proj.board() if args.command == "sync-status" else None
+    reset_deadline(22)
+    if args.command == "sync-status":
+        report, failed = xmsg_spaces.sync_status(board, rows, routes, limits, invoke_fn=invoke,
+                                                 local_only=args.local_only)
+    else:
+        entries, failed = xmsg_spaces.sync_plan(rows, limits, invoke_fn=invoke, host=args.host,
+                                                manifest=args.manifest)
+        report = {"project": proj.project_id, "spaces": entries}
+    print(json.dumps(report))
+    if failed:
+        sys.exit(1)
 
 
 def _add_common_flags(sub):
@@ -770,6 +913,31 @@ def main():
     handoff.add_argument("--message-id", required=True, type=message_key)
     handoff.add_argument("--wake", action="store_true")
 
+    plan = commands.add_parser("sync-plan")
+    _add_common_flags(plan)
+    plan.add_argument("--host", type=identifier)
+    plan.add_argument("--manifest", action="store_true", help="list each sample file with its SHA-256")
+
+    state = commands.add_parser("sync-status")
+    _add_common_flags(state)
+    state.add_argument("--local-only", action="store_true", help="contact no remote machine")
+
+    disc = commands.add_parser("space-discover")
+    _add_common_flags(disc)
+    disc.add_argument("--name", help="part of a space name (search only)")
+    disc.add_argument("--host", type=identifier)
+
+    for verb in ("space-bind", "space-unbind"):
+        sub = commands.add_parser(verb)
+        sub.add_argument("--root", default=argparse.SUPPRESS, type=Path)
+        sub.add_argument("--project", default=argparse.SUPPRESS, type=identifier)
+        sub.add_argument("--host", type=identifier, required=True)
+        sub.add_argument("--space", required=True)
+        if verb == "space-bind":
+            # Not the project selector: the repository of this space on --host and on the Mac.
+            sub.add_argument("--repo", dest="space_repo", help="repository on --host, quoted: '~/dir'")
+            sub.add_argument("--mac-repo", help="the Mac clone, quoted: '~/dir'")
+
     lp = commands.add_parser("list-projects")
     _add_common_flags(lp)
     lp.add_argument("--include-archived", action="store_true")
@@ -803,6 +971,9 @@ def main():
         parser.error("cannot combine --root with --repo")
     if args.command == "list-projects":
         print(json.dumps(list_projects(args.root, args.include_archived)))
+        return
+    if args.command == "space-discover":
+        print(json.dumps(xmsg_spaces.discover(invoke, root=args.root, name=args.name, host=args.host)))
         return
     if args.command == "doctor":
         report, code = run_doctor(args, invoke_fn=invoke, deadline=DEADLINE)
@@ -847,6 +1018,9 @@ def main():
 
     folder, repo = resolve_project_folder(args, create=create)
     private(folder, create=create)
+    if args.command in ("sync-plan", "sync-status"):
+        print_sync(args, folder, repo)
+        return
     fd = open_lock(folder / "lock", DEADLINE)
     try:
         proj = Project(folder, repo=repo)

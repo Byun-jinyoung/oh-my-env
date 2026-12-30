@@ -48,21 +48,8 @@ export function parseUsageSnapshot(raw) {
     ok: true,
     at: typeof parsed.at === "number" ? parsed.at : Date.now(),
     seats: parsed.seats,
+    nicknames: parsed.nicknames && typeof parsed.nicknames === "object" ? parsed.nicknames : {},
   };
-}
-
-function tightestOf(fiveHour, week) {
-  let win = null;
-  let kind = null;
-  if (fiveHour && typeof fiveHour.pct === "number") {
-    win = fiveHour;
-    kind = "5h";
-  }
-  if (week && typeof week.pct === "number" && (!win || week.pct >= win.pct)) {
-    win = week;
-    kind = "wk";
-  }
-  return win ? { kind, pct: Math.max(0, Math.min(100, Math.round(win.pct))), resets: win.resets ?? null } : null;
 }
 
 export const AGENT_ICONS = {
@@ -71,18 +58,52 @@ export const AGENT_ICONS = {
   agy: "icons/antigravity.svg",
 };
 
-export function levelForPct(pct) {
-  if (typeof pct !== "number") return "none";
-  if (pct >= 90) return "critical";
-  if (pct >= 75) return "warn";
-  if (pct >= 50) return "mid";
+const clampPct = (n) => Math.max(0, Math.min(100, Math.round(n)));
+
+// Quota files store the used share; every screen shows what is left.
+const leftPct = (win) => 100 - clampPct(win.pct);
+
+export function levelForLeft(left) {
+  if (typeof left !== "number") return "none";
+  if (left <= 10) return "critical";
+  if (left <= 25) return "warn";
+  if (left < 50) return "mid";
   return "ok";
 }
 
-function maxLevel(a, b) {
+const worstLevel = (levels) => {
   const rank = { none: -1, ok: 0, mid: 1, warn: 2, critical: 3 };
-  return (rank[a] ?? -1) >= (rank[b] ?? -1) ? a : b;
+  return levels.reduce((a, b) => (rank[b] > rank[a] ? b : a), "none");
+};
+
+// Terminal-style columns: Hangul, CJK, full-width forms and emoji take two.
+const colsOf = (ch) => {
+  const c = ch.codePointAt(0);
+  const wide =
+    (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || c >= 0x1f300;
+  return wide ? 2 : 1;
+};
+
+export const SIDEBAR_NAME_COLS = 6;
+
+export function fitCols(text, cols = SIDEBAR_NAME_COLS) {
+  const chars = [...text];
+  if (chars.reduce((n, ch) => n + colsOf(ch), 0) <= cols) return text;
+  let out = "";
+  let used = 0;
+  for (const ch of chars) {
+    if (used + colsOf(ch) > cols - 1) break;
+    out += ch;
+    used += colsOf(ch);
+  }
+  return `${out}…`;
 }
+
+const nicknameOf = (snapshot, key) => {
+  const name = snapshot?.nicknames?.[key];
+  return typeof name === "string" && name.trim() ? name.trim() : null;
+};
 
 // A window as of now: dropped once its reset time has passed.
 const live = (w, nowMs) => (w && typeof w.pct === "number" && !(typeof w.resets === "number" && w.resets <= nowMs) ? w : null);
@@ -110,108 +131,66 @@ function seatView(seat, nowMs) {
 
 export const seatHealth = (seat, nowMs = Date.now()) => seatView(seat, nowMs).health;
 
-const flagsOf = (v) => `${v.failed ? "!" : ""}${v.anyExpired ? "~" : ""}${v.stale ? "*" : ""}`;
-
-function shortSeatItem(prefix, seat, nowMs) {
-  if (!seat) return { text: `${prefix} —`, pct: null, level: "none" };
-  const v = seatView(seat, nowMs);
-  if (v.health === "login-pending") return { text: `${prefix} pending`, pct: null, level: "none" };
-  if (v.health === "unavailable") return { text: `${prefix} off`, pct: null, level: "none" };
-  const t = tightestOf(v.fiveHour, v.week);
-  if (!t) return { text: `${prefix} ${v.anyExpired ? "exp" : "--"}${v.failed ? "!" : ""}`, pct: null, level: "none" };
-  return { text: `${prefix} ${t.pct}%${flagsOf(v)}`, pct: t.pct, level: levelForPct(t.pct) };
-}
-
-function shortBucketItem(prefix, group, seatV, nowMs) {
-  if (seatV?.health === "unavailable") return { text: `${prefix} off`, pct: null, level: "none" };
+// One weekly figure for the sidebar. The 5-hour window never stands in for a missing weekly one.
+function weekItem(name, group, seatV, nowMs) {
+  const none = (value) => ({ name, value, left: null, level: "none", resets: null });
+  if (seatV?.health === "login-pending") return none("login");
+  if (seatV?.health === "unavailable") return none("off");
+  const failed = seatV?.failed ? "!" : "";
   const v = groupView(group, nowMs);
-  const t = tightestOf(v.fiveHour, v.week);
-  if (!t) return { text: `${prefix} ${v.expired.fiveHour || v.expired.week ? "exp" : "--"}`, pct: null, level: "none" };
-  const flags = `${seatV?.failed ? "!" : ""}${v.expired.fiveHour || v.expired.week ? "~" : ""}${seatV?.stale ? "*" : ""}`;
-  return { text: `${prefix} ${t.pct}%${flags}`, pct: t.pct, level: levelForPct(t.pct) };
+  if (!v.week) return none(`${v.expired.week ? "exp" : "—"}${failed}`);
+  const left = leftPct(v.week);
+  return { name, value: `${left}%${failed}${seatV?.stale ? "*" : ""}`, left, level: levelForLeft(left), resets: v.week.resets ?? null };
 }
 
 export function buildSidebarRows(snapshot, nowMs = Date.now()) {
   const seats = snapshot?.seats ?? [];
   const find = (p, a) => seats.find((s) => s.provider === p && s.account === a) ?? null;
-  const tightSeat = (seat) => {
-    const v = seat ? seatView(seat, nowMs) : null;
-    return tightestOf(v?.fiveHour, v?.week);
+  const name = (key, fallback) => fitCols(nicknameOf(snapshot, key) ?? fallback);
+  const seatItem = (provider, account, fallback) => {
+    const seat = find(provider, account);
+    return weekItem(name(`${provider}:${account}`, fallback), seat, seat ? seatView(seat, nowMs) : null, nowMs);
   };
-  const tightGroup = (g) => {
-    const v = groupView(g, nowMs);
-    return tightestOf(v.fiveHour, v.week);
-  };
-  const resetOf = (a, b) => formatResetCountdown((a?.pct ?? -1) >= (b?.pct ?? -1) ? a?.resets : b?.resets, nowMs);
-
-  const claudeDef = find("claude", "default");
-  const claudeAlt = find("claude", "alt");
-  const cT1 = tightSeat(claudeDef);
-  const cT2 = tightSeat(claudeAlt);
-  const cMax = Math.max(cT1?.pct ?? -1, cT2?.pct ?? -1);
-
-  const codexDef = find("codex", "default");
-  const codexAlt = find("codex", "alt");
-  const xT1 = tightSeat(codexDef);
-  const xT2 = tightSeat(codexAlt);
-  const xMax = Math.max(xT1?.pct ?? -1, xT2?.pct ?? -1);
 
   const agy = find("agy", "default");
   const agyV = agy ? seatView(agy, nowMs) : null;
-  const gem = agy?.subgroups?.gemini ?? { fiveHour: agy?.fiveHour ?? null, week: agy?.week ?? null, expired: agy?.expired };
-  const tp = agy?.subgroups?.thirdParty ?? { fiveHour: null, week: null };
-  const aTg = tightGroup(gem);
-  const aT3 = tightGroup(tp);
-  const aMax = Math.max(aTg?.pct ?? -1, aT3?.pct ?? -1);
+  const gem = agy?.subgroups?.gemini ?? { week: agy?.week ?? null, expired: agy?.expired };
+  const tp = agy?.subgroups?.thirdParty ?? null;
 
-  const cItems = [shortSeatItem("d", claudeDef, nowMs), shortSeatItem("a", claudeAlt, nowMs)];
-  const xItems = [shortSeatItem("d", codexDef, nowMs), shortSeatItem("a", codexAlt, nowMs)];
-  const aItems = [shortBucketItem("g", gem, agyV, nowMs), shortBucketItem("3p", tp, agyV, nowMs)];
-  const aUnavail = agyV?.health === "unavailable";
+  const row = (id, label, letter, items) => {
+    const known = items.filter((it) => it.left != null);
+    const lowest = known.length ? known.reduce((a, b) => (b.left < a.left ? b : a)) : null;
+    const railValue = lowest ? `${lowest.left}%` : items.some((it) => it.value.startsWith("exp")) ? "exp" : "—";
+    return {
+      id,
+      icon: AGENT_ICONS[id],
+      label,
+      items,
+      summary: items.map((it) => `${it.name} ${it.value}`).join(" · "),
+      reset: formatResetCountdown(lowest?.resets, nowMs),
+      left: lowest?.left ?? null,
+      level: worstLevel(items.map((it) => it.level)),
+      railValue,
+      railText: `${letter} ${railValue}`,
+    };
+  };
 
   return [
-    {
-      id: "claude",
-      icon: AGENT_ICONS.claude,
-      label: "Claude",
-      items: cItems,
-      summary: `${cItems[0].text} · ${cItems[1].text}`,
-      reset: resetOf(cT1, cT2),
-      pct: cMax >= 0 ? cMax : null,
-      level: maxLevel(cItems[0].level, cItems[1].level),
-      railText: cMax >= 0 ? `C ${cMax}%` : "C --",
-    },
-    {
-      id: "codex",
-      icon: AGENT_ICONS.codex,
-      label: "Codex",
-      items: xItems,
-      summary: `${xItems[0].text} · ${xItems[1].text}`,
-      reset: resetOf(xT1, xT2),
-      pct: xMax >= 0 ? xMax : null,
-      level: maxLevel(xItems[0].level, xItems[1].level),
-      railText: xMax >= 0 ? `X ${xMax}%` : "X --",
-    },
-    {
-      id: "agy",
-      icon: AGENT_ICONS.agy,
-      label: "AGY",
-      items: aItems,
-      summary: aUnavail ? "unavailable" : `${aItems[0].text} · ${aItems[1].text}`,
-      reset: resetOf(aTg, aT3),
-      pct: aMax >= 0 ? aMax : null,
-      level: maxLevel(aItems[0].level, aItems[1].level),
-      railText: aMax >= 0 ? `A ${aMax}%` : "A --",
-    },
+    row("claude", "Claude", "C", [seatItem("claude", "default", "def"), seatItem("claude", "alt", "alt")]),
+    row("codex", "Codex", "X", [seatItem("codex", "default", "def"), seatItem("codex", "alt", "alt")]),
+    row("agy", "AGY", "A", [
+      weekItem(name("agy:gemini", "Gemini"), gem, agyV, nowMs),
+      weekItem(name("agy:3p", "3P"), tp, agyV, nowMs),
+    ]),
   ];
 }
 
-function fmtWin(win, nowMs, expired = false) {
-  if (expired) return "exp";
-  if (!win || typeof win.pct !== "number") return "—";
-  const cd = formatResetCountdown(win.resets, nowMs);
-  const pct = Math.max(0, Math.min(100, Math.round(win.pct)));
-  return cd ? `${pct}% (${cd})` : `${pct}%`;
+// Value and reset are separate so the dialog can keep both in fixed columns.
+function windowCell(win, nowMs, expired) {
+  if (expired) return { value: "exp", reset: "", level: "none" };
+  if (!win) return { value: "—", reset: "", level: "none" };
+  const left = leftPct(win);
+  return { value: `${left}%`, reset: formatResetCountdown(win.resets, nowMs), level: levelForLeft(left) };
 }
 
 function loginHintFor(provider, account) {
@@ -245,7 +224,7 @@ export function buildDialogRows(snapshot, nowMs = Date.now()) {
     const rowFor = (key, title, group, hint) => {
       const gv = seatView({ ...s, fiveHour: group.fiveHour ?? null, week: group.week ?? null, expired: group.expired }, nowMs);
       const v = groupView(group, nowMs);
-      const t = tightestOf(v.fiveHour, v.week);
+      const left = v.week ? leftPct(v.week) : null;
       return {
         key,
         icon: AGENT_ICONS[s.provider] ?? null,
@@ -260,22 +239,21 @@ export function buildDialogRows(snapshot, nowMs = Date.now()) {
           s.refresh?.warning === "cache-write" ? "cache not saved" : "",
           gv.health === "ok" ? "" : (note ?? ""),
         ].filter(Boolean).join(" · "),
-        fiveHourText: fmtWin(v.fiveHour, nowMs, v.expired.fiveHour),
-        fiveHourLevel: levelForPct(v.fiveHour?.pct),
-        weekText: fmtWin(v.week, nowMs, v.expired.week),
-        weekLevel: levelForPct(v.week?.pct),
-        barPct: t?.pct ?? 0,
-        level: levelForPct(t?.pct),
+        fiveHour: windowCell(v.fiveHour, nowMs, v.expired.fiveHour),
+        week: windowCell(v.week, nowMs, v.expired.week),
+        barPct: left,
+        level: levelForLeft(left),
         hint,
       };
     };
     if (s.provider === "agy") {
-      rows.push(rowFor("agy:gemini", "Gemini Models", s.subgroups?.gemini ?? s, null));
-      rows.push(rowFor("agy:3p", "Claude & GPT", s.subgroups?.thirdParty ?? { fiveHour: null, week: null }, null));
+      const agyTitle = (key, fallback) => (nicknameOf(snapshot, key) ? `AGY · ${nicknameOf(snapshot, key)}` : fallback);
+      rows.push(rowFor("agy:gemini", agyTitle("agy:gemini", "Gemini Models"), s.subgroups?.gemini ?? s, null));
+      rows.push(rowFor("agy:3p", agyTitle("agy:3p", "Claude & GPT"), s.subgroups?.thirdParty ?? { fiveHour: null, week: null }, null));
       continue;
     }
     const provLabel = s.provider === "claude" ? "Claude" : s.provider === "codex" ? "Codex" : s.provider;
-    rows.push(rowFor(s.key, `${provLabel} · ${s.account}`, s, s.status === "login-pending" ? loginHintFor(s.provider, s.account) : null));
+    rows.push(rowFor(s.key, `${provLabel} · ${nicknameOf(snapshot, s.key) ?? s.account}`, s, s.status === "login-pending" ? loginHintFor(s.provider, s.account) : null));
   }
   return rows;
 }

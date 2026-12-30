@@ -191,7 +191,7 @@ tracked configuration under `runtimes/{herdr,omo}` and the top-level `gjc/` bund
   Codex and OMO skill roots, and removes the `herdr` skill older syncs generated
   from the legacy `herdr --skill`;
 - applies `runtimes/herdr-app/` (herdr-app sidebar status): links
-  `agy-app-herdr` and `herdr-tmux-osc` into `~/.local/bin`, merges the
+  `agy-app-herdr`, `herdr-tmux-osc` and `herdr-peer` into `~/.local/bin`, merges the
   `herdr-agy-app` group into `~/.gemini/config/hooks.json` (other groups kept),
   adds a marked block to `~/.tmux.conf` so agents in OMS panel mains report
   OSC 7501 through tmux (index `77`) and session-local `mouse on` is enabled on

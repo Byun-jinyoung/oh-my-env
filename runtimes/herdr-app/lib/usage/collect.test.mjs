@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildAccountLaunchEnv, classifyWindow, collectQuotas, discoverAccounts, runLaunch } from "./collect.mjs";
+import { buildAccountLaunchEnv, classifyWindow, collectQuotas, discoverAccounts, readNicknames, runLaunch } from "./collect.mjs";
 
 function makeFixture(t) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "herdr-usage-test-"));
@@ -491,4 +491,43 @@ test("recognised AGY groups without any valid or expired slot are empty: reason 
   const agy = bySeat(collectQuotas({ omsConfigDir, stateDir, userHome, now: NOW, runAgy: () => one }))["agy:default"];
   assert.equal(agy.refresh, undefined);
   assert.equal(agy.subgroups.thirdParty.week.pct, 50);
+});
+
+test("nicknames come from <config>/herdr-usage/nicknames.json; a missing, broken, unreadable or symlinked file yields none", (t) => {
+  const { root, userHome, omsConfigDir, stateDir } = makeFixture(t);
+  const configHome = join(userHome, ".config");
+  const dir = join(configHome, "herdr-usage");
+  const file = join(dir, "nicknames.json");
+  assert.deepEqual(readNicknames(configHome), {});
+  mkdirSync(dir, { recursive: true });
+
+  writeFileSync(file, "{ not json");
+  assert.deepEqual(readNicknames(configHome), {});
+  writeFileSync(file, '["claude:default"]');
+  assert.deepEqual(readNicknames(configHome), {});
+
+  const doc = {
+    "claude:default": "  연구실\u0007\n계정  ",
+    "codex:alt": "x".repeat(40),
+    "agy:gemini": "젬".normalize("NFD"),
+    "agy:3p": "   ",
+    "claude:alt": 7,
+    "other:default": "nope",
+  };
+  writeFileSync(file, JSON.stringify(doc));
+  const want = { "claude:default": "연구실계정", "codex:alt": "x".repeat(32), "agy:gemini": "젬" };
+  assert.deepEqual(readNicknames(configHome), want);
+  const out = collectQuotas({ userHome, omsConfigDir, stateDir, configHome, writeQuotas: false, runAgy: () => "{}", runCodex: () => null });
+  assert.deepEqual(out.nicknames, want);
+
+  if (process.getuid?.() !== 0) {
+    chmodSync(file, 0o000);
+    assert.deepEqual(readNicknames(configHome), {});
+    chmodSync(file, 0o600);
+  }
+  const real = join(root, "real.json");
+  writeFileSync(real, JSON.stringify(doc));
+  rmSync(file);
+  symlinkSync(real, file);
+  assert.deepEqual(readNicknames(configHome), {});
 });

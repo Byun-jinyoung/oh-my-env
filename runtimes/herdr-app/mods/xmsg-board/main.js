@@ -9,7 +9,7 @@ import {
   HANDOFF_FIELDS, advanceSeenCursor, buildBoardArgs, buildListProjectsArgs, buildSendArgs, buildSyncArgs,
   buildTriageQueue, createRequestTracker, describeStrictPinError, filterMessages, findOldestUnread,
   formatStructuredHandoff, isBoardReadOnly, parseBoardSnapshot, parseProjectEntries, parseSeenMap,
-  parseSendResult, parseTargetReload, resolveEffectiveConfig, resolveRetryMessageId, selectActiveProject,
+  parseSendResult, parseTargetReload, updateOpsStatus, resolveEffectiveConfig, resolveRetryMessageId, selectActiveProject,
   serializeSeenMap, summarizeBoard, validateCompose,
 } from "./state.js";
 import { renderBoardTab, renderEmptyState, renderErrorBanner, renderHeader, renderMembersTab, renderOverviewTab } from "./views.js";
@@ -27,7 +27,7 @@ export default class XmsgBoard extends View {
       tab: "board", filter: "all", newestFirst: true, selectedId: null, selectedMember: null,
       loading: false, syncing: false, sending: false, composeKind: "note", composeTo: "all",
       focusedInputs: new Set(), pendingDraft: null, lastSentId: null, error: null,
-      lastUpdatedAt: null, lastSyncAt: null, seenMap: parseSeenMap(shared("xmsg.seen")),
+      lastUpdatedAt: null, lastSyncAt: null, opsStatus: null, opsSeq: 0, seenMap: parseSeenMap(shared("xmsg.seen")),
       handle: cx.focus_handle(), composeInput: null, handoffInputs: {},
     });
     this.tracker = createRequestTracker();
@@ -88,7 +88,7 @@ export default class XmsgBoard extends View {
   resetProjectView(nextProject = null, { clearProjects = false } = {}) {
     this.tracker.invalidateView();
     if (clearProjects) this.projects = [];
-    Object.assign(this, { activeProject: nextProject, board: null, selectedId: null, selectedMember: null, composeTo: "all", pendingDraft: null, lastSentId: null, error: null });
+    Object.assign(this, { activeProject: nextProject, board: null, selectedId: null, selectedMember: null, composeTo: "all", pendingDraft: null, lastSentId: null, error: null, opsStatus: null, opsSeq: this.opsSeq + 1 });
     this.composeInput?.set_value("");
     this.clearHandoffInputs();
   }
@@ -162,6 +162,7 @@ export default class XmsgBoard extends View {
     const cfg = this.config();
     this.loading = this.tracker.isBusy("load");
     cx.notify();
+    this.refreshOps(cx, cfg);
 
     cx.spawn(async (cx) => {
       try {
@@ -221,6 +222,9 @@ export default class XmsgBoard extends View {
     });
   }
 
+  refreshOps(cx, cfg) {
+    if (!checking()) cx.spawn(async (cx) => { if (await updateOpsStatus(this, exec, cfg)) cx.notify(); });
+  }
   activeEntry() { return this.projects.find((e) => e.project === this.activeProject) ?? null; }
 
   composePayloadText() {

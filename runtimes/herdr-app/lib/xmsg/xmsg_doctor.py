@@ -10,7 +10,6 @@ import time
 
 from mailbox_io import private, read
 from xmsg_store import (
-    DEFAULT_LIMITS,
     check_repo_guards,
     check_state_parents,
     default_root,
@@ -36,8 +35,7 @@ REMOTE_PROBE_SH = (
     '[ -d "$d" ] && [ ! -L "$d" ] && b=1; '
     'printf "%s %s\\n" "$p" "$b"'
 )
-DEFAULT_MEM_HOSTS = ("lcdd-local", "lcdd-ai-master", "lcdd-server")
-DEFAULT_DENIED_HOSTS = frozenset(DEFAULT_LIMITS["denied_hosts"])
+DEFAULT_MEM_HOSTS = ("lcdd-local", "lcdd-ai-master", "lcdd-server", "lcdd-master")
 REMOTE_MEM_PROBE_SH = (
     'mt=0; ma=0; l1=0; nv=none; ck=0; '
     '[ -r /proc/meminfo ] && { '
@@ -579,7 +577,7 @@ def _collect_mem_report(targets, projects, *, local_only, invoke_fn, deadline, t
     seed += [m.get("host") for proj in projects for m in proj.get("members", [])]
     candidates = dict.fromkeys(h for h in seed if isinstance(h, str) and h and h != "local")
     # Same admission rule as members: a host any inspected project would refuse is not probed.
-    skipped = set(DEFAULT_DENIED_HOSTS).union(*(lim["denied_hosts"] for lim in limits))
+    skipped = set().union(*(lim["denied_hosts"] for lim in limits))
     skipped.update(h for h in candidates if any(host_block(lim, h) for lim in limits))
     hosts = [] if errors else [h for h in candidates if h not in skipped]
 

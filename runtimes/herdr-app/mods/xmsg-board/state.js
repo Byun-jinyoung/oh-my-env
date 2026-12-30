@@ -87,6 +87,13 @@ export function createRequestTracker() {
   };
 }
 
+/** Ops badge target: both values or neither, never in demo. Read from mod props or a reload only. */
+function opsTarget(source) {
+  const opsBin = nonEmptyString(source.opsBin);
+  const opsQueueDir = nonEmptyString(source.opsQueueDir);
+  return !source.demo && opsBin && opsQueueDir ? { opsBin, opsQueueDir } : {};
+}
+
 /**
  * Resolve xmsg CLI binary, mode (`repo` | `root` | `registry`), and initial project without
  * personal hardcoded paths.
@@ -115,6 +122,7 @@ export function resolveConfig(modProps, sharedCfg, homeDir) {
       root: null,
       project: propProject,
       pinned: true,
+      ...opsTarget(p),
     };
   }
 
@@ -128,6 +136,7 @@ export function resolveConfig(modProps, sharedCfg, homeDir) {
     root,
     project,
     pinned,
+    ...opsTarget(p),
   };
 }
 
@@ -177,6 +186,7 @@ export function parseTargetReload(raw) {
     nextCfg.pinned = true;
     if (!isDemo && !nextCfg.repo) sharedUpdates["xmsg.project"] = project;
   }
+  Object.assign(nextCfg, opsTarget(data));
   return { isDemo, nextCfg, sharedUpdates };
 }
 
@@ -235,6 +245,79 @@ export function buildBoardArgs(target, project = null) {
 
 export function buildSyncArgs(target, project = null) {
   return [...targetPrefixArgs(target, project), "sync"];
+}
+
+/** Same reasons as `relay_bridge/ops_status.py` ALLOWED_REASONS. */
+export const ALLOWED_OPS_REASONS = new Set([
+  "unsafe_path", "reboot", "epoch", "sequence", "expired",
+  "unreadable", "missing", "invalid", "not_up", "latched",
+  "mirror_index_locked", "checkout_failed", "handler_error", "bad_route",
+  "bad_queue_dir", "boot_id_unavailable", "relay_unavailable",
+  "output_too_large", "relay_error", "invalid_json", "invalid_state",
+  "unknown",
+]);
+const OPS_STATE_BY_CODE = new Map([[0, "UP"], [1, "DOWN"], [2, "UNKNOWN"]]);
+
+export function buildOpsStatusArgs(cfg) {
+  const dir = nonEmptyString(cfg?.opsQueueDir);
+  if (!dir) throw new Error("opsQueueDir is required");
+  return ["ops-status", "--queue-dir", dir];
+}
+
+function opsUnknown(reason) {
+  return { state: "UNKNOWN", label: `OPS UNKNOWN:${reason}`, reason };
+}
+
+/** Exit code and `state` must agree; only allowlisted reasons ever reach the label. */
+export function parseOpsStatus(code, stdout) {
+  const raw = String(stdout ?? "");
+  if (utf8ByteLength(raw) > 65536) return opsUnknown("output_too_large");
+  const state = OPS_STATE_BY_CODE.get(code);
+  if (!state) return opsUnknown("invalid_state");
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return opsUnknown("invalid_json");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return opsUnknown("invalid_json");
+  if (data.state !== state) return opsUnknown("invalid_state");
+  if (state === "UP") return { state, label: "OPS UP", reason: "" };
+  const reason = ALLOWED_OPS_REASONS.has(data.reason) ? data.reason : "unknown";
+  return { state, label: `OPS ${state}:${reason}`, reason };
+}
+
+/** One bounded `ops-status` read; `exec` is injected so this runs under node. */
+export async function readOpsStatus(exec, cfg) {
+  try {
+    const res = await exec(cfg.opsBin, buildOpsStatusArgs(cfg), { timeout: 15000 });
+    return parseOpsStatus(res.code, res.stdout);
+  } catch {
+    return opsUnknown("relay_unavailable");
+  }
+}
+
+/**
+ * Update `view.opsStatus`; resolves true when it changed. One read in flight per view generation,
+ * so a read slower than the poll tick still lands; bumping `view.opsSeq` drops it instead.
+ */
+export async function updateOpsStatus(view, exec, cfg) {
+  if (view.isDemo || !cfg.opsBin || !cfg.opsQueueDir) {
+    const shown = view.opsStatus !== null;
+    view.opsStatus = null;
+    return shown;
+  }
+  const seq = view.opsSeq;
+  if (view.opsLoading === seq) return false;
+  view.opsLoading = seq;
+  try {
+    const status = await readOpsStatus(exec, cfg);
+    if (seq !== view.opsSeq) return false;
+    view.opsStatus = status;
+    return true;
+  } finally {
+    if (view.opsLoading === seq) view.opsLoading = null;
+  }
 }
 
 /** Pure UTF-8 byte length counter (works in both gpui-shell and Node without extra globals). */

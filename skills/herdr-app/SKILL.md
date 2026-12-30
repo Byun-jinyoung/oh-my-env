@@ -29,7 +29,7 @@ command -v herdr-app && herdr-app status  # Mac only: app, layout, machines, err
 ## Sessions
 
 ```sh
-hc run --bg --name <name> -- <command>    # child of this terminal (parent recorded)
+hc run --bg --name <name> -- <command>    # child of this terminal; for a claude/codex/agy peer use herdr-peer (below)
 hc get <addr>                             # one terminal, incl. status {state, kind, app}
 hc keys <addr> <keys...>                  # send keys (e.g. `esc`, `enter`)
 hc kill <addr> && hc rm <addr>            # stop, then remove the record
@@ -44,8 +44,9 @@ hc kill <addr> && hc rm <addr>            # stop, then remove the record
 
 A peer must be (1) a child of main in the tree, (2) in its own tab, (3) shown once.
 <!-- shared:peer-start -->
-- Start a peer from the Main terminal: `hc run --bg --name <name> -- <command>`. The parent is recorded, which gives the tree.
-- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `hc run` and asks the user to run `herdr-agent-tree --apply` on the Mac.
+- Start a peer from the Main terminal: `herdr-peer --role <role> -- <cli> --model <id> [args]`. It names the peer `<role>_<alias>` from the model (`_2`, `_3` … when taken), records the parent, which gives the tree, and checks the result. Do not pick the name yourself and do not call `hc run` for a peer.
+- After exit 1, run `hc ls` before anything else: the peer may already be running.
+- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `herdr-peer` and asks the user to run `herdr-agent-tree --apply` on the Mac.
 - Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.
 - Never `terminal.park` while the goal is tree and tab: it removes the tab.
 <!-- /shared:peer-start -->

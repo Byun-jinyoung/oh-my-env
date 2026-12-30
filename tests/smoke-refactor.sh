@@ -2249,6 +2249,9 @@ test "$(readlink "$h34/.local/bin/herdr-view")" = "$ROOT/runtimes/herdr-app/bin/
   || fail "[34] missing remote herdr-view"
 test "$(readlink "$h34/.local/bin/herdr-xmsg-peer")" = "$ROOT/runtimes/herdr-app/bin/herdr-xmsg-peer" \
   || fail "[34] missing remote herdr-xmsg-peer"
+test "$(readlink "$h34/.local/bin/herdr-peer")" = "$ROOT/runtimes/herdr-app/bin/herdr-peer" \
+  || fail "[34] missing remote herdr-peer"
+(cd / && "$h34/.local/bin/herdr-peer" --help >/dev/null) || fail "[34] linked herdr-peer failed without herdr-app"
 (cd / && HOME="$h34" "$h34/.local/bin/herdr-xmsg-peer" --help >/dev/null && "$h34/.local/bin/herdr-xmsg-peer" bootstrap --help >/dev/null) \
   || fail "[34] linked peer failed without herdr-app"
 for cmd34 in viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg xmsg-board; do
@@ -2271,7 +2274,7 @@ sync34_app() {
 app34="$h34_app/.config/herdr-app"
 for pass34 in 1 2; do
   sync34_app 0 || fail "[34] herdr-app sync $pass34 failed"
-  for cmd34 in herdr-agent-tree herdr-view viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg-peer herdr-xmsg xmsg-board; do
+  for cmd34 in herdr-agent-tree herdr-view viewer-fetch pymol-render viewer-image viewer-3d viewer-html herdr-xmsg-peer herdr-peer herdr-xmsg xmsg-board; do
     test "$(readlink "$h34_app/.local/bin/$cmd34")" = "$ROOT/runtimes/herdr-app/bin/$cmd34" \
       && test -x "$h34_app/.local/bin/$cmd34" || fail "[34] bad $cmd34 link"
   done
