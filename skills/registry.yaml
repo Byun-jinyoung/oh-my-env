@@ -49,6 +49,10 @@ spec-interview:
   path: skills/spec-interview
   runtimes: [claude, agents]
 
+grill-me:
+  path: skills/grill-me
+  runtimes: [claude, agents]
+
 git-cli-workflow:
   path: skills/git-cli-workflow
   runtimes: [claude, agents]

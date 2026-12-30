@@ -85,7 +85,7 @@ const colsOf = (ch) => {
   return wide ? 2 : 1;
 };
 
-export const SIDEBAR_NAME_COLS = 6;
+export const SIDEBAR_NAME_COLS = 10;
 
 export function fitCols(text, cols = SIDEBAR_NAME_COLS) {
   const chars = [...text];
@@ -133,14 +133,14 @@ export const seatHealth = (seat, nowMs = Date.now()) => seatView(seat, nowMs).he
 
 // One weekly figure for the sidebar. The 5-hour window never stands in for a missing weekly one.
 function weekItem(name, group, seatV, nowMs) {
-  const none = (value) => ({ name, value, left: null, level: "none", resets: null });
+  const none = (value) => ({ name, value, left: null, level: "none", resets: null, reset: "" });
   if (seatV?.health === "login-pending") return none("login");
   if (seatV?.health === "unavailable") return none("off");
   const failed = seatV?.failed ? "!" : "";
   const v = groupView(group, nowMs);
   if (!v.week) return none(`${v.expired.week ? "exp" : "—"}${failed}`);
   const left = leftPct(v.week);
-  return { name, value: `${left}%${failed}${seatV?.stale ? "*" : ""}`, left, level: levelForLeft(left), resets: v.week.resets ?? null };
+  return { name, value: `${left}%${failed}${seatV?.stale ? "*" : ""}`, left, level: levelForLeft(left), resets: v.week.resets ?? null, reset: formatResetCountdown(v.week.resets, nowMs) };
 }
 
 export function buildSidebarRows(snapshot, nowMs = Date.now()) {

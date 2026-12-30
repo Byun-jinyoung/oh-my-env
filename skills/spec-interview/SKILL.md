@@ -33,6 +33,8 @@ workflow, CLI tool, app, research pipeline, or any vague build request.
 - If the user skips a question, note it as an open decision in `PROJECT.md`.
 - For ML/HPC work: always ask about data, compute, metric, and baseline in Stage 2.
 - For Slurm/HPC work: always ask about partition, account, time limit, and GPU needs.
+- Look up facts yourself (files, live state, recorded decisions); ask the user only for decisions.
+- When a spec exists and its decisions need stress-testing, use grill-me.
 
 ## Question Format
 
