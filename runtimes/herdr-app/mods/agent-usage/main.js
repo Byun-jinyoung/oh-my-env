@@ -1,4 +1,4 @@
-// Lean 5-seat Agent Usage mod for Herdr (sidebar 3-row glance + Cmd+Shift+U 640px dialog).
+// Lean 5-seat Agent Usage mod for Herdr (sidebar: six lines in three provider groups + Cmd+Shift+U 640px dialog).
 // Leak-free: checking() guard, close() lifecycle flag, single-flight, and visible-only 120s poll.
 
 import { View, div, image } from "gpui-kit";
