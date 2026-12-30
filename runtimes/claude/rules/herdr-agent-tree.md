@@ -37,14 +37,15 @@ herdr-app status                                 # layout=my-layout, errors 확�
 
 ## 새 peer 띄우기
 <!-- shared:peer-start -->
-- Start a peer from the Main terminal: `hc run --bg --name <name> -- <command>`. The parent is recorded, which gives the tree.
-- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `hc run` and asks the user to run `herdr-agent-tree --apply` on the Mac.
+- Start a peer from the Main terminal: `herdr-peer --role <role> -- <cli> --model <id> [args]`. It names the peer `<role>_<alias>` from the model (`_2`, `_3` … when taken), records the parent, which gives the tree, and checks the result. Do not pick the name yourself and do not call `hc run` for a peer.
+- After exit 1, run `hc ls` before anything else: the peer may already be running.
+- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `herdr-peer` and asks the user to run `herdr-agent-tree --apply` on the Mac.
 - Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.
 - Never `terminal.park` while the goal is tree and tab: it removes the tab.
 <!-- /shared:peer-start -->
 
 ```sh
-hc run --bg --name <이름> -- <명령>            # main 터미널에서. parent 자동 = main
+hc run --bg --name <이름> -- <명령>            # main 터미널에서. parent 자동 = main. claude·codex·agy peer는 위 herdr-peer
 herdr-app do terminal.keep --terminal <주소>   # 도구 없이 탭 생성. 주소는 hc ls --json에서 name으로 조회
 ```
 - `--name`: `a-z 0-9 - _`, 1-32자, live 터미널 중 유일. `--bg` 없으면 종료까지 대기.
@@ -95,7 +96,7 @@ herdr-agent-tree --apply --main lcdd-master/t1k                # 그 Main 그룹
 ## 원격 머신에서 읽을 때 (lcdd-local / lcdd-server / lcdd-master / lcdd-ai-master)
 - 원격 네 머신에는 `herdr-app`이 없고 `hc`만 있다. 이 문서의 `herdr-app do …`, `mods/`, `layouts/` 경로는 **Mac**에 있다.
 - mod·layout은 Mac 앱 설정이라 원격에 복사할 필요가 없다. 원격에서 띄운 세션도 Mac 사이드바에서 같은 규칙으로 그려진다.
-- 원격 main이 할 일: `hc run --bg --name <이름> -- <명령>`까지(트리 = 조건 1). `--keep`·`--label herdr.*`는 붙이지 않는다(main 탭에 pane으로 몰림). 탭(조건 2)은 Mac에서 `herdr-agent-tree --apply`로 만든다. 원격 main은 띄운 뒤 사용자에게 이 한 줄을 알리고, 앱 구조 조사나 우회 시도를 하지 않는다.
+- 원격 main이 할 일: 띄우기까지(트리 = 조건 1). claude·codex·agy peer는 `herdr-peer`, 그 밖의 명령은 `hc run --bg --name <이름> -- <명령>`. `--keep`·`--label herdr.*`는 붙이지 않는다(main 탭에 pane으로 몰림). 탭(조건 2)은 Mac에서 `herdr-agent-tree --apply`로 만든다. 원격 main은 띄운 뒤 사용자에게 이 한 줄을 알리고, 앱 구조 조사나 우회 시도를 하지 않는다.
 - **omo(pi) main은 이 파일을 읽지 않는다.** senpi rules 확장은 frontmatter에 `alwaysApply: true`나 `globs`가 있는 규칙만 주입한다(omo 5.1.48 기준). omo가 매 세션 읽는 전역 파일은 `~/.omo/agent/AGENTS.md`이며 원격 main 몫의 요약이 거기에 있다.
 - 원격 main은 옛 `herdr` CLI(legacy server)를 쓰지 않는다. 그 pane은 herdr-app에 보이지 않는다.
 - `hc keep <t>`는 `herdr-app do terminal.keep`과 다르다(`hc --help`: "replace lost programs with a shell"). 탭 생성 대용으로 쓰지 않는다. 탭을 만드는지는 시험하지 않았다 `[미확인]`.

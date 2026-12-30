@@ -17,13 +17,18 @@ change or recovery call for another. --main ADDR (repeatable) picks groups; a no
           the label herdr.parent=<main of its space>. Refused without any label unless exactly one Main
           candidate exists in that machine+space; other roots are never labelled.
   layout  (opt-in --switch-layout) switch to my-layout and show the sidebar. Never done by default.
+  names   (--check-names) read only: warn about a direct child whose name is not <role>_<alias>[_N] as
+          herdr-peer (same directory) writes it; oms-panel is exempt. Exit 1 if any. Needs no herdr-app.
 
 After a park, any failure ends with a RECOVER line (re-run for that terminal) and exit 1.
 
 Usage: herdr-agent-tree [--apply] [--main ADDR]... [--skip ADDR|NAME]... [--only ADDR|NAME]...
                           [--adopt] [--switch-layout] [--move-across-spaces]
+       herdr-agent-tree --check-names [--main ADDR]... [--skip ADDR|NAME]... [--only ADDR|NAME]...
 Dry run by default. Exit 0 ok, 1 something failed or is still wrong, 2 bad arguments."""
 import argparse, json, os, subprocess, sys, time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 
 LAYOUT = 'my-layout'
 POLL = float(os.environ.get('HAT_SLEEP', '1'))
@@ -62,9 +67,13 @@ def par(by, a):
     return norm(a, by[a]['parent'])
 
 
-def state():
+def terminals():
     ls = j('hc', 'ls', '--json')
-    by = {t['address']: t for t in (ls if isinstance(ls, list) else ls.get('terminals', []))}
+    return {t['address']: t for t in (ls if isinstance(ls, list) else ls.get('terminals', []))}
+
+
+def state():
+    by = terminals()
     d = j('herdr-app', 'ls')
     loc, members = {}, {}
     for s in d['spaces']:
@@ -226,7 +235,46 @@ def fix(a, p, cross):
         return False
 
 
+def peer_tool():
+    """The sibling herdr-peer: the one place that knows the alias table and the name format."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'herdr-peer')
+    sys.dont_write_bytecode = True
+    loader = SourceFileLoader('herdr_peer', path)
+    mod = module_from_spec(spec_from_loader('herdr_peer', loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def check_names(opt):
+    try:
+        valid = peer_tool().valid_name
+    except OSError:
+        print('error: herdr-peer is not next to herdr-agent-tree; names not checked', file=sys.stderr)
+        return 1
+    by = terminals()
+    allm = mains(by)
+    for m in opt.main:
+        if m not in allm:
+            raise Usage(f'--main {m}: not a Main (a parentless live terminal with live children); Mains: {sorted(allm)}')
+    sel = {m: k for m, k in allm.items() if not opt.main or m in opt.main}
+    pool = {k for ks in sel.values() for k in ks}
+    only, skip = resolve(opt.only, pool, by), resolve(opt.skip, pool, by)
+    checked = bad = 0
+    for m, kids in sorted(sel.items()):
+        for a in kids:
+            if a in skip or (only and a not in only) or is_panel(by[a]):
+                continue
+            checked += 1
+            if not valid(str(by[a].get('name'))):
+                bad += 1
+                print(f'NAME  {a:18} {str(by[a].get("name")):24} main={m}  (want <role>_<alias>[_N])')
+    print(f'names: checked={checked} mismatch={bad}')
+    return 1 if bad else 0
+
+
 def run(opt):
+    if opt.check_names:
+        return check_names(opt)
     st = j('herdr-app', 'status')
     by, loc, members, active = state()
     allm = mains(by)
@@ -345,7 +393,10 @@ def main(argv):
     ad.add_argument('--no-adopt', action='store_true', help='accepted for compatibility; adopt is off by default')
     ap.add_argument('--switch-layout', action='store_true')
     ap.add_argument('--move-across-spaces', action='store_true')
+    ap.add_argument('--check-names', action='store_true')
     opt = ap.parse_args(argv)
+    if opt.check_names and (opt.apply or opt.adopt or opt.switch_layout or opt.move_across_spaces):
+        ap.error('--check-names only reads; use it with --main, --skip and --only')
     try:
         return run(opt)
     except Usage as e:

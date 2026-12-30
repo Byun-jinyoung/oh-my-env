@@ -27,7 +27,7 @@ function findNode(node, id) {
 
 const isNarrowSidebar = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
-// 4-tier usage color scale: green (<50%) -> yellow (50-74%) -> orange (75-89%) -> red (>=90%).
+// 4-tier scale on the share left: green (>=50%) -> yellow (26-49%) -> orange (11-25%) -> red (<=10%).
 function riskColor(t, level) {
   if (level === "critical") return "#f87171";
   if (level === "warn") return "#fb923c";
@@ -35,6 +35,9 @@ function riskColor(t, level) {
   if (level === "ok") return "#4ade80";
   return t.dim;
 }
+
+// Digits and nicknames line up only in a monospace face.
+const monoFont = (cx) => cx?.theme?.()?.typography?.mono || "Menlo";
 
 function agentIcon(src, size = 14) {
   return src ? image(src).w(size).h(size).flex_none() : null;
@@ -135,12 +138,16 @@ export default class AgentUsage extends View {
                 div()
                   .text_size(10)
                   .truncate()
-                  .text_color(r.pct != null ? riskColor(t, r.level) : t.dim)
-                  .child(r.pct != null ? `${r.pct}%` : "--"),
+                  .text_color(r.left != null ? riskColor(t, r.level) : t.dim)
+                  .child(r.railValue),
               ),
           ),
         );
     }
+
+    const mono = monoFont(cx);
+    // Fixed slots (name, value, reset) keep the three rows in columns, also when a value is empty.
+    const slot = (text, color) => div().w(40).flex_none().font_family(mono).text_size(10.5).text_color(color).child(text);
 
     return v_flex()
       .id("usage-side-box")
@@ -167,25 +174,20 @@ export default class AgentUsage extends View {
               h_flex()
                 .flex_1()
                 .min_w(0)
-                .gap(5)
+                .gap(6)
                 .items_center()
                 .children(
-                  r.items.flatMap((it, idx) => {
-                    const col = riskColor(t, it.level);
-                    const chip = h_flex()
+                  r.items.map((it) =>
+                    h_flex()
+                      .flex_none()
                       .gap(4)
                       .items_center()
-                      .child(div().size(6).rounded(3).flex_none().bg(col))
-                      .child(div().text_size(11).text_color(it.level === "none" ? t.dim : col).child(it.text));
-                    return idx === 0
-                      ? [chip]
-                      : [div().text_size(10.5).text_color(t.dim).child("·"), chip];
-                  }),
+                      .child(slot(it.name, t.dim).truncate())
+                      .child(slot(it.value, it.level === "none" ? t.dim : riskColor(t, it.level)).text_right()),
+                  ),
                 ),
             )
-            .when(Boolean(r.reset), (el) =>
-              el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(r.reset)),
-            ),
+            .child(slot(r.reset, t.dim).text_right()),
         ),
       );
   }
@@ -194,6 +196,18 @@ export default class AgentUsage extends View {
     const rows = buildDialogRows(snap, now);
     const ageSec = snap?.at ? Math.max(0, Math.floor((now - snap.at) / 1000)) : null;
     const ageLabel = ageSec == null ? "never" : ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m ago`;
+
+    const mono = monoFont(cx);
+    const cell = (w) =>
+      h_flex()
+        .w(110)
+        .flex_none()
+        .justify_end()
+        .gap(6)
+        .font_family(mono)
+        .text_size(12)
+        .child(div().w(44).flex_none().text_right().text_color(w.level === "none" ? t.dim : riskColor(t, w.level)).child(w.value))
+        .child(div().w(56).flex_none().text_right().text_color(t.dim).child(w.reset));
 
     return v_flex()
       .id("usage-dialog")
@@ -243,12 +257,13 @@ export default class AgentUsage extends View {
       )
       .child(
         h_flex()
-          .px(10)
+          .px(11)
+          .gap(8)
           .text_size(11)
           .text_color(t.dim)
           .child(div().flex_1().child("Account / Bucket"))
-          .child(div().w(120).child("5-Hour"))
-          .child(div().w(120).child("Weekly"))
+          .child(div().w(110).text_right().child("5-Hour left"))
+          .child(div().w(110).text_right().child("Weekly left"))
           .child(div().w(120).text_right().child("State")),
       )
       .children(
@@ -277,25 +292,14 @@ export default class AgentUsage extends View {
                 .child(
                   h_flex()
                     .flex_1()
+                    .min_w(0)
                     .items_center()
                     .gap(7)
                     .when(Boolean(r.icon), (el) => el.child(agentIcon(r.icon, 15)))
-                    .child(div().text_size(12.5).font_semibold().child(r.title)),
+                    .child(div().flex_1().min_w(0).text_size(12.5).font_semibold().child(r.title)),
                 )
-                .child(
-                  div()
-                    .w(120)
-                    .text_size(12)
-                    .text_color(r.fiveHourLevel === "none" ? t.dim : riskColor(t, r.fiveHourLevel))
-                    .child(r.fiveHourText),
-                )
-                .child(
-                  div()
-                    .w(120)
-                    .text_size(12)
-                    .text_color(r.weekLevel === "none" ? t.dim : riskColor(t, r.weekLevel))
-                    .child(r.weekText),
-                )
+                .child(cell(r.fiveHour))
+                .child(cell(r.week))
                 .child(div().w(120).text_size(11.5).text_right().text_color(badgeColor).child(r.badge)),
             )
             .when(r.status === "ready" && r.level !== "none", (el) =>
@@ -309,7 +313,7 @@ export default class AgentUsage extends View {
                     div()
                       .h(4)
                       .rounded(2)
-                      .w(`${Math.max(2, Math.min(100, Math.round(r.barPct)))}%`)
+                      .w(`${r.barPct > 0 ? Math.max(2, r.barPct) : 0}%`)
                       .bg(riskColor(t, r.level)),
                   ),
               ),

@@ -77,8 +77,9 @@ herdr-xmsg doctor [--project <id>] [--local-only] [--mem] [--json]
 
 ### Host limits, roles, and retention
 
-- Defaults: 8 members, 2 per host (4 for `local`), `lcdd-master` denied,
-  `strict_hosts` off. An unknown key or bad type in `limits` fails closed.
+- Defaults: 8 members, 2 per host (4 for `local`), no host denied,
+  `strict_hosts` off. A project created earlier keeps the `denied_hosts` it
+  stored. An unknown key or bad type in `limits` fails closed.
 - Denied or disabled hosts (and unlisted ones under `--strict-hosts on`) are
   never registered, synced, or woken, and `doctor` (including `--mem`) does not
   probe them; invalid `limits` stop all `--mem` remote probes. A route with an
@@ -93,6 +94,27 @@ herdr-xmsg doctor [--project <id>] [--local-only] [--mem] [--json]
   is capped at 512 KiB.
 - `doctor` reports over-capacity, denied, and read-only violations; `--mem` adds
   local viewer/cache and remote host memory use.
+
+## Spaces and code differences (Mac Hub)
+
+```sh
+herdr-xmsg space-discover [--name <text>] [--host <machine>]          # read only, no project
+herdr-xmsg --project <id> space-bind --host <machine> --space <sp...> \
+  [--repo '~/dir'] [--mac-repo '~/dir']                               # --repo: clone on <machine>
+herdr-xmsg --project <id> space-unbind --host <machine> --space <sp...>
+herdr-xmsg --project <id> sync-plan [--host <machine>] [--manifest]   # read only
+herdr-xmsg --project <id> sync-status [--local-only]                  # read only
+```
+
+- A space is `(machine, space id)`; its name is for search only. It belongs to
+  one project. Binding registers no member and sends nothing.
+- `sync-plan` and `sync-status` only **show** differences: nothing is fetched,
+  merged or copied. `sync` still moves messages only.
+- `eligible` needs one side ahead, same origin and branch, no changed or
+  untracked files, and samples (`tests/fixtures/`, `samples/`) within
+  2 MiB/file and 10 MiB in total.
+- Exit `1` means a query failed or gave a malformed answer; do not read the
+  other rows as a full result.
 
 ## Remote Peer (`herdr-xmsg-peer`)
 

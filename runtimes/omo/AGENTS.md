@@ -10,6 +10,7 @@
 ## 띄우기 (모든 머신 공통)
 ```sh
 hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하면 parent가 자동으로 main이 된다
+# claude·codex·agy peer는 hc run 대신 아래 herdr-peer 규칙을 따른다(이름을 직접 짓지 않는다)
 ```
 - `--name`은 `a-z 0-9 - _` 조합으로 1-32자이며, 실행 중인 터미널끼리 겹치면 안 된다. main 밖에서 띄우면 `--parent <main 주소>`를 붙이고, `--no-parent`는 쓰지 않는다.
 - **금지 1:** `--keep`, `--label herdr.space=…`, `--label herdr.tab=…`. tab id를 지어내도 탭이 생기지 않고 main 탭에 split으로 몰린다(2026-11-11 lcdd-master에서 10개 실측).
@@ -17,8 +18,9 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - **사용자가 herdr-app 새 탭으로 띄운 peer**는 hc에서 `parent`가 null이고 바꿀 수 없다. main은 그 peer마다 `hc label <주소> herdr.parent=$HC_TERMINAL_ID`를 붙인다. Mac의 `my-agents`가 이 라벨을 부모로 써서 트리를 그린다. 이 라벨은 사이드바 표시용일 뿐이며, `hc wait --children`과 부모 종료 시 함께 종료되는 동작에는 반영되지 않는다.
 
 <!-- shared:peer-start -->
-- Start a peer from the Main terminal: `hc run --bg --name <name> -- <command>`. The parent is recorded, which gives the tree.
-- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `hc run` and asks the user to run `herdr-agent-tree --apply` on the Mac.
+- Start a peer from the Main terminal: `herdr-peer --role <role> -- <cli> --model <id> [args]`. It names the peer `<role>_<alias>` from the model (`_2`, `_3` … when taken), records the parent, which gives the tree, and checks the result. Do not pick the name yourself and do not call `hc run` for a peer.
+- After exit 1, run `hc ls` before anything else: the peer may already be running.
+- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `herdr-peer` and asks the user to run `herdr-agent-tree --apply` on the Mac.
 - Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.
 - Never `terminal.park` while the goal is tree and tab: it removes the tab.
 <!-- /shared:peer-start -->

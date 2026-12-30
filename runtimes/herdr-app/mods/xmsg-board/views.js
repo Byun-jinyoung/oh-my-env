@@ -59,6 +59,7 @@ export function renderHeader(v, t, summary, triage) {
         .when(Boolean(v.board) && status !== "active", (el) => el.child(badge(t, status, projectStatusColor(t, status))))
         .when(pending > 0, (el) => el.child(badge(t, `${pending} pending`, t.blocked)))
         .when(summary.errorMembers > 0, (el) => el.child(badge(t, `${summary.errorMembers} err`, t.ansi1)))
+        .when(Boolean(v.opsStatus), (el) => el.child(badge(t, v.opsStatus.label, v.opsStatus.state === "UP" ? t.ansi2 : v.opsStatus.state === "DOWN" ? t.ansi1 : t.blocked)))
         .child(div().flex_1())
         .child(
           actionBtn(

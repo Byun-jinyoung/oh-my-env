@@ -26,7 +26,7 @@ DEFAULT_LIMITS = {
     "max_total_members": 8,
     "default_host_cap": 2,
     "strict_hosts": False,
-    "denied_hosts": ["lcdd-master"],
+    "denied_hosts": [],
     "hosts": {"local": {"max_members": 4, "allow_write": True, "enabled": True}},
 }
 

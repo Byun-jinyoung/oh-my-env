@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Start a peer under this Main with a name that says its role and model: <role>_<alias>[_N].
+
+Usage: herdr-peer --role ROLE [--parent ADDR] -- <claude|codex|agy> --model <id> [args...]
+       herdr-peer --role ROLE [--parent ADDR] -- herdr-usage launch --account <p>:<id> -- <claude|codex> ...
+
+The alias comes from the model the command asks for (table below); the parent defaults to this terminal
+(HC_TERMINAL_ID) and must be a live Main (no parent of its own). A taken name gets _2 .. _99. Nothing else is
+retried: after a timeout or an unreadable answer the peer may already be running.
+Exit 0 started and verified, 1 start or verification failed, 2 bad input (nothing started)."""
+import json, os, re, subprocess, sys
+
+ALIASES = {
+    'claude-opus-5-6': 'opus56', 'claude-opus-5-5': 'opus55',
+    'claude-sonnet-5-6': 'sonnet56', 'claude-sonnet-5-5': 'sonnet55',
+    'claude-fable-5-2': 'fable52', 'claude-haiku-5-5': 'haiku55',
+    'gpt-6.3-astra': 'astra63', 'gpt-6.2-astra': 'astra62', 'gpt-6.2-sol': 'sol62', 'gpt-6.1-sol': 'sol61',
+    'gemini-helium-high': 'heliumhigh', 'gemini-4-neon-high': 'neonhigh', 'gemini-4-neon-xhigh': 'neonxhigh',
+    'gemini-4-carbon-high': 'carbonhigh', 'gemini-4-hydrogen-high': 'hydrogenhigh',
+}
+CLIS = ('claude', 'codex', 'agy')
+ROLE = re.compile(r'[a-z][a-z0-9-]*')
+NAME = re.compile(r'[a-z0-9_-]{1,32}')
+SEAT = re.compile(r'(claude|codex):[a-z0-9][a-z0-9_-]{0,63}')  # the ids herdr-usage accepts
+MODEL_PREFIX = {'claude': 'claude-', 'codex': 'gpt-', 'agy': 'gemini-'}
+LAST_NUMBER = 99
+TIMEOUT = 60
+
+
+class Bad(Exception):
+    pass
+
+
+class Failed(Exception):
+    pass
+
+
+def valid_name(name):
+    """True for <role>_<alias>[_N] as this tool writes it."""
+    part = name.split('_')
+    return bool(NAME.fullmatch(name) and len(part) in (2, 3) and ROLE.fullmatch(part[0])
+                and not part[0].startswith('oms-panel') and part[1] in ALIASES.values()
+                and (len(part) == 2 or (re.fullmatch(r'[1-9][0-9]*', part[2]) and 2 <= int(part[2]) <= LAST_NUMBER)))
+
+
+def cli_of(cmd):
+    """(cli, its arguments), looking through one `herdr-usage launch` seat wrapper."""
+    if not cmd:
+        raise Bad('no command after --')
+    prog, rest, seat = os.path.basename(cmd[0]), cmd[1:], None
+    if prog == 'herdr-usage':
+        if rest[:1] != ['launch'] or '--' not in rest:
+            raise Bad('only `herdr-usage launch --account <p>:<id> -- <cli> ...` is accepted')
+        cut = rest.index('--')
+        opts, inner = rest[1:cut], rest[cut + 1:]
+        if len(opts) == 2 and opts[0] == '--account':
+            seat = opts[1]
+        elif len(opts) == 1 and opts[0].startswith('--account='):
+            seat = opts[0].partition('=')[2]
+        if not seat or not SEAT.fullmatch(seat) or not inner:
+            raise Bad('herdr-usage launch needs exactly --account <claude|codex>:<id> before -- and a command after it')
+        prog, rest = os.path.basename(inner[0]), inner[1:]
+        if seat.partition(':')[0] != prog:
+            raise Bad(f'account {seat!r} does not belong to {prog!r}')
+    if prog not in CLIS:
+        raise Bad(f'{prog!r} is not one of {", ".join(CLIS)}')
+    return prog, rest
+
+
+def model_of(cli, args):
+    """The one model the options ask for. Text after `--` is a prompt and is never searched."""
+    args = args[:args.index('--')] if '--' in args else args
+    flags = ('--model', '-m') if cli == 'codex' else ('--model',)
+    found = []
+    for i, a in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ''
+        if a in flags:
+            found.append(nxt)
+        elif a.startswith('--model='):
+            found.append(a[8:])
+        elif cli == 'codex' and a.startswith('-m') and len(a) > 2:
+            found.append(a[2:].lstrip('='))
+        elif cli == 'codex':
+            conf = nxt if a in ('-c', '--config') else a[9:] if a.startswith('--config=') else a[2:] if a.startswith('-c') else ''
+            if conf.lstrip('=').split('=')[0].strip(' "\'') == 'model':
+                raise Bad('a config override of `model` is not accepted; use -m <id>')
+    if len(found) != 1:
+        raise Bad(f'need exactly one model option, found {len(found)}')
+    known = sorted(m for m in ALIASES if m.startswith(MODEL_PREFIX[cli]))
+    if found[0] not in known:
+        raise Bad(f'model {found[0]!r} has no alias for {cli}; known: {", ".join(known)}')
+    return found[0]
+
+
+def names(role, alias):
+    if not ROLE.fullmatch(role) or role.startswith('oms-panel'):
+        raise Bad(f'role {role!r}: use [a-z][a-z0-9-]*, and oms-panel is reserved')
+    base = f'{role}_{alias}'
+    if not NAME.fullmatch(base):
+        raise Bad(f'{base!r} is longer than 32 characters; choose a shorter role')
+    yield base
+    for n in range(2, LAST_NUMBER + 1):
+        name = f'{base}_{n}'
+        if not NAME.fullmatch(name):
+            raise Bad(f'{base!r} is taken and {name!r} is longer than 32 characters; choose a shorter role')
+        yield name
+
+
+def answer(text):
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def hc(*args):
+    try:
+        return subprocess.run(['hc', *args], capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Failed(f'hc {args[0]} did not answer in {TIMEOUT} s')
+    except OSError as e:
+        raise Failed(f'cannot run hc ({type(e).__name__})')
+
+
+def check_parent(parent):
+    r = hc('get', parent, '--json')
+    t = answer(r.stdout)
+    if r.returncode or t.get('state') != 'live':
+        raise Bad(f'parent {parent!r} is not a live terminal')
+    if '/' in parent or t.get('address') != parent:
+        raise Bad(f'parent {parent!r}: give the address of a terminal on this machine, as `hc ls` shows it')
+    if t.get('parent'):
+        raise Bad(f'parent {parent!r} is itself a sub-agent; only a Main starts peers')
+
+
+def start(role, parent, cmd):
+    cli, args = cli_of(cmd)
+    candidates = names(role, ALIASES[model_of(cli, args)])
+    first = next(candidates)
+    check_parent(parent)
+    name = first
+    while name:
+        try:
+            r = hc('run', '--bg', '--json', '--parent', parent, '--name', name, '--', *cmd)
+        except Failed as e:
+            raise Failed(f'{e}; {name!r} may be running, check `hc ls` before starting it again')
+        if r.returncode == 0:
+            break
+        err = answer(r.stderr).get('error')
+        err = err if isinstance(err, dict) else {}
+        if err.get('kind') != 'name_taken':
+            why = f'{err.get("kind")}: {err.get("message")}' if err else f'unreadable answer (rc={r.returncode})'
+            raise Failed(f'hc run failed, not retried: {why}; check `hc ls`')
+        name = next(candidates, None)
+    if not name:
+        raise Failed(f'{first!r} and every number up to {LAST_NUMBER} are taken')
+    address = answer(r.stdout).get('address')
+    if not isinstance(address, str) or not address:
+        raise Failed(f'hc run gave no address; {name!r} may be running, check `hc ls`')
+    left = f'{name!r} at {address} did not verify; it was left as it is, check `hc ls`'
+    try:
+        r = hc('get', address, '--json')
+    except Failed as e:
+        raise Failed(f'{left} ({e})')
+    t = answer(r.stdout)
+    seen = (t.get('address'), t.get('name'), t.get('parent'), t.get('state'))
+    if r.returncode or seen != (address, name, parent, 'live'):
+        raise Failed(f'{left} (rc={r.returncode}; address, name, parent, state = {seen})')
+    return {'address': address, 'name': name, 'parent': parent}
+
+
+def main(argv):
+    if argv[:1] in (['-h'], ['--help']):
+        print(__doc__)
+        return 0
+    try:
+        if '--' not in argv:
+            raise Bad('put the command after --')
+        cut = argv.index('--')
+        opts, cmd = argv[:cut], argv[cut + 1:]
+        got = {}
+        while opts:
+            flag = opts.pop(0)
+            if flag not in ('--role', '--parent') or flag in got or not opts:
+                raise Bad(f'unknown, repeated or empty option {flag!r}; only --role and --parent')
+            got[flag] = opts.pop(0)
+        parent = got.get('--parent') or os.environ.get('HC_TERMINAL_ID', '').strip()
+        if '--role' not in got:
+            raise Bad('--role is required')
+        if not parent:
+            raise Bad('not inside an hc terminal: give --parent <address>')
+        print(json.dumps(start(got['--role'], parent, cmd)))
+        return 0
+    except Bad as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    except Failed as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
