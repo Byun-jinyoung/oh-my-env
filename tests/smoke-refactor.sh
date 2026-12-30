@@ -2492,7 +2492,7 @@ grep -q '\[MISS\] OMO herdr agent-state extension' "$t34/doctor-ext.out" \
   || fail "[34] doctor did not detect missing OMO herdr extension"
 cp -a "$h34" "$t34/snapshot"
 run34
-diff -ru "$t34/snapshot" "$h34" >/dev/null \
+diff -ru "$t34/snapshot" "$h34" \
   || fail "[34] a second local config sync was not idempotent"
 grep -q 'https://herdr.dev/install.sh' "$ROOT/lib/sync/agent-clis.sh" \
   || fail "[34] Herdr installer is not wired"
@@ -3188,6 +3188,9 @@ cmp -s "$t39/keep-skill.orig" "$h39sl/.claude/skills/graphify/SKILL.md" \
   || fail "[39:sig-symlink] staging TMPDIR not cleaned up after SIGTERM"
 
 echo "[40] globally linked research-ppt finds the vault by content, not by its install path"
+if [ ! -d "$ROOT/skills/research-ppt" ]; then  # a link into the vault, which CI does not have
+  echo "  SKIP [40]: skills/research-ppt does not resolve here"
+else
 # sync links ~/.claude/skills/research-ppt to this checkout, whose parent is not a
 # vault; deriving the vault from the install path silently lost SecondBrain/ppt/*.
 t40="$TMP/t40"; h40="$t40/home"; v40="$h40/PROject/vault"; e40="$t40/empty"
@@ -3249,6 +3252,7 @@ for rt in .claude .agents; do
 done
 [ "$(readlink "$s40/.codex/skills/paper-analyzer")" = "$ROOT/skills/paper-analyzer/codex" ] \
   || fail "[40] paper-analyzer per-runtime variant lost: $(readlink "$s40/.codex/skills/paper-analyzer")"
+fi
 
 
 echo "[41] cua-driver MCP is wired into agy/claude/codex only where allowed, idempotently, and never over foreign config"
@@ -3293,6 +3297,12 @@ sync41() {
 }
 sum41() { cat "$h41/.gemini/config/mcp_config.json" "$h41/.claude.json" "$h41/.codex/config.toml" | cksum; }
 L41="$h41/.local/bin/cua-driver"
+f41() { d41="$TMP/t41f/$1"; mkdir -p "$d41/.gemini/config" "$d41/.codex" "$d41/.claude"; printf '{}\n' > "$d41/.claude.json"; }
+run41() { python3 -B "$ROOT/lib/sync/cua_driver_mcp.py" "$1" "$2" "$d41/.gemini/config/mcp_config.json" "$d41/.claude.json" "$d41/.codex/config.toml" "$d41/.claude"; }
+X41=/opt/x/cua-driver
+# runnp41 hides tomllib and tomli: Codex TOML must then be refused, never edited.
+runnp41() { python3 -B -c 'import runpy, sys; sys.modules["tomllib"] = sys.modules["tomli"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
+  "$ROOT/lib/sync/cua_driver_mcp.py" "$1" "$2" "$d41/.gemini/config/mcp_config.json" "$d41/.claude.json" "$d41/.codex/config.toml" "$d41/.claude"; }
 # Codex TOML is edited only with tomllib/tomli; a bare older python runs just the fail-closed cases below.
 if python3 -c 'import tomllib' 2>/dev/null || python3 -c 'import tomli' 2>/dev/null; then
 r41="$(sync41 mac-test)"; [ "$r41" = "0 0" ] || fail "[41] wire gave errors/warnings $r41: $(cat "$TMP/t41.doctor")"
@@ -3338,9 +3348,6 @@ r41="$(sync41 mac-test)"; [ "${r41%% *}" = 1 ] || fail "[41] malformed/foreign c
 grep -q "command = \"$L41\"" "$h41/.codex/config.toml" || fail "[41] codex not wired beside a broken sibling"
 
 # Review regressions (seq 815/820/825).
-f41() { d41="$TMP/t41f/$1"; mkdir -p "$d41/.gemini/config" "$d41/.codex" "$d41/.claude"; printf '{}\n' > "$d41/.claude.json"; }
-run41() { python3 -B "$ROOT/lib/sync/cua_driver_mcp.py" "$1" "$2" "$d41/.gemini/config/mcp_config.json" "$d41/.claude.json" "$d41/.codex/config.toml" "$d41/.claude"; }
-X41=/opt/x/cua-driver
 f41 malformed; printf '[mcp_servers.x\ncommand = "a"\n' > "$d41/.codex/config.toml"; k41="$(cksum < "$d41/.codex/config.toml")"
 if run41 wire "$X41" >/dev/null; then fail "[41] malformed TOML wired with rc 0"; fi
 [ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] malformed TOML rewritten"
@@ -3394,9 +3401,6 @@ for c41 in 'a = ["x" "y"]' 'foo = bar' 'a = 1\na = 2' '[t]\n[t]' 'd = 2026-02-31
   if run41 wire "$X41" >/dev/null; then fail "[41] malformed TOML '$c41' wired with rc 0"; fi
   [ "$(cksum < "$d41/.codex/config.toml")" = "$k41" ] || fail "[41] malformed TOML '$c41' rewritten"
 done
-# runnp41 hides tomllib and tomli: Codex TOML must then be refused, never edited.
-runnp41() { python3 -B -c 'import runpy, sys; sys.modules["tomllib"] = sys.modules["tomli"] = None; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' \
-  "$ROOT/lib/sync/cua_driver_mcp.py" "$1" "$2" "$d41/.gemini/config/mcp_config.json" "$d41/.claude.json" "$d41/.codex/config.toml" "$d41/.claude"; }
 f41 inline-other; printf 'mcp_servers = { serena = { command = "serena" } }\n' > "$d41/.codex/config.toml"; k41="$(cksum < "$d41/.codex/config.toml")"
 run41 retract "" >/dev/null || fail "[41] retract on an unrelated inline mcp_servers failed"
 o41="$(run41 wire "$X41")" && fail "[41] wire into an inline mcp_servers gave rc 0: $o41"
