@@ -16,6 +16,13 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - **금지 2:** 옛 `herdr` CLI(legacy server). 그 pane은 herdr-app에 보이지 않는다.
 - **사용자가 herdr-app 새 탭으로 띄운 peer**는 hc에서 `parent`가 null이고 바꿀 수 없다. main은 그 peer마다 `hc label <주소> herdr.parent=$HC_TERMINAL_ID`를 붙인다. Mac의 `my-agents`가 이 라벨을 부모로 써서 트리를 그린다. 이 라벨은 사이드바 표시용일 뿐이며, `hc wait --children`과 부모 종료 시 함께 종료되는 동작에는 반영되지 않는다.
 
+<!-- shared:peer-start -->
+- Start a peer from the Main terminal: `hc run --bg --name <name> -- <command>`. The parent is recorded, which gives the tree.
+- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `hc run` and asks the user to run `herdr-agent-tree --apply` on the Mac.
+- Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.
+- Never `terminal.park` while the goal is tree and tab: it removes the tab.
+<!-- /shared:peer-start -->
+
 ## 탭 만들기
 - 탭은 Mac의 herdr-app 명령으로만 생긴다. 원격 머신(lcdd-local, lcdd-server, lcdd-master, lcdd-ai-master)에는 `herdr-app`이 없고, `hc`에는 탭 명령이 없다. `hc keep`도 탭을 만드는 명령이 아니다.
 - **원격 main**은 띄우기까지만 하고 사용자에게 이렇게 알린다: "Mac에서 `herdr-agent-tree --apply`(필요하면 `--main <머신/주소>`)를 실행하면 탭이 생깁니다." 앱 구조를 조사하거나 다른 우회책을 시도하지 않는다.
@@ -25,7 +32,13 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 
 ## 공유 서버 CPU
 - 쓸 수 있는 CPU 수는 로그인 노드(Herdr 터미널이 도는 서버) 기준이다: lcdd-local 12개 중 6개(`0-5`), lcdd-server·lcdd-ai-master 24개 중 10개, lcdd-master 48개 중 10개(`0-9`). Herdr 터미널은 이 CPU 일부에만 올라간다. 보호 장치이지 sandbox가 아니며, 적용 뒤에 연 터미널에만 닿는다.
-- 계산 스레드·프로세스 수는 `nproc` 또는 `len(os.sched_getaffinity(0))`로 읽는다. `os.cpu_count()`는 상한을 무시하므로 쓰지 않는다. 근거·절차: vault `herdr/cpu-cap/README.md`.
+- 근거·절차: vault `herdr/docs/guide/cpu-cap.md`.
+
+<!-- shared:cpu-cap -->
+- Compute started from a Herdr terminal on a shared server is capped: 6 CPUs on lcdd-local, 10 on lcdd-server, lcdd-ai-master and lcdd-master.
+- Size workers from `nproc` or `len(os.sched_getaffinity(0))`, never `os.cpu_count()` (it ignores the cap and reports the whole host).
+- It is a guard, not a sandbox: terminals older than the cap, running tmux servers and plain `ssh` sessions are outside it. Do not call it an absolute limit.
+<!-- /shared:cpu-cap -->
 
 ## Background computer use (never take the user's mouse, keyboard or focus)
 - With the `cua-driver` MCP, use `delivery_mode="background"` (default). On macOS, if background input fails or an isolated canvas is needed, use `agent_display` + `set_window_frame` and remove the display when done.

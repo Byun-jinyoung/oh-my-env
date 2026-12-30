@@ -43,7 +43,14 @@ hc kill <addr> && hc rm <addr>            # stop, then remove the record
 ## Tabs and the sidebar tree (Mac)
 
 A peer must be (1) a child of main in the tree, (2) in its own tab, (3) shown once.
-After starting peers, create their tabs on the Mac with:
+<!-- shared:peer-start -->
+- Start a peer from the Main terminal: `hc run --bg --name <name> -- <command>`. The parent is recorded, which gives the tree.
+- The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `hc run` and asks the user to run `herdr-agent-tree --apply` on the Mac.
+- Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.
+- Never `terminal.park` while the goal is tree and tab: it removes the tab.
+<!-- /shared:peer-start -->
+
+Tab commands on the Mac:
 
 ```sh
 herdr-agent-tree              # dry run
@@ -57,7 +64,6 @@ Source and test live in the vault repo at `herdr/agent-tree/`; `runtimes/herdr-a
   Switch with `herdr-app do layout.switch '{"name":"my-layout"}'`, then
   `herdr-app do layout.show '{"id":"sidebar"}'`. Never hide the sidebar.
 - `space.select` takes JSON only: `herdr-app do space.select '{"id":"<space id>"}'`.
-- Never `terminal.park` while the goal is tree + tab: it removes the tab.
 - The agent cannot see the sidebar; ask the user to confirm what it shows.
 
 ## Status reporting (what makes the sidebar right)
@@ -68,22 +74,15 @@ Agents report state with OSC 7501 after asking the terminal `OSC 7501;?`.
 - Inside tmux (OMS panel main): tmux drops the query, so `herdr-tmux-osc` (tmux hooks
   in `~/.tmux.conf`) pipes each panel main pane, answers the query and relays the
   reports. It covers agents started after the pipe; restart an older agent.
-- OMS panel mouse (bridge in `~/.tmux.conf`, hook index `78`): OMS docs state
-  session `mouse on`, but OMS currently sets it only when opening orchestrator
-  windows (`docs/TERMINAL-PANEL.md:2697` drift). `client-attached`/`client-session-changed`
-  run `herdr-tmux-osc mouse` (exact managed helper path + args match; foreign
-  hooks already at index `78` are refused), atomically setting session-local
-  `mouse on` via `set-option -o` only when `@oms_panel_repo` is non-empty,
-  session env `OMS_PANEL_SESSION == #{session_name}`, and local `mouse` is unset,
-  recording `@oms_panel_mouse_bridge=was-unset` on changed sessions only (global
-  `mouse` and root bindings untouched).
-  Rollback (persistent): `setup.sh sync` rewrites `~/.tmux.conf` and runs
-  `herdr-tmux-osc install` unconditionally, so run (1) `herdr-tmux-osc uninstall-mouse`
-  first (while the bridge helper link still exists) to remove only owned `[78]`
-  hooks and atomically unset `mouse` only on sessions still `on` with
-  `@oms_panel_mouse_bridge=was-unset` (preserving C1/OMS/pre-existing/later
-  explicit choices; never run a blanket `set-option -u`), then (2) revert the
-  C3 commits in the `oh-my-env` source and run `setup.sh sync` (`[77]` stays).
+- OMS panel mouse: `client-attached`/`client-session-changed` hooks (tmux index `78`)
+  run `herdr-tmux-osc mouse`, which turns on session-local `mouse` only for OMS
+  panel sessions that had it unset, and marks them `@oms_panel_mouse_bridge=was-unset`
+  (global `mouse`, root bindings and foreign hooks stay as they are).
+  Rollback: first run `herdr-tmux-osc uninstall-mouse` while the helper link still
+  exists (removes only the owned `[78]` hooks and unsets `mouse` only where the
+  bridge set it; never a blanket `set-option -u`), then revert the source commits
+  and run `setup.sh sync`, which otherwise reinstalls the hooks (`[77]` stays).
+  Full conditions: oh-my-env `README.md`.
 - agy-app (Antigravity desktop): `agy-app-herdr` keeps a stand-in terminal named
   `agy-app` fed by agy hooks (`~/.gemini/config/hooks.json`, group `herdr-agy-app`).
   App tool-approval waits show as working (agy has no permission hook).
@@ -95,7 +94,11 @@ Check: `hc get <addr>` status, `herdr-app ls` (pane, space), `herdr-app status`.
 Viewers reuse one right `pane.split` per role and accept local paths or remote `<machine>:<path>` (`lcdd-local`, `lcdd-ai-master`, `lcdd-server`).
 
 - **Mac-only commands**: `viewer-image`, `viewer-3d`, `viewer-html`, `viewer-pdf`, `pymol-render`, and `viewer-fetch` run only on the Mac (where `herdr-app` lives). Never invoke them on a remote Linux server.
-- **From a remote Linux server session (`lcdd-*`)**: run `herdr-view <file>` (never `viewer-html`/`viewer-image`/`viewer-3d`). It sets `herdr.view` via `hc label` so the Mac `viewer-view` block mod automatically opens the file in the right pane of that terminal's working space/tab (and prints a Cmd-clickable fallback link).
+<!-- shared:remote-viewer -->
+- On a remote Linux server, show a file with `herdr-view <file>`; never `viewer-image`, `viewer-3d`, `viewer-html` or `viewer-pdf`, which are Mac only.
+- `herdr-view` asks the Mac to open the file next to that terminal and prints a Cmd-clickable path (`--print` only prints).
+- A PDF has no Cmd-click handler: run `herdr-view` again to retry.
+<!-- /shared:remote-viewer -->
 
 ```sh
 viewer-image <path | machine:path>                             # Mac-only: Native GPUI image (0 Chrome RAM)
@@ -126,13 +129,25 @@ herdr-usage launch --account <claude|codex>:<id> -- <cmd> [...]  # run a CLI und
 
 ## CPU cap on shared hosts
 
-Usable CPU counts are per login node (the server Herdr terminals run on): lcdd-local 6 of 12 CPUs (`0-5`), lcdd-server and lcdd-ai-master 10 of 24, lcdd-master 10 of 48 (`0-9`). Herdr terminals are kept on that subset. It is a guard, not a sandbox: it covers terminals opened after it is applied, not existing terminals, their tmux servers, or work started from them.
-To size workers read `nproc` or `len(os.sched_getaffinity(0))`; never `os.cpu_count()` (it ignores the cap). Source and usage: vault `herdr/cpu-cap/`; `runtimes/herdr-app/bin/herdr-cpu-cap` is the byte-identical copy and is not installed by sync.
+<!-- shared:cpu-cap -->
+- Compute started from a Herdr terminal on a shared server is capped: 6 CPUs on lcdd-local, 10 on lcdd-server, lcdd-ai-master and lcdd-master.
+- Size workers from `nproc` or `len(os.sched_getaffinity(0))`, never `os.cpu_count()` (it ignores the cap and reports the whole host).
+- It is a guard, not a sandbox: terminals older than the cap, running tmux servers and plain `ssh` sessions are outside it. Do not call it an absolute limit.
+<!-- /shared:cpu-cap -->
+
+Per login node: lcdd-local 6 of 12 CPUs (`0-5`), lcdd-server and lcdd-ai-master 10 of 24, lcdd-master 10 of 48 (`0-9`).
+Source and usage: vault `herdr/docs/guide/cpu-cap.md`; `runtimes/herdr-app/bin/herdr-cpu-cap` is the byte-identical copy and is not installed by sync.
 
 ## Managed files
 
-All of the above is installed by oh-my-env `setup.sh sync` from
-`runtimes/herdr-app/`; edit there, not in the installed copies. Files that
-also exist in the vault `herdr/` tree (viewers, xmsg, usage, go-to,
-agent-tree) are edited in the vault first and copied here byte-identically.
+All of the above is installed by oh-my-env `setup.sh sync` from `runtimes/herdr-app/`.
+Files that also exist in the vault `herdr/` tree (viewers, xmsg, usage, go-to,
+agent-tree) follow the rule below; files only in oh-my-env are edited there.
+
+<!-- shared:deploy-parity -->
+- Edit the source in vault `herdr/`, copy it byte-identical into oh-my-env `runtimes/herdr-app/`, and check with `cmp`.
+- Never edit an installed copy (`~/.local/bin`, `~/.config/herdr-app`).
+- `setup.sh sync` installs on one machine; each run and each remote write needs the user's approval.
+<!-- /shared:deploy-parity -->
+
 Per-feature guides, specs and the current handoff: vault `herdr/README.md`.
