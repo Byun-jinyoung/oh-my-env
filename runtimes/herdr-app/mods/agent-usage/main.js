@@ -146,10 +146,22 @@ export default class AgentUsage extends View {
     }
 
     const mono = monoFont(cx);
-    // Fixed slots keep the three rows in columns, also when a value is empty. A name sits against its own value and a
-    // rule parts the two seats, so one seat's share never reads as the next seat's. 38 px holds "100%!*".
+    // One line per seat in fixed slots: each share sits beside its own name and its own weekly reset.
+    // 44 px holds "100%!*", 72 px holds a 10-column name.
     const slot = (width, text, color) => div().w(width).flex_none().font_family(mono).text_size(10.5).text_color(color).child(text);
+    const seatLine = (row, it, i) =>
+      h_flex()
+        .id(`usage-seat-${row.id}-${i}`)
+        .h(16)
+        .gap(8)
+        .items_center()
+        .child(i === 0 && row.icon ? agentIcon(row.icon, 15) : div().w(15).flex_none())
+        .child(slot(72, it.name, t.dim).text_right().truncate())
+        .child(slot(44, it.value, it.level === "none" ? t.dim : riskColor(t, it.level)).text_left())
+        .child(div().flex_1())
+        .child(slot(46, it.reset, t.dim).text_right());
 
+    // 124 px in all; the usage-side node of the layout has to be at least that tall.
     return v_flex()
       .id("usage-side-box")
       .size_full()
@@ -164,33 +176,13 @@ export default class AgentUsage extends View {
       .hover((s) => s.bg(t.hover))
       .on_click(() => run("mod.open", { name: "agent-usage" }))
       .children(
-        rows.map((r) =>
-          h_flex()
-            .id(`usage-row-${r.id}`)
-            .h(19)
-            .gap(7)
-            .items_center()
-            .when(Boolean(r.icon), (el) => el.child(agentIcon(r.icon, 15)))
-            .child(
-              h_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(6)
-                .items_center()
-                .children(
-                  r.items.flatMap((it, i) => [
-                    ...(i ? [div().w(1).h(10).flex_none().bg(t.border)] : []),
-                    h_flex()
-                      .flex_none()
-                      .gap(3)
-                      .items_center()
-                      .child(slot(40, it.name, t.dim).text_right().truncate())
-                      .child(slot(38, it.value, it.level === "none" ? t.dim : riskColor(t, it.level)).text_left()),
-                  ]),
-                ),
-            )
-            .child(slot(38, r.reset, t.dim).text_right()),
-        ),
+        rows.flatMap((row, i) => [
+          ...(i ? [div().w_full().h(1).flex_none().bg(t.border)] : []),
+          v_flex()
+            .id(`usage-row-${row.id}`)
+            .gap(1)
+            .children(row.items.map((it, k) => seatLine(row, it, k))),
+        ]),
       );
   }
 
