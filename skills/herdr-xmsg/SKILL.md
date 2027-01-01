@@ -104,15 +104,24 @@ herdr-xmsg --project <id> space-bind --host <machine> --space <sp...> \
 herdr-xmsg --project <id> space-unbind --host <machine> --space <sp...>
 herdr-xmsg --project <id> sync-plan [--host <machine>] [--manifest]   # read only
 herdr-xmsg --project <id> sync-status [--local-only]                  # read only
+herdr-xmsg --project <id> sync-apply --direction server-to-mac|mac-to-server \
+  [--host <machine>] [--space <sp...>] [--apply] [--ff]              # dry run without --apply
 ```
 
 - A space is `(machine, space id)`; its name is for search only. It belongs to
   one project. Binding registers no member and sends nothing.
 - `sync-plan` and `sync-status` only **show** differences: nothing is fetched,
   merged or copied. `sync` still moves messages only.
-- `eligible` needs one side ahead, same origin and branch, no changed or
-  untracked files, and samples (`tests/fixtures/`, `samples/`) within
-  2 MiB/file and 10 MiB in total.
+- `eligible` needs one side ahead, same origin and branch, no changed files, no
+  untracked files other than the five patterns `.DS_Store`, `.claude/`,
+  `.codegraph/`, `.serena/`, `.omo/`, and samples (`tests/fixtures/`,
+  `samples/`) within 2 MiB/file and 10 MiB in total.
+- `sync-apply` copies committed work between the two clones. With `--apply` the
+  other side's commits land in `refs/xmsg/<project>/<host>/<space>` and files are
+  left alone; `--ff` (server-to-mac only) also moves the Mac branch forward. It
+  refuses changed or other untracked files on either side, new history with a
+  symlink, submodule, LFS pointer or a file over 2 MiB, samples over 10 MiB, and
+  a transfer over 7 MiB. It writes: run the dry run first.
 - Exit `1` means a query failed or gave a malformed answer; do not read the
   other rows as a full result.
 

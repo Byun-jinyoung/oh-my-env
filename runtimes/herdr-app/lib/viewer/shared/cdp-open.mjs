@@ -11,6 +11,7 @@ import {
   guardAppHome,
   resolveAppHome,
   resolveTerminalPane,
+  resolveTerminalPlace,
   splitPaneWithRetry,
 } from "../../shared/launcher.mjs";
 import { KINDS } from "./kinds.mjs";
@@ -146,19 +147,25 @@ export function createCdpLauncher({
       return console.log(JSON.stringify({ ok: true, dryRun: true, open: what, assets, watch, allowNet, mod: installed() ? "installed, used as it is" : "would be copied in" }));
     }
     install(false);
-    const { views } = await engine();
-    if (!views || rawLink?.source?.needSplit) {
-      const pane = rawLink?.source?.pane || resolveTerminalPane((args) => herdr(...args));
+    // Each tab has its own page in the engine: a click names the tab, a command finds the one it runs in.
+    const place = rawLink ? (rawLink.source ?? {}) : (resolveTerminalPlace((args) => herdr(...args)) ?? {});
+    const scope = place.tab || "default";
+    await engine();
+    const views = async () => (await ask({ t: "views", scope })).views;
+    if (!(await views()) || rawLink?.source?.needSplit) {
+      const pane = place.pane || resolveTerminalPane((args) => herdr(...args));
       const before = JSON.parse(herdr("status")).focused_pane;
       await split(2500, pane, {
         splitDir: "right",
         autoLayout: true,
         ...(pane ? { sourcePane: pane } : {}),
-        ...(rawLink?.source?.tab ? { sourceTab: rawLink.source.tab } : {}),
+        ...(place.tab ? { sourceTab: place.tab } : {}),
       });
       if (before) herdr("do", "pane.focus", JSON.stringify({ pane: before }));
+      // Give the new pane time to connect, so a second open right behind this one does not split again.
+      for (let i = 0; i < 60 && !(await views()); i++) await sleep(50);
     }
-    const result = await ask({ t: "open", ...what, assets, watch, allowNet, wait: !clicked });
+    const result = await ask({ t: "open", scope, ...what, assets, watch, allowNet, wait: !clicked });
     console.log(JSON.stringify(result));
     if (!result.ok) process.exitCode = 1;
   }

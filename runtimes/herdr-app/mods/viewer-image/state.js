@@ -24,6 +24,35 @@ export function normalizeTarget(raw, nonce = 0) {
   };
 }
 
+/** Where the image of one tab is kept. Viewers without a tab share the default one. */
+export const targetKey = (tab) => `viewer.image.target.${tab || "default"}`;
+
+/** Shows `payload` in the image viewer of `tab`, splitting one off `pane` when that tab has none that follows it. */
+export function deliverImage({ panes, shared, setShared, run }, payload, { tab = null, pane = null, focus = false } = {}) {
+  const key = targetKey(tab);
+  const reads = shared(key) != null; // a viewer of this tab made the key, so it follows it
+  const existing = panes().find((p) => p.mod === "viewer-image" && (!tab || p.tab === tab));
+  setShared(key, payload);
+  if (existing && reads) {
+    if (focus) run("pane.focus", { pane: existing.pane });
+    return;
+  }
+  run("pane.split", {
+    direction: "right",
+    mod: "viewer-image",
+    ...(pane ? { pane } : {}),
+    props: {
+      ...payload,
+      splitDir: "right",
+      autoLayout: true,
+      ...(pane ? { sourcePane: pane } : {}),
+      ...(tab ? { sourceTab: tab } : {}),
+    },
+  });
+  // A viewer opened without a tab (palette, older launcher) reads another key: the new pane takes its place.
+  if (tab && existing) run("pane.close", { pane: existing.pane });
+}
+
 /** Resolve viewer-fetch executable path from props, shared state, or ~/.local/bin/viewer-fetch. */
 export function resolveFetcherBin(modProps, sharedBin, userHome = null) {
   const p = modProps && typeof modProps === "object" ? modProps : {};

@@ -26,16 +26,19 @@ import {
   buildPdfArgs,
   clampScale,
   computeDisplaySize,
+  deliverImage,
   formatHeaderMeta,
   normalizeTarget,
   parseFetchResult,
   parsePdfResult,
   resolveFetcherBin,
   resolvePdfBin,
+  targetKey,
   turnPage,
 } from "./state.js";
 
 const FETCH_TIMEOUT_MS = 120000; // > viewer-fetch 110 s total helper deadline
+const LAUNCH_FRESH_MS = 30000; // target.json older than this is history, not a request
 
 export default class ViewerImage extends View {
   init(_props, cx) {
@@ -57,6 +60,10 @@ export default class ViewerImage extends View {
     this.splitDir = initProps.splitDir === "down" ? "down" : "right";
     this.sourcePane = initProps.sourcePane ?? null;
     this.sourceTab = initProps.sourceTab ?? null;
+    this.sharedKey = targetKey(this.sourceTab);
+    this.ownerKey = `viewer.image.owner.${this.sourceTab || "default"}`;
+    this.owner = `${Date.now()}-${Math.random()}`;
+    this.moving = false;
     this.autoLayout = initProps.autoLayout ?? false;
     this.estTabSize = null;
     this.autoDone = false;
@@ -72,12 +79,23 @@ export default class ViewerImage extends View {
         setShared("viewer.fetchBin", initProps.fetcher.trim());
       }
       const seeded = normalizeTarget(initProps, Date.now());
-      if (seeded) setShared("viewer.image.target", seeded);
+      if (seeded) setShared(this.sharedKey, seeded);
+      // The key tells writers that a viewer follows this tab, also before there is an image.
+      else if (shared(this.sharedKey) == null) setShared(this.sharedKey, {});
+      setShared(this.ownerKey, this.owner);
     }
 
     this.listenCommands(cx);
     const initial = this.desiredTarget();
     if (initial) this.loadTarget(initial, cx);
+  }
+
+  // A closed viewer gives its tab's key up, or a later palette viewer there would be taken for one that follows it.
+  // Only the newest viewer of the tab owns the key: closing an older one leaves it alone.
+  close() {
+    if (this.moving || checking() || shared(this.ownerKey) !== this.owner) return;
+    setShared(this.sharedKey, null);
+    setShared(this.ownerKey, null);
   }
 
   listenCommands(cx) {
@@ -99,12 +117,22 @@ export default class ViewerImage extends View {
       const raw = await readTextFile(`${appHome()}/viewer-cache/image/target.json`);
       if (raw) {
         const data = JSON.parse(raw);
-        const next = normalizeTarget(data, Date.now());
-        if (next) {
+        const next = normalizeTarget(data);
+        // The launcher names the tab it ran in, if it could tell; whichever viewer hears the command passes it on.
+        // Without a tab the request is for the viewers that have none, never for a tab's own.
+        const tab = typeof data.sourceTab === "string" && data.sourceTab ? data.sourceTab : null;
+        const elsewhere = tab !== (this.sourceTab ?? null);
+        // target.json stays on disk: only a request made just now is one.
+        const age = Date.now() - data.nonce;
+        if (next && Number.isFinite(data.nonce) && age >= 0 && age <= LAUNCH_FRESH_MS) {
           if (typeof data.fetcher === "string" && data.fetcher.trim()) {
             setShared("viewer.fetchBin", data.fetcher.trim());
           }
-          setShared("viewer.image.target", next);
+          if (elsewhere) {
+            deliverImage({ panes, shared, setShared, run }, next, { tab, pane: data.sourcePane ?? null });
+            return;
+          }
+          setShared(this.sharedKey, next);
           this.loadTarget(next, cx, true);
           return;
         }
@@ -116,7 +144,7 @@ export default class ViewerImage extends View {
   }
 
   desiredTarget() {
-    return normalizeTarget(shared("viewer.image.target")) ?? normalizeTarget(props());
+    return normalizeTarget(shared(this.sharedKey)) ?? normalizeTarget(props());
   }
 
   keyOf(target) {
@@ -247,7 +275,7 @@ export default class ViewerImage extends View {
         const chosen = await pickFiles({ prompt: "Open image", multiple: false });
         if (chosen && chosen[0]) {
           const next = { path: chosen[0], machine: null, cwd: null, cacheSubdir: "image", nonce: Date.now() };
-          setShared("viewer.image.target", next);
+          setShared(this.sharedKey, next);
           this.loadTarget(next, cx, true);
         }
       } catch (err) {
@@ -264,6 +292,11 @@ export default class ViewerImage extends View {
         w: this.splitDir === "right" ? size.width * 2 : size.width,
         h: this.splitDir === "down" ? size.height * 2 : size.height,
       };
+    }
+    if (this.pendingResize) {
+      // The pane may have moved since the resize: only the same pane in the same tab may be corrected.
+      const now = findOwnAndSiblingPane(panes(), "viewer-image", { sourceTab: this.sourceTab, sourcePane: this.sourcePane });
+      if (now.ownPane !== this.pendingResize.pane || now.tab !== this.pendingResize.tab) this.pendingResize = null;
     }
     if (this.pendingResize) {
       const p = this.pendingResize;
@@ -293,7 +326,7 @@ export default class ViewerImage extends View {
 
   applyLayout({ allowFlip = false } = {}) {
     if (!this.rootSize) return;
-    const { ownPane, siblingPane } = findOwnAndSiblingPane(panes(), "viewer-image", {
+    const { ownPane, siblingPane, tab } = findOwnAndSiblingPane(panes(), "viewer-image", {
       sourceTab: this.sourceTab,
       sourcePane: this.sourcePane,
     });
@@ -315,6 +348,7 @@ export default class ViewerImage extends View {
     } else if (plan.resizeDir && plan.resizePx > 0) {
       this.pendingResize = {
         pane: ownPane,
+        tab,
         dir: plan.resizeDir,
         px: plan.resizePx,
         splitDir: this.splitDir,
@@ -340,6 +374,7 @@ export default class ViewerImage extends View {
       sourceTab: tab,
       autoLayout: "resize-only",
     };
+    this.moving = true; // the new pane takes over this tab's key
     run("pane.split", { direction: nextDir, pane: siblingPane, mod: "viewer-image", props: reopen });
     run("pane.close", { pane: ownPane });
   }
@@ -419,7 +454,7 @@ export default class ViewerImage extends View {
       .on_drop((e, cx) => {
         if (e.paths && e.paths[0]) {
           const next = { path: e.paths[0], machine: null, cwd: null, cacheSubdir: "image", nonce: Date.now() };
-          setShared("viewer.image.target", next);
+          setShared(this.sharedKey, next);
           this.loadTarget(next, cx, true);
         }
       })

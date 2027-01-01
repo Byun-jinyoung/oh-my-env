@@ -1,6 +1,9 @@
-"""Put the background computer-use rule where agy and Codex read global rules.
+"""Put the shared Claude rules where agy and Codex read global rules.
 
-usage: cua_rule.py RULE_MD GEMINI_MD CODEX_TOML
+usage: cua_rule.py RULE_MD GEMINI_MD CODEX_TOML [RULE_MD ...]
+
+Every RULE_MD goes into one block. Its markers keep the computer-use name so a
+block written by an earlier sync is replaced, not duplicated.
 
 Claude gets RULE_MD through ~/.claude/rules and OMO through its AGENTS.md; the
 other two have no rules dir. ~/.gemini/AGENTS.md and ~/.codex/AGENTS.md are OMS
@@ -106,10 +109,12 @@ def codex(rule, path):
 
 def main(argv):
     rule_md, gemini_md, codex_toml = argv[1:4]
-    with open(rule_md, encoding="utf-8") as fh:
-        rule = fh.read()
-    if not rule.endswith("\n"):
-        rule += "\n"
+    texts = []
+    for path in [rule_md] + argv[4:]:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        texts.append(text if text.endswith("\n") else text + "\n")
+    rule = "\n".join(texts)
     if "'''" in rule:
         raise SystemExit("rule text must not contain ''' (TOML literal string)")
     results = [gemini(rule, gemini_md), codex(rule, codex_toml)]

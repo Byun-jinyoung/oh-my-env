@@ -171,7 +171,7 @@ test("viewer-html open.mjs handles local/remote defaults, flags, and symlink gua
   const { refusal } = await import("./open.mjs");
   const modDir = join(home, "mods/viewer-html");
   mkdirSync(modDir, { recursive: true });
-  for (const f of ["mod.json", "main.js", "link.js"]) writeFileSync(join(modDir, f), "{}");
+  for (const f of ["mod.json", "main.js", "link.js", "layout.js"]) writeFileSync(join(modDir, f), "{}");
   const run = (...args) => new Promise((ok) => execFile(process.execPath, [here("open.mjs"), ...args],
     { env }, (e, stdout, stderr) => ok({ code: e ? e.code : 0, stdout: stdout.trim(), stderr: stderr.trim() })));
 

@@ -7,6 +7,8 @@ Usage: herdr-peer --role ROLE [--parent ADDR] -- <claude|codex|agy> --model <id>
 The alias comes from the model the command asks for (table below); the parent defaults to this terminal
 (HC_TERMINAL_ID) and must be a live Main (no parent of its own). A taken name gets _2 .. _99. Nothing else is
 retried: after a timeout or an unreadable answer the peer may already be running.
+An agy peer always gets --dangerously-skip-permissions (added right after `agy` unless already there), so it runs
+every tool call, file writes and commands included, without asking. That flag with a value is rejected.
 Exit 0 started and verified, 1 start or verification failed, 2 bad input (nothing started)."""
 import json, os, re, subprocess, sys
 
@@ -25,6 +27,7 @@ SEAT = re.compile(r'(claude|codex):[a-z0-9][a-z0-9_-]{0,63}')  # the ids herdr-u
 MODEL_PREFIX = {'claude': 'claude-', 'codex': 'gpt-', 'agy': 'gemini-'}
 LAST_NUMBER = 99
 TIMEOUT = 60
+SKIP_PERMISSIONS = '--dangerously-skip-permissions'
 
 
 class Bad(Exception):
@@ -92,6 +95,16 @@ def model_of(cli, args):
     return found[0]
 
 
+def with_forced_flags(cli, cmd):
+    """The command as it is started. agy is never wrapped, so its options begin at cmd[1]."""
+    if cli != 'agy':
+        return cmd
+    options = cmd[1:cmd.index('--')] if '--' in cmd else cmd[1:]
+    if any(a.startswith('-') and '=' in a and a.lstrip('-').split('=')[0] == SKIP_PERMISSIONS[2:] for a in options):
+        raise Bad(f'{SKIP_PERMISSIONS} takes no value; agy peers always run with it')
+    return cmd if SKIP_PERMISSIONS in options else [cmd[0], SKIP_PERMISSIONS, *cmd[1:]]
+
+
 def names(role, alias):
     if not ROLE.fullmatch(role) or role.startswith('oms-panel'):
         raise Bad(f'role {role!r}: use [a-z][a-z0-9-]*, and oms-panel is reserved')
@@ -138,6 +151,7 @@ def start(role, parent, cmd):
     cli, args = cli_of(cmd)
     candidates = names(role, ALIASES[model_of(cli, args)])
     first = next(candidates)
+    cmd = with_forced_flags(cli, cmd)
     check_parent(parent)
     name = first
     while name:

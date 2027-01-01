@@ -1,5 +1,6 @@
 """Which terminals make up each Herdr space, and which project a (machine, space id) belongs to."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import subprocess
 import sys
 
 from mailbox_io import private, read, save
-from xmsg_store import check_state_parents, default_root, host_block, list_projects, open_lock
+from xmsg_store import check_state_parents, default_root, host_block, host_rule, list_projects, open_lock
 
 SPACE_RE = re.compile(r"sp[0-9a-f]{32}")
 HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # SHA-1 or SHA-256 repository
@@ -193,20 +194,25 @@ def unbind(project, host, space):
     return {"project": project.project_id, "unbound": {"host": host, "space": space}}
 
 
-# Runs on whichever machine holds a clone: argv = repo [other_head]. It only reads committed objects and the
-# index (no fetch, merge or copy) and never prints a remote URL, only its hash.
-SYNC_HELPER = r"""
+# Runs on whichever machine holds a clone. SYNC_COMMON + SYNC_HELPER reads for sync-plan; SYNC_COMMON +
+# APPLY_HELPER is sync-apply. No helper fetches from a remote or pushes, and none prints a remote URL, only its hash.
+SYNC_COMMON = r"""
 import hashlib, json, os, re, subprocess, sys
 
 FILE_MAX, TOTAL_MAX = 2 * 1024 * 1024, 10 * 1024 * 1024
-repo = os.path.expanduser(sys.argv[1])
-other = sys.argv[2] if len(sys.argv) > 2 else ""
-env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+LFS_SPECS = (b"version https://git-lfs.github.com/spec/", b"version https://hawser.github.com/spec/",
+             b"version http://git-media.io/v/")
+ALLOWED_DIRS = (b".claude/", b".codegraph/", b".serena/", b".omo/")  # untracked here, or any .DS_Store, is ignored
+env = {k: v for k, v in os.environ.items() if k not in (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR", "GIT_NAMESPACE")}
+env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+repo = None
 
 
-def git(*args, data=None):
-    return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", repo, *args], input=data,
-                          capture_output=True, env=env)
+def git(*args, data=None, extra=None):
+    return subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
+                          input=data, capture_output=True, env=dict(env, **(extra or {})))
 
 
 def text(*args):
@@ -240,8 +246,46 @@ def origin_hash(url):
     return hashlib.sha256(url.encode()).hexdigest()
 
 
-def samples(commit):
-    listed = git("ls-tree", "-r", "-l", "-z", commit, "--", "tests/fixtures", "samples")
+def status_entries(*more):
+    listed = git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", *more)
+    if listed.returncode:
+        stop("status_failed")
+    fields, entries = iter(listed.stdout.split(b"\0")), []
+    for field in fields:
+        if field:
+            code = field[:2]
+            if b"R" in code or b"C" in code:
+                next(fields, None)  # the second path of a rename or copy
+            entries.append((code, field[3:]))
+    return entries
+
+
+def allowed_untracked(path):
+    return path.startswith(ALLOWED_DIRS) or path.rsplit(b"/", 1)[-1] == b".DS_Store"
+
+
+def open_repo(path):
+    global repo
+    repo = os.path.expanduser(path)
+    top = text("rev-parse", "--show-toplevel") if os.path.isdir(repo) else None
+    if not top:
+        stop("no_repo")
+    if not os.path.samefile(top, repo):  # sample paths are relative to the root
+        stop("not_repo_root")
+    head = text("rev-parse", "--verify", "HEAD")
+    if not head:
+        stop("no_commit")
+    entries = status_entries()
+    untracked = [p for code, p in entries if code == b"??"]
+    skipped = sum(map(allowed_untracked, untracked))
+    return head, {"head": head, "branch": text("symbolic-ref", "-q", "--short", "HEAD"),
+                  "origin": origin_hash(text("config", "--get", "remote.origin.url")),
+                  "dirty": len(entries) - len(untracked), "blocking_untracked": len(untracked) - skipped,
+                  "ignored_untracked": skipped}
+
+
+def samples(commit, extra=None):
+    listed = git("ls-tree", "-r", "-l", "-z", commit, "--", "tests/fixtures", "samples", extra=extra)
     if listed.returncode:
         return {"error": "ls_tree_failed"}
     files, reasons, total = [], set(), 0
@@ -266,7 +310,7 @@ def samples(commit):
     manifest = []
     wanted = [f for f in files if f[2] <= FILE_MAX] if total <= TOTAL_MAX else []
     if wanted:
-        batch = git("cat-file", "--batch", data=b"".join(blob + b"\n" for _, blob, _ in wanted))
+        batch = git("cat-file", "--batch", data=b"".join(blob + b"\n" for _, blob, _ in wanted), extra=extra)
         if batch.returncode:
             return {"error": "cat_file_failed"}
         out, at = batch.stdout, 0
@@ -278,28 +322,15 @@ def samples(commit):
             at = end + size + 2
             if len(content) != size:
                 return {"error": "cat_file_failed"}
-            if content.startswith(b"version https://git-lfs.github.com/spec/"):
+            if content.startswith(LFS_SPECS):
                 reasons.add("sample_lfs_pointer")
             manifest.append({"path": path, "bytes": size, "sha256": hashlib.sha256(content).hexdigest()})
     return {"files": len(files), "bytes": total, "reasons": sorted(reasons), "manifest": manifest}
+"""
 
-
-top = text("rev-parse", "--show-toplevel") if os.path.isdir(repo) else None
-if not top:
-    stop("no_repo")
-if not os.path.samefile(top, repo):  # sample paths are relative to the root
-    stop("not_repo_root")
-head = text("rev-parse", "--verify", "HEAD")
-if not head:
-    stop("no_commit")
-status = git("status", "--porcelain", "--untracked-files=normal")
-if status.returncode:
-    stop("status_failed")
-lines = status.stdout.splitlines()
-untracked = sum(line.startswith(b"??") for line in lines)
-report = {"head": head, "branch": text("symbolic-ref", "-q", "--short", "HEAD"),
-          "origin": origin_hash(text("config", "--get", "remote.origin.url")),
-          "dirty": len(lines) - untracked, "untracked": untracked}
+SYNC_HELPER = SYNC_COMMON + r"""
+other = sys.argv[2] if len(sys.argv) > 2 else ""
+head, report = open_repo(sys.argv[1])
 if re.fullmatch(r"[0-9a-f]{40,64}", other) and other != head:
     if git("cat-file", "-e", other + "^{commit}").returncode == 0:
         report["has_other"] = True
@@ -308,6 +339,316 @@ if re.fullmatch(r"[0-9a-f]{40,64}", other) and other != head:
         if report["ahead"]:
             report["samples"] = samples(head)
 print(json.dumps(report))
+"""
+
+# argv = mode repo ...  state: ref sender_head | pack: head branch origin receiver_head send, the receiver's commits
+# on stdin | take: ref head branch origin new old_ref bytes sha256 samples_digest, bundle on stdin (bytes 0: the
+# receiver holds new already) | ff: ref head branch origin new. Only take and ff write: objects, the one
+# refs/xmsg ref, then a fast-forward.
+APPLY_HELPER = SYNC_COMMON + r"""
+import shutil, stat, tempfile, time, unicodedata
+
+BUNDLE_MAX = 7 * 1024 * 1024  # hc exec cuts output at 8 MB and still exits 0
+HAVE_MAX = 100000  # commits named to the sender; more would not fit through hc exec, so refuse, never truncate
+MARKER = ".herdr-xmsg-tmp"
+
+
+def digest(sample):
+    return hashlib.sha256(json.dumps(sample.get("manifest"), sort_keys=True).encode()).hexdigest()
+
+
+def content(commit, extra=None):
+    sample = samples(commit, extra)
+    if "error" in sample:
+        stop(sample["error"])
+    return sample
+
+
+def ancestor(old, new, extra=None):
+    return git("merge-base", "--is-ancestor", old, new, extra=extra).returncode == 0
+
+
+def held_by_a_ref(commit):
+    # Reachable from a ref, so its history is complete; an object that merely exists may not be.
+    listed = git("for-each-ref", "--contains", commit, "--format=%(refname)")
+    return listed.returncode == 0 and bool(listed.stdout.strip())
+
+
+def inspect_range(span, revs=None, extra=None):
+    # Every commit of the range counts, merges and since-deleted files included: all of them travel.
+    raw = git("log", "--raw", "-m", "--root", "--no-renames", "--no-abbrev", "--ignore-submodules=none",
+              "--format=", *span, data=revs, extra=extra)
+    listed = git("rev-list", "--objects", *span, data=revs, extra=extra)
+    if raw.returncode or listed.returncode:
+        stop("range_failed")
+    modes = {line.split()[1] for line in raw.stdout.splitlines() if line.startswith(b":")}
+    reasons = {name for mode, name in ((b"120000", "symlink"), (b"160000", "submodule")) if mode in modes}
+    checked = git("cat-file", "--batch-check", extra=extra,
+                  data=b"".join(line.split()[0] + b"\n" for line in listed.stdout.splitlines() if line))
+    rows = [line.split() for line in checked.stdout.splitlines()]
+    if checked.returncode or any(len(row) != 3 for row in rows):
+        stop("range_failed")
+    blobs = {oid: int(size) for oid, kind, size in rows if kind == b"blob"}
+    if any(size > FILE_MAX for size in blobs.values()):
+        reasons.add("file_too_big")
+    small = [oid for oid, size in blobs.items() if size < 1024]  # an LFS pointer is below 1 KiB
+    if small:
+        batch = git("cat-file", "--batch", data=b"".join(oid + b"\n" for oid in small), extra=extra)
+        if batch.returncode:
+            stop("range_failed")
+        if any(part.partition(b"\n")[2].startswith(LFS_SPECS)
+               for part in re.split(rb"(?m)^(?=[0-9a-f]{40,64} blob [0-9]+$)", batch.stdout)):
+            reasons.add("lfs_pointer")
+    return reasons, sum(blobs.values())
+
+
+def must_be(head, report, expected, branch, origin):
+    if head != expected:
+        stop("head_changed")
+    if (report["branch"] or "") != branch:
+        stop("branch_changed")
+    if (report["origin"] or "") != origin:
+        stop("origin_changed")
+    if report["dirty"] or report["blocking_untracked"]:
+        stop("not_clean")
+
+
+def state(ref, sender_head):
+    head, report = open_repo(sys.argv[2])
+    if ref:
+        if git("check-ref-format", ref).returncode:
+            stop("bad_ref")
+        report["ref"] = text("rev-parse", "-q", "--verify", ref) or ""
+        report["contains"] = ancestor(sender_head, head)
+        report["behind"] = ancestor(head, sender_head)
+        report["held"] = held_by_a_ref(sender_head)
+        report["have"] = []
+        if not (report["contains"] or report["held"]):
+            report["have"] = (text("rev-list", "--max-count=%d" % (HAVE_MAX + 1), "--all") or "").split()
+            if len(report["have"]) > HAVE_MAX:
+                stop("history_too_large")
+    print(json.dumps(report))
+
+
+def pack_objects(revs, limit):
+    # The pack of exactly these revisions, or None as soon as it passes the limit.
+    with subprocess.Popen(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, "pack-objects", "-q", "--stdout",
+                           "--revs", "--thin", "--delta-base-offset"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env) as process:
+        process.stdin.write(revs)
+        process.stdin.close()
+        out = process.stdout.read(limit + 1)
+        if len(out) > limit:
+            process.kill()
+            return None
+    if process.returncode:
+        stop("bundle_failed")
+    return out
+
+
+def pack(expected, branch, origin, receiver_head, send):
+    have = json.load(sys.stdin)
+    head, report = open_repo(sys.argv[2])
+    must_be(head, report, expected, branch, origin)
+    mine = set((text("rev-list", head) or "").split())
+    common = [commit for commit in have if commit in mine]
+    if not common:
+        stop("no_common_base")
+    revs = "".join([head + "\n", *("^" + commit + "\n" for commit in common)]).encode()
+    reasons, total = inspect_range(["--stdin"], revs)
+    sample = content(head)
+    reasons |= set(sample["reasons"])
+    listed = git("rev-list", "--boundary", "--stdin", data=revs)
+    if listed.returncode:
+        stop("range_failed")
+    bases = [line[1:].decode() for line in listed.stdout.splitlines() if line.startswith(b"-")]
+    out = {"head": head, "bases": bases, "fast_forward": receiver_head in mine, "total_blob_bytes": total,
+           "samples": {"files": sample["files"], "bytes": sample["bytes"], "digest": digest(sample)}}
+    bundle = b""
+    if not reasons:
+        # git refuses to bundle a bare commit id, and a ref name could move under us: write the header here.
+        magic = "# v3 git bundle\n@object-format=sha256\n" if len(head) == 64 else "# v2 git bundle\n"
+        header = (magic + "".join("-%s\n" % base for base in bases) + head + " HEAD\n\n").encode()
+        packed = pack_objects(revs, BUNDLE_MAX - len(header))  # to a pipe: nothing is written here
+        if packed is None:
+            reasons.add("bundle_too_big")
+        else:
+            bundle = header + packed
+            out.update(bytes=len(bundle), sha256=hashlib.sha256(bundle).hexdigest())
+    head, report = open_repo(sys.argv[2])
+    must_be(head, report, expected, branch, origin)
+    out["reasons"] = sorted(reasons)
+    sys.stdout.buffer.write(json.dumps(out).encode() + b"\n" + (bundle if send == "1" else b""))
+
+
+def sweep(parent):
+    # A killed transfer cannot remove its own folder; an old marked folder belongs to no live run.
+    for entry in os.scandir(parent):
+        try:
+            info = entry.stat(follow_symlinks=False)
+            if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and time.time() - info.st_mtime > 3600
+                    and stat.S_ISREG(os.lstat(os.path.join(entry.path, MARKER)).st_mode)):
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def work_folder():
+    # Everything made and removed here lives in one private folder; the rest of TMPDIR is never touched.
+    parent = os.path.join(tempfile.gettempdir(), "herdr-xmsg-apply-%d" % os.getuid())
+    try:
+        os.mkdir(parent, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(parent)  # a link or a folder others can write is not ours to clean
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        stop("unsafe_tmp")
+    sweep(parent)
+    folder = tempfile.mkdtemp(dir=parent)
+    os.close(os.open(os.path.join(folder, MARKER), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    return folder
+
+
+def take(ref, expected, branch, origin, new, old, size, sha256, samples_digest):
+    data = sys.stdin.buffer.read(BUNDLE_MAX + 1)
+    if len(data) > BUNDLE_MAX:
+        stop("bundle_too_big")
+    head, report = open_repo(sys.argv[2])
+    must_be(head, report, expected, branch, origin)
+
+    def identity():
+        return os.path.realpath(os.path.join(repo, text("rev-parse", "--git-common-dir") or ""))
+
+    at_start = identity()
+
+    def publish():
+        now, report = open_repo(sys.argv[2])
+        must_be(now, report, expected, branch, origin)
+        if identity() != at_start:
+            stop("repo_changed")
+        # One transaction: the ref moves only if HEAD and the old ref value are still the ones checked.
+        moves = "verify HEAD %s\noption no-deref\nupdate %s %s %s\n" % (head, ref, new, old or "0" * len(new))
+        if git("update-ref", "--stdin", data=moves.encode()).returncode:
+            stop("ref_changed")
+        print(json.dumps({"ok": True}))
+
+    if size == "0":
+        if not held_by_a_ref(new):
+            stop("not_held")
+        reasons = inspect_range([new, "^" + head])[0] | set(content(new)["reasons"])
+        if reasons:
+            stop("content_refused:" + ",".join(sorted(reasons)))
+        publish()
+        return
+    if len(data) != int(size) or hashlib.sha256(data).hexdigest() != sha256:
+        stop("bundle_mismatch")
+    lines = data.partition(b"\n\n")[0].split(b"\n")
+    if [line for line in lines if line[:1] not in (b"#", b"@", b"-")] != [(new + " HEAD").encode()]:
+        stop("head_mismatch")
+    bases = [line[1:].decode("ascii", "replace") for line in lines if line.startswith(b"-")]
+    known = set((text("rev-list", "--all") or "").split())
+    if not bases or not all(base in known for base in bases):
+        stop("base_not_held")
+    # The range is fixed by the bundle's own bases: a ref that appears meanwhile cannot shrink what is checked.
+    span = "".join([new + "\n", *("^" + base + "\n" for base in bases)]).encode()
+    folder = work_folder()
+    try:
+        path = os.path.join(folder, "bundle")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(data)
+        objects = os.path.join(folder, "objects")
+        os.makedirs(os.path.join(objects, "pack"))
+        real = os.path.join(repo, text("rev-parse", "--git-path", "objects"))
+        # Unpack apart from the repository first; its objects are only borrowed, so a refusal leaves it as it was.
+        apart = {"GIT_OBJECT_DIRECTORY": objects, "GIT_ALTERNATE_OBJECT_DIRECTORIES": real}
+        if git("bundle", "unbundle", path, extra=apart).returncode:
+            stop("bundle_invalid")
+        if not all(ancestor(base, new, apart) for base in bases):
+            stop("base_not_ancestor")
+        reasons = inspect_range(["--stdin"], span, apart)[0]
+        sample = content(new, apart)
+        if digest(sample) != samples_digest:
+            stop("samples_mismatch")
+        reasons |= set(sample["reasons"])
+        if reasons:
+            stop("content_refused:" + ",".join(sorted(reasons)))
+        # Nothing may ride along: whatever the pack holds outside the new range must already be here.
+        got = git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)",
+                  extra={"GIT_OBJECT_DIRECTORY": objects})
+        wanted = git("rev-list", "--objects", "--stdin", data=span, extra=apart)
+        if got.returncode or wanted.returncode:
+            stop("range_failed")
+        others = set(got.stdout.split()) - {line.split()[0] for line in wanted.stdout.splitlines() if line}
+        if others:
+            here = git("cat-file", "--batch-check", data=b"".join(oid + b"\n" for oid in others))
+            if here.returncode or any(line.endswith(b" missing") for line in here.stdout.splitlines()):
+                stop("unexpected_objects")
+        if git("bundle", "unbundle", path).returncode:
+            stop("unbundle_failed")
+        publish()
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def fold(path):
+    return unicodedata.normalize("NFC", path.decode("utf-8", "surrogateescape")).casefold().rstrip("/")
+
+
+def collides(incoming, local):
+    # A local untracked or ignored path that an incoming file would replace, on a case-insensitive disk too.
+    def parents(path):
+        parts = path.split("/")
+        return {"/".join(parts[:i]) for i in range(1, len(parts))}
+
+    files = {fold(p) for p in incoming}
+    folders = {parent for f in files for parent in parents(f)}
+    return any(p in files or p in folders or parents(p) & files for p in map(fold, local))
+
+
+def ff(ref, expected, branch, origin, new):
+    head, report = open_repo(sys.argv[2])
+    must_be(head, report, expected, branch, origin)
+    if text("rev-parse", "-q", "--verify", ref) != new:
+        stop("ref_changed")
+    git_dir = text("rev-parse", "--absolute-git-dir")
+    if not ancestor(head, new):
+        stop("diverged")
+    # Everything this HEAD is about to gain, including what other refs already brought in.
+    reasons = inspect_range([new, "^" + head])[0] | set(content(new)["reasons"])
+    if reasons:
+        stop("content_refused:" + ",".join(sorted(reasons)))
+    changed = git("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", head, new)
+    if changed.returncode:
+        stop("diff_failed")
+    # Inspecting takes long enough for another git command to move the clone. One last status read decides both
+    # cleanliness and collisions; where the clone points is read after it, right before the merge.
+    entries = status_entries("--ignored")
+    local = [p for code, p in entries if code in (b"??", b"!!")]
+    if len(local) != len(entries) or any(code == b"??" and not allowed_untracked(p) for code, p in entries):
+        stop("not_clean")
+    if collides([p for p in changed.stdout.split(b"\0") if p], local):
+        stop("untracked_collision")
+    if text("rev-parse", "--absolute-git-dir") != git_dir:
+        stop("repo_changed")
+    if (origin_hash(text("config", "--get", "remote.origin.url")) or "") != origin:
+        stop("origin_changed")
+    if text("rev-parse", "-q", "--verify", ref) != new:
+        stop("ref_changed")
+    if text("rev-parse", "--verify", "HEAD") != head:
+        stop("head_changed")
+    if (text("symbolic-ref", "-q", "--short", "HEAD") or "") != branch:
+        stop("branch_changed")
+    merged = git("-c", "merge.autoStash=false", "-c", "submodule.recurse=false",
+                 "merge", "--ff-only", "--no-overwrite-ignore", "--no-stat", new)
+    if merged.returncode:
+        stop("ff_failed")
+    # git merge takes no expected branch, so a switch in between shows only here.
+    if text("rev-parse", "HEAD") != new or (text("symbolic-ref", "-q", "--short", "HEAD") or "") != branch:
+        stop("changed_during_ff")
+    print(json.dumps({"ok": True}))
+
+
+{"state": state, "pack": pack, "take": take, "ff": ff}[sys.argv[1]](*sys.argv[3:])
 """
 
 
@@ -333,7 +674,8 @@ def _well_formed(report):
     if "error" in report:
         return isinstance(report["error"], str)
     head = report.get("head")
-    if not (isinstance(head, str) and HEAD_RE.fullmatch(head) and all(_count(report.get(k)) for k in ("dirty", "untracked"))
+    counts = ("dirty", "blocking_untracked", "ignored_untracked")
+    if not (isinstance(head, str) and HEAD_RE.fullmatch(head) and all(_count(report.get(k)) for k in counts)
             and all(k in report and isinstance(report[k], (str, type(None))) for k in ("branch", "origin"))
             and all(isinstance(report[k], bool) for k in ("has_other", "ahead", "behind") if k in report)):
         return False
@@ -407,8 +749,8 @@ def _compare(row, limits, invoke_fn, manifest):
         "branch_match": bool(server["branch"]) and server["branch"] == mac["branch"],
     }
     reasons = [name.replace("same_", "other_").replace("_match", "_mismatch") for name, ok in checks.items() if not ok]
-    reasons += [f"{name}_{kind}" for kind in ("dirty", "untracked")
-                for name, report in (("server", server), ("mac", mac)) if report[kind]]
+    reasons += [f"{name}_{kind}" for key, kind in (("dirty", "dirty"), ("blocking_untracked", "untracked"))
+                for name, report in (("server", server), ("mac", mac)) if report[key]]
     broken = bool(sample) and "error" in sample
     if not ahead_side:
         reasons.append(state)
@@ -421,8 +763,10 @@ def _compare(row, limits, invoke_fn, manifest):
     entry.update(checks, state=state, eligible=not reasons, reasons=reasons,
                  head={"server": server["head"], "mac": mac["head"]},
                  branch={"server": server["branch"], "mac": mac["branch"]},
-                 dirty={"server": server["dirty"], "mac": mac["dirty"]},
-                 untracked={"server": server["untracked"], "mac": mac["untracked"]})
+                 **{key: {"server": server[key], "mac": mac[key]}
+                    for key in ("dirty", "blocking_untracked", "ignored_untracked")},
+                 untracked={name: report["blocking_untracked"] + report["ignored_untracked"]  # the key older readers use
+                            for name, report in (("server", server), ("mac", mac))})
     if sample and not broken:
         entry["samples"] = {"files": sample["files"], "bytes": sample["bytes"]}
         if manifest:
@@ -471,3 +815,185 @@ def sync_status(board, rows, routes, limits, *, invoke_fn, local_only=False):
                 "members": [{name: m[name] for name in ("name", "host", "pending_out", "last_error")}
                             for m in board["members"]]}
     return {"project": board["project"], "messages": messages, "spaces": spaces}, bool(failed_hosts) or plan_failed
+
+
+BUNDLE_MAX = 7 * 1024 * 1024
+
+
+def select_row(project, host, space, to_server):
+    """The one bound space sync-apply may act on; raises when the project, host or binding does not allow it."""
+    project._require_writable()
+    rows = [row for row in project.state.get("spaces", [])
+            if (not host or row["host"] == host) and (not space or row["space"] == space)]
+    if len(rows) != 1:
+        raise ValueError(f"{len(rows)} bound spaces match; name one with --host and --space")
+    project._require_host(rows[0]["host"])
+    if to_server and not host_rule(project.limits(), rows[0]["host"])["allow_write"]:
+        raise ValueError(f"host {rows[0]['host']} is read-only")
+    if not rows[0]["repo"] or not rows[0]["mac_repo"]:
+        raise ValueError("the binding has no repository; space-unbind, then space-bind with --repo and --mac-repo")
+    return rows[0]
+
+
+def _apply_call(target, mode, args, invoke_fn, data=None):
+    """(answer, bytes after it) from APPLY_HELPER on one side; ValueError for anything else than its JSON line."""
+    host, repo = target
+    command = [mode, repo, *args]
+    if host == "local":
+        command = [sys.executable, "-B", "-c", APPLY_HELPER, *command]
+    else:
+        command = ["hc", "exec", "--on", host, "--timeout", "28", *(["-i"] if data is not None else []), "--",
+                   "python3", "-B", "-c", APPLY_HELPER, *command]
+    line, _, body = invoke_fn(command, data=data, limit=30).partition(b"\n")
+    answer = json.loads(line)
+    if not isinstance(answer, dict) or ("error" in answer and not isinstance(answer["error"], str)):
+        raise ValueError("unexpected answer")
+    return answer, body
+
+
+def _is_head(value):
+    return isinstance(value, str) and bool(HEAD_RE.fullmatch(value))
+
+
+def _is_sha256(value):
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
+
+
+def _well_formed_state(report, receiver):
+    ok = (_is_head(report.get("head")) and all(_count(report.get(k)) for k in ("dirty", "blocking_untracked"))
+          and all(k in report and isinstance(report[k], (str, type(None))) for k in ("branch", "origin")))
+    if ok and receiver:
+        ok = (all(isinstance(report.get(k), bool) for k in ("contains", "behind", "held"))
+              and isinstance(report.get("have"), list) and all(map(_is_head, report["have"]))
+              and (report.get("ref") == "" or _is_head(report.get("ref"))))
+    return ok
+
+
+def _well_formed_pack(header):
+    sample, bases = header.get("samples"), header.get("bases")
+    return (_is_head(header.get("head")) and isinstance(bases, list) and all(map(_is_head, bases))
+            and isinstance(header.get("fast_forward"), bool) and _count(header.get("total_blob_bytes"))
+            and isinstance(header.get("reasons"), list) and all(isinstance(r, str) for r in header["reasons"])
+            and isinstance(sample, dict) and _is_sha256(sample.get("digest"))
+            and (bool(header["reasons"]) or (_count(header.get("bytes")) and _is_sha256(header.get("sha256")))))
+
+
+def _done(answer):
+    return answer.get("ok") is True  # anything less than this is not a success
+
+
+class _Refused(Exception):
+    def __init__(self, status, *reasons):
+        super().__init__(status)
+        self.status, self.reasons = status, list(reasons)
+
+
+def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing):
+    """Copy the sender's new commits into refs/xmsg/<project>/<host>/<space> of the receiver; with ff, then
+    fast-forward the Mac clone. Without apply nothing is written anywhere. `publishing()` is a context that
+    re-reads the project and holds its lock while the receiver is changed."""
+    server, mac = (row["host"], row["repo"]), ("local", row["mac_repo"])
+    to_mac = direction == "server-to-mac"
+    sender, receiver = (server, mac) if to_mac else (mac, server)
+    sides = ("server", "mac") if to_mac else ("mac", "server")
+    ref = f"refs/xmsg/{project_id}/{row['host']}/{row['space']}"
+    result = {"project": project_id, "host": row["host"], "space": row["space"], "direction": direction,
+              "dry_run": not apply, "ref": ref, "status": None, "reasons": [], "ref_updated": False,
+              "ff_applied": False}
+    writing = False
+
+    def call(side, target, mode, args, data=None, check=None):
+        try:
+            answer, body = _apply_call(target, mode, args, invoke_fn, data)
+            if "error" not in answer and check and not check(answer):
+                raise ValueError("unexpected answer")
+        except ValueError:
+            raise _Refused("unknown" if writing else "failed", f"{side}:bad_answer") from None
+        except QUERY_ERRORS:
+            raise _Refused("unknown" if writing else "failed", f"{side}:unreachable") from None
+        if "error" in answer:
+            raise _Refused("refused", f"{side}:{answer['error']}")
+        return answer, body
+
+    def state(side, target, *args):
+        return call(side, target, "state", list(args), check=lambda r: _well_formed_state(r, bool(args[0])))[0]
+
+    def unclean(pairs):
+        return [f"{side}_{name}" for side, report in pairs for key, name in
+                (("dirty", "dirty"), ("blocking_untracked", "untracked")) if report[key]]
+
+    def pinned(report):
+        return [report["head"], report["branch"] or "", report["origin"] or ""]
+
+    try:
+        source = state(sides[0], sender, "", "")
+        target = state(sides[1], receiver, ref, source["head"])
+        reasons = [] if source["origin"] and source["origin"] == target["origin"] else ["other_origin"]
+        reasons += unclean(zip(sides, (source, target)))
+        if reasons:
+            raise _Refused("refused", *reasons)
+        result["head"] = {sides[0]: source["head"], sides[1]: target["head"]}
+        result["ignored_untracked"] = {sides[0]: source.get("ignored_untracked"), sides[1]: target.get("ignored_untracked")}
+        if target["contains"]:
+            result["status"] = "same"
+            return result
+
+        def unchanged():
+            again = state(sides[0], sender, "", "")
+            changed = [f"{sides[0]}_{name}_changed" for name in ("head", "branch", "origin")
+                       if again[name] != source[name]] + unclean([(sides[0], again)])
+            if changed:
+                raise _Refused("refused", *changed)
+
+        result["held"] = target["held"]
+        if target["held"]:  # a ref of the receiver already reaches it: nothing to send, only the xmsg ref to set
+            header, bundle = {"sha256": "", "samples": {"digest": ""}, "fast_forward": target["behind"]}, b""
+        else:
+            header, bundle = call(sides[0], sender, "pack", [*pinned(source), target["head"], "1" if apply else "0"],
+                                  data=json.dumps(target["have"]).encode(), check=_well_formed_pack)
+            result.update(bases=header["bases"], total_blob_bytes=header["total_blob_bytes"], samples=header["samples"])
+            if "bytes" in header:
+                result["bundle"] = {"bytes": header["bytes"], "sha256": header["sha256"]}
+            if header["head"] != source["head"]:
+                raise _Refused("refused", f"{sides[0]}:head_changed")
+            if not set(header["bases"]) <= set(target["have"]):  # only what the receiver named may be left out
+                raise _Refused("failed", f"{sides[0]}:bad_base")
+            if header["reasons"]:
+                raise _Refused("refused", *header["reasons"])
+        if ff:
+            branch_ok = bool(source["branch"]) and source["branch"] == target["branch"]
+            result["ff_reasons"] = [*([] if branch_ok else ["branch_mismatch"]),
+                                    *([] if header["fast_forward"] else ["diverged"])]
+        if not apply:
+            result["status"] = "planned"
+            return result
+        if not target["held"]:
+            if len(bundle) > BUNDLE_MAX:
+                raise _Refused("refused", "bundle_too_big")
+            if len(bundle) != header["bytes"] or hashlib.sha256(bundle).hexdigest() != header["sha256"]:
+                raise _Refused("failed", "bundle_truncated")
+            named = [line[1:].decode("ascii", "replace") for line in bundle.partition(b"\n\n")[0].split(b"\n")
+                     if line.startswith(b"-")]
+            if named != header["bases"]:
+                raise _Refused("failed", f"{sides[0]}:bad_base")
+        with publishing():
+            unchanged()
+            writing = True
+            call(sides[1], receiver, "take", [ref, *pinned(target), source["head"], target["ref"], str(len(bundle)),
+                                              header["sha256"], header["samples"]["digest"]], data=bundle, check=_done)
+            writing = False
+            result.update(status="applied", ref_updated=target["ref"] != source["head"])
+            if ff and not result["ff_reasons"]:
+                try:
+                    unchanged()
+                    writing = True
+                    call("mac", receiver, "ff", [ref, *pinned(target), source["head"]], check=_done)
+                    result["ff_applied"] = True
+                    del result["ff_reasons"]
+                except _Refused as refused:  # the ref stays; only the fast-forward is reported
+                    result["ff_reasons"] = refused.reasons
+                    if refused.status == "unknown":
+                        result["status"] = "unknown"
+    except _Refused as refused:
+        result.update(status=refused.status, reasons=refused.reasons)
+    return result

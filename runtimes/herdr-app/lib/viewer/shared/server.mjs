@@ -95,7 +95,7 @@ export async function serve(file, { name = basename(file), assets = null, refuse
     .listen(0, "127.0.0.1", () => ok(`http://127.0.0.1:${server.address().port}`)));
   pageOrigin = await listen(page);
   htmlOrigin = await listen(html);
-  return { url: `${pageOrigin}${prefix}`, kind, close: () => { for (const s of [page, html]) { s.close(); s.closeAllConnections(); } } };
+  return { url: `${pageOrigin}${prefix}`, htmlOrigin, kind, close: () => { for (const s of [page, html]) { s.close(); s.closeAllConnections(); } } };
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

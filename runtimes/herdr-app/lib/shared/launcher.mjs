@@ -212,7 +212,7 @@ export function splitPaneWithRetry(
 }
 
 /** Resolve `HC_TERMINAL_ID` to its Herdr `pane` id via `herdr-app ls` (null fail-open). */
-export function resolveTerminalPane(
+export function resolveTerminalPlace(
   execHerdr = runHerdr,
   terminalId = process.env.HC_TERMINAL_ID,
   execEnv = process.env,
@@ -227,22 +227,24 @@ export function resolveTerminalPane(
       for (const tb of sp?.tabs ?? []) {
         for (const tm of tb?.terminals ?? []) {
           if (typeof tm?.terminal === "string" && typeof tm?.pane === "string" && tm.pane) {
-            terms.push(tm);
+            terms.push({ ...tm, tab: tb.id });
           }
         }
       }
     }
-    const exact = terms.find((t) => t.terminal === id);
-    if (exact) return exact.pane;
-    if (!id.includes("/")) {
-      const sub = terms.find((t) => t.terminal.endsWith(`/${id}`));
-      if (sub) return sub.pane;
-    }
+    // Exact names only: a bare "t7" is this machine's, never "<host>/t7".
+    const found = terms.find((t) => t.terminal === id)
+      // A sub-agent without a pane is listed under its parent's terminal.
+      ?? terms.find((t) => t.sub_agents?.includes(id));
+    if (found) return { pane: found.pane, tab: found.tab };
   } catch {}
   return null;
 }
 
 /** Reuse an existing mod pane via `<modName>.reload` or split right and restore previous pane focus. */
+export function resolveTerminalPane(execHerdr = runHerdr, terminalId = process.env.HC_TERMINAL_ID, execEnv = process.env) {
+  return resolveTerminalPlace(execHerdr, terminalId, execEnv)?.pane ?? null;
+}
 export function openOrReusePane({
   modName,
   payload,

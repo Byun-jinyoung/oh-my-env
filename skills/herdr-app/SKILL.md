@@ -45,6 +45,7 @@ hc kill <addr> && hc rm <addr>            # stop, then remove the record
 A peer must be (1) a child of main in the tree, (2) in its own tab, (3) shown once.
 <!-- shared:peer-start -->
 - Start a peer from the Main terminal: `herdr-peer --role <role> -- <cli> --model <id> [args]`. It names the peer `<role>_<alias>` from the model (`_2`, `_3` … when taken), records the parent, which gives the tree, and checks the result. Do not pick the name yourself and do not call `hc run` for a peer.
+- An `agy` peer always runs with `--dangerously-skip-permissions` (`herdr-peer` adds it): it runs every tool call without asking. Give it only work that is safe to run unattended.
 - After exit 1, run `hc ls` before anything else: the peer may already be running.
 - The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `herdr-peer` and asks the user to run `herdr-agent-tree --apply` on the Mac.
 - Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.

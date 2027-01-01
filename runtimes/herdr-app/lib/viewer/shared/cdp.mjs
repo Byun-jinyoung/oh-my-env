@@ -46,7 +46,8 @@ export function sweepOrphanProfiles(
   return removed;
 }
 
-export async function headless(url, { width = 900, height = 700, scale = 1 } = {}) {
+// One Chrome. Every page gets its own window, so each stays visible and keeps painting.
+export async function launchChrome({ scale = 1 } = {}) {
   const profile = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), PROFILE_PREFIX));
   try { writeFileSync(join(profile, ".engine.pid"), `${process.pid}\n`, { mode: 0o600 }); } catch {}
   const proc = spawn(CHROME, ["--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
@@ -65,7 +66,7 @@ export async function headless(url, { width = 900, height = 700, scale = 1 } = {
   });
 
   let id = 0, rest = "";
-  const waiting = new Map(), listeners = new Map();
+  const waiting = new Map(), listeners = new Map(); // listeners: "<sessionId> <event>"
   const failAll = (why) => { for (const { fail } of waiting.values()) fail(new Error(why)); waiting.clear(); };
   proc.on("error", (e) => failAll(`Chrome: ${e.message}`));
   exited.then(() => failAll("Chrome exited"));
@@ -79,7 +80,7 @@ export async function headless(url, { width = 900, height = 700, scale = 1 } = {
         const w = waiting.get(m.id);
         waiting.delete(m.id);
         if (m.error) w?.fail(new Error(m.error.message)); else w?.ok(m.result);
-      } else listeners.get(m.method)?.(m.params);
+      } else listeners.get(`${m.sessionId} ${m.method}`)?.(m.params);
     }
   });
   const raw = (method, params = {}, sessionId) => new Promise((ok, fail) => {
@@ -91,25 +92,47 @@ export async function headless(url, { width = 900, height = 700, scale = 1 } = {
   });
 
   const { targetInfos } = await raw("Target.getTargets");
-  const { sessionId } = await raw("Target.attachToTarget", { targetId: targetInfos.find((t) => t.type === "page").targetId, flatten: true });
-  const send = (method, params) => raw(method, params, sessionId);
-  const evaluate = async (expression) => {
-    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-    return r.result.value;
-  };
-  const resize = (w, h) => send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 0, mobile: false });
-  await send("Page.enable");
-  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  await resize(width, height);
-  await send("Page.navigate", { url });
-  return { send, evaluate, resize, pid: proc.pid, exited, on: (event, fn) => listeners.set(event, fn),
+  let spare = targetInfos.find((t) => t.type === "page").targetId;
+  async function newPage(url, { width = 900, height = 700 } = {}) {
+    const first = spare;
+    spare = null;
+    const targetId = first ?? (await raw("Target.createTarget", { url: "about:blank", newWindow: true })).targetId;
+    const { sessionId } = await raw("Target.attachToTarget", { targetId, flatten: true });
+    const send = (method, params) => raw(method, params, sessionId);
+    const evaluate = async (expression) => {
+      const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+      return r.result.value;
+    };
+    const resize = (w, h) => send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 0, mobile: false });
+    await send("Page.enable");
+    await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await resize(width, height);
+    await send("Page.navigate", { url });
+    return { send, evaluate, resize, pid: proc.pid, exited, on: (event, fn) => listeners.set(`${sessionId} ${event}`, fn),
+      close: async () => {
+        for (const key of listeners.keys()) if (key.startsWith(`${sessionId} `)) listeners.delete(key);
+        await raw("Target.closeTarget", { targetId }).catch(() => {});
+      } };
+  }
+  return { newPage, pid: proc.pid, exited,
     close: async () => {
       raw("Browser.close").catch(() => {});
       const force = setTimeout(() => proc.kill("SIGKILL"), 3000);
       await cleaned;
       clearTimeout(force);
     } };
+}
+
+// A Chrome with one page; closing the page closes the Chrome.
+export async function headless(url, options = {}) {
+  const browser = await launchChrome(options);
+  try {
+    return { ...(await browser.newPage(url, options)), close: browser.close };
+  } catch (e) {
+    await browser.close().catch(() => {});
+    throw e;
+  }
 }
 
 // Waits for viewer.js to finish; throws on timeout so callers never mistake "still loading" for "shown".

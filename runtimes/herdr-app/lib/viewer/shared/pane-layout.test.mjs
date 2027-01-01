@@ -129,3 +129,11 @@ test("layout.js copies are byte-identical to pane-layout.mjs and free of Node/ti
     assert.equal(copy, canonical, `${rel} drifted from viewer/shared/pane-layout.mjs`);
   }
 });
+
+test("a viewer that knows its tab is never found in another one", () => {
+  const panes = [{ pane: "vb", mod: "viewer-html", tab: "tb-b", focused: true }, { pane: "term-b", tab: "tb-b", terminal: "t2" },
+    { pane: "term-a", tab: "tb-a", terminal: "t1" }];
+  const found = findOwnAndSiblingPane(panes, "viewer-html", { sourceTab: "tb-a", sourcePane: "term-a" });
+  assert.equal(found.ownPane, null);
+  assert.equal(findOwnAndSiblingPane(panes, "viewer-html", {}).ownPane, "vb", "one without a tab is still found");
+});

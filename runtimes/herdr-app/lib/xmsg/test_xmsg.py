@@ -1736,6 +1736,9 @@ elif a[0] == "get":
     print(json.dumps(t))
 elif a[0] == "exec":
     host = a[a.index("--on") + 1]
+    if (here / "during-pack").exists() and "pack" in a:
+        import subprocess
+        subprocess.run(json.loads((here / "during-pack").read_text()), check=True, capture_output=True)
     if (here / ("down-" + host)).exists():
         sys.exit(1)
     cmd = a[a.index("--") + 1:]
@@ -1887,6 +1890,7 @@ else:
             "unbound": "unbound_repo"})
         self.assertEqual([k for k, v in got.items() if v["eligible"]], ["server", "mac"])
         self.assertEqual(got["dirty"]["reasons"], ["mac_dirty"])
+        self.assertEqual(got["dirty"]["untracked"], {"server": 0, "mac": 0})  # the older key stays
         self.assertIn("branch_mismatch", got["detached"]["reasons"])
         self.assertEqual(got["origin"]["reasons"], ["other_origin"])
         self.assertEqual(got["samples"]["reasons"], ["sample_file_too_big", "sample_lfs_pointer", "sample_symlink"])
@@ -1969,7 +1973,8 @@ else:
     def test_sync_plan_does_not_trust_moved_heads_or_odd_answers(self):
         limits = merge_limits(None)
         row = {"host": "gpu", "space": "sp" + "a" * 32, "label": "p", "repo": "~/r", "mac_repo": "~/r"}
-        good = {"head": "a" * 40, "branch": "main", "origin": "o", "dirty": 0, "untracked": 0}
+        good = {"head": "a" * 40, "branch": "main", "origin": "o", "dirty": 0, "blocking_untracked": 0,
+                "ignored_untracked": 0}
 
         def plan(*answers):
             queue = list(answers)
@@ -1988,7 +1993,7 @@ else:
         for bad in ({}, [], {"head": 1}, dict(good, samples={"files": 0})):
             entries, failed = plan(good, server, bad)
             self.assertEqual((entries[0]["reasons"], failed), (["mac:bad_answer"], True), bad)
-        entries, _ = plan(good, server, dict(good, untracked=1))
+        entries, _ = plan(good, server, dict(good, blocking_untracked=1))
         self.assertEqual((entries[0]["eligible"], entries[0]["reasons"]), (False, ["mac_untracked"]))
 
     def test_sync_helper_needs_the_repository_root_and_keeps_ports(self):
@@ -2009,7 +2014,7 @@ else:
         git("commit", "-qm", "c", "--allow-empty")
         self.assertEqual(helper(repo / "sub"), {"error": "not_repo_root"})
         (repo / "new.txt").write_text("x")
-        self.assertEqual((helper(repo)["dirty"], helper(repo)["untracked"]), (0, 1))
+        self.assertEqual((helper(repo)["dirty"], helper(repo)["blocking_untracked"]), (0, 1))
 
         def origin(url):
             git("config", "remote.origin.url", url)
@@ -2025,7 +2030,8 @@ else:
     def test_sync_plan_rejects_each_malformed_answer_for_its_row_only(self):
         limits = merge_limits(None)
         rows = [{"host": "gpu", "space": "sp" + c * 32, "label": c, "repo": f"~/{c}", "mac_repo": f"~/{c}"} for c in "ab"]
-        good = {"head": "a" * 40, "branch": "main", "origin": "o", "dirty": 0, "untracked": 0}
+        good = {"head": "a" * 40, "branch": "main", "origin": "o", "dirty": 0, "blocking_untracked": 0,
+                "ignored_untracked": 0}
         entry = {"path": "samples/x", "bytes": 1, "sha256": "c" * 64}
         samples = {"files": 1, "bytes": 1, "reasons": [], "manifest": [entry]}
         ahead = dict(good, head="b" * 40, has_other=True, ahead=True, behind=False, samples=samples)
@@ -2043,13 +2049,491 @@ else:
         refused = dict(samples, files=2, bytes=9, reasons=["sample_file_too_big"])
         self.assertEqual(plan(dict(ahead, samples=refused))["reasons"], ["sample_file_too_big"])
         for bad in (dict(ahead, ahead="false"), dict(ahead, behind=0), dict(ahead, has_other=1), dict(ahead, head="b"),
-                    dict(ahead, dirty=False), dict(ahead, untracked=-1),
+                    dict(ahead, dirty=False), dict(ahead, blocking_untracked=-1),
                     {k: v for k, v in ahead.items() if k != "samples"}, dict(ahead, samples=None),
                     *(dict(ahead, samples=dict(samples, **change)) for change in (
                         {"manifest": [None]}, {"files": -1, "bytes": -1}, {"files": True}, {"files": 2}, {"bytes": 2},
                         {"reasons": [1]}, {"manifest": [dict(entry, sha256="c")]}, {"manifest": [dict(entry, bytes=-1)]}))):
             row = plan(bad)
             self.assertEqual((row["eligible"], row["reasons"]), (False, ["server:bad_answer"]), bad)
+
+    def _clones(self, name="r"):
+        """A server clone and a Mac clone of one history, plus the helpers sync-apply tests share."""
+        base = self.root.resolve()
+        env, bin_dir = self._space_env([])
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t",
+                       GIT_COMMITTER_EMAIL="t@e", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+
+        def git(repo, *args):
+            return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True,
+                                  env=git_env).stdout.strip()
+
+        def commit(repo, path, data=b"x"):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_bytes(data)
+            git(repo, "add", "-A", "-f")
+            git(repo, "commit", "-qm", path)
+            return git(repo, "rev-parse", "HEAD")
+
+        server = base / "home-gpu" / name
+        server.mkdir(parents=True)
+        git(server, "init", "-qb", "main")
+        commit(server, ".gitignore", b"out/\n*.log\n")
+        mac = base / f"mac-{name}"
+        subprocess.run(["git", "clone", "-q", server, mac], check=True, env=git_env)
+        for repo in (server, mac):
+            git(repo, "config", "remote.origin.url", "git@example.org:o/r")
+        row = {"host": "gpu", "space": "sp" + "a" * 32, "label": "p", "repo": f"~/{name}", "mac_repo": str(mac)}
+        return SimpleNamespace(env=env, bin=bin_dir, git=git, commit=commit, server=server, mac=mac, row=row)
+
+    def _apply_env(self, c, project="alpha"):
+        self.project = project
+        self.cli("init-project", "--expect", "w1")
+        self._edit_state_of(project, lambda st: st.update(spaces=[c.row]))
+
+    def _edit_state_of(self, project, fn):
+        path = self.root / project / "project.json"
+        state = json.loads(path.read_text())
+        fn(state)
+        path.write_text(json.dumps(state))
+
+    def apply(self, c, *flags, direction="server-to-mac", code=0):
+        res = subprocess.run([CLI, "--root", self.root, "--project", self.project, "sync-apply",
+                              "--direction", direction, *flags], env=c.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        return json.loads(res.stdout) if res.stdout.strip() else res.stderr
+
+    @staticmethod
+    def _everything(*repos):
+        """Every file of the clones, .git included: a dry run or a refusal must leave all of it alone."""
+        return [sorted((str(p), p.read_bytes()) for p in repo.rglob("*") if p.is_file()) for repo in repos]
+
+    def test_sync_apply_dry_run_writes_nothing_then_imports_a_ref_and_fast_forwards(self):
+        c = self._clones()
+        self._apply_env(c)
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        new = c.commit(c.server, "a.txt")
+        (c.server / "out").mkdir()
+        for path in (".DS_Store", "sub/.DS_Store", ".claude/notes/x", ".omo/y"):
+            (c.server / path).parent.mkdir(parents=True, exist_ok=True)
+            (c.server / path).write_text("local")
+        hook = c.mac / ".git/hooks/post-merge"
+        hook.write_text("#!/bin/sh\ntouch ran-hook\n")
+        hook.chmod(0o700)
+        before = self._everything(c.server, c.mac)
+        out = self.apply(c, "--ff")
+        ref = f"refs/xmsg/alpha/gpu/{c.row['space']}"
+        self.assertEqual((out["status"], out["ref"], out["bases"], out["ff_reasons"]), ("planned", ref, [old], []))
+        self.assertEqual(out["ignored_untracked"], {"server": 4, "mac": 0})
+        self.assertGreater(out["bundle"]["bytes"], 0)
+        self.assertEqual(self._everything(c.server, c.mac), before)
+
+        out = self.apply(c, "--apply")
+        self.assertEqual((out["status"], out["ref_updated"], out["ff_applied"]), ("applied", True, False))
+        self.assertEqual((c.git(c.mac, "rev-parse", ref), c.git(c.mac, "rev-parse", "HEAD")), (new, old))
+        out = self.apply(c, "--apply", "--ff")  # repeating with the ref in place goes on to the fast-forward
+        self.assertEqual((out["status"], out["ref_updated"], out["ff_applied"]), ("applied", False, True))
+        self.assertEqual(c.git(c.mac, "rev-parse", "HEAD"), new)
+        self.assertFalse((c.mac / "ran-hook").exists())
+        self.assertEqual(self.apply(c, "--apply", "--ff")["status"], "same")
+
+        sent = c.commit(c.mac, "b.txt")
+        out = self.apply(c, "--apply", direction="mac-to-server")
+        self.assertEqual((out["status"], out["ref_updated"]), ("applied", True))
+        self.assertEqual((c.git(c.server, "rev-parse", ref), c.git(c.server, "rev-parse", "HEAD")), (sent, new))
+        self.assertIn("--ff only", self.apply(c, "--apply", "--ff", direction="mac-to-server", code=2))
+
+    def test_sync_apply_blocks_tracked_changes_and_untracked_outside_the_fixed_list(self):
+        c = self._clones()
+        self._apply_env(c)
+        c.commit(c.server, "a.txt")
+        for path in (".claudex/f", "docs/codemap/f", "sub/.claude/f", ".mcp.json", ".claude"):
+            target = c.mac / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("local")
+            out = self.apply(c, "--apply", code=1)
+            self.assertEqual((out["status"], out["reasons"]), ("refused", ["mac_untracked"]), path)
+            shutil.rmtree(c.mac / path.split("/")[0]) if "/" in path else target.unlink()
+        (c.mac / ".gitignore").write_text("changed")
+        self.assertEqual(self.apply(c, "--apply", code=1)["reasons"], ["mac_dirty"])
+        c.git(c.mac, "checkout", "-q", ".gitignore")
+        (c.server / "loose").write_text("x")
+        self.assertEqual(self.apply(c, "--apply", code=1)["reasons"], ["server_untracked"])
+        (c.server / "loose").unlink()
+        c.git(c.mac, "config", "remote.origin.url", "git@example.org:o/other")
+        self.assertEqual(self.apply(c, "--apply", code=1)["reasons"], ["other_origin"])
+
+    def test_sync_apply_refuses_new_history_that_breaks_the_limits(self):
+        def symlink_from_a_merge(c):
+            c.git(c.server, "checkout", "-qb", "side")
+            c.commit(c.server, "s.txt")
+            c.git(c.server, "checkout", "-q", "main")
+            c.commit(c.server, "m.txt")
+            c.git(c.server, "merge", "-q", "--no-ff", "--no-commit", "side")
+            (c.server / "link").symlink_to(".gitignore")  # in the merge commit itself, in no other commit
+            c.git(c.server, "add", "-A")
+            c.git(c.server, "commit", "-qm", "merge")
+            c.git(c.server, "rm", "-q", "link")
+            c.git(c.server, "commit", "-qm", "drop")
+
+        def big_then_deleted(c):
+            c.commit(c.server, "big.bin", b"x" * (2 * 1024 * 1024 + 1))
+            c.git(c.server, "rm", "-q", "big.bin")
+            c.git(c.server, "commit", "-qm", "drop")
+
+        def pointer_then_deleted(c):
+            c.commit(c.server, "p.bin", b"version https://git-lfs.github.com/spec/v1\noid sha256:0\n")
+            c.git(c.server, "rm", "-q", "p.bin")
+            c.git(c.server, "commit", "-qm", "drop")
+
+        def unrelated(c):
+            c.git(c.server, "checkout", "-q", "--orphan", "new")
+            c.git(c.server, "commit", "-qm", "root")
+
+        cases = {"symlink": symlink_from_a_merge, "file_too_big": big_then_deleted, "lfs_pointer": pointer_then_deleted,
+                 "server:no_common_base": unrelated}
+        for index, (reason, make) in enumerate(cases.items()):
+            with self.subTest(reason=reason):
+                c = self._clones(f"r{index}")
+                self._apply_env(c, f"p{index}")
+                make(c)
+                before = self._everything(c.mac)
+                out = self.apply(c, "--apply", code=1)
+                self.assertEqual((out["status"], out["reasons"]), ("refused", [reason]))
+                self.assertEqual(self._everything(c.mac), before)
+
+    def test_sync_apply_keeps_one_ref_per_project_and_a_diverged_or_other_branch_stays_ref_only(self):
+        c = self._clones()
+        self._apply_env(c, "alpha")
+        self._apply_env(c, "beta")
+        first = c.commit(c.server, "a.txt")
+        self.assertTrue(self.apply(c, "--apply")["ref_updated"])
+        self.project = "alpha"
+        second = c.commit(c.server, "a2.txt")
+        mine = c.commit(c.mac, "mine.txt")
+        out = self.apply(c, "--apply", "--ff", code=1)
+        self.assertEqual((out["status"], out["ff_applied"], out["ff_reasons"]), ("applied", False, ["diverged"]))
+        space = c.row["space"]
+        self.assertEqual([c.git(c.mac, "rev-parse", r) for r in (f"refs/xmsg/alpha/gpu/{space}",
+                                                                f"refs/xmsg/beta/gpu/{space}", "HEAD")],
+                         [second, first, mine])
+        c.git(c.mac, "reset", "-q", "--hard", "HEAD~1")
+        c.git(c.mac, "checkout", "-qb", "feature")
+        out = self.apply(c, "--apply", "--ff", code=1)
+        self.assertEqual((out["ff_applied"], out["ff_reasons"]), (False, ["branch_mismatch"]))
+
+    def test_sync_apply_fast_forward_never_replaces_untracked_or_ignored_files(self):
+        c = self._clones()
+        self._apply_env(c)
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        (c.mac / "out").mkdir()
+        (c.mac / "out/keep").write_text("mine")
+        (c.mac / "Trace.log").write_text("mine")
+        c.commit(c.server, "trace.LOG")
+        out = self.apply(c, "--apply", "--ff", code=1)
+        self.assertEqual((out["status"], out["ref_updated"], out["ff_reasons"]),
+                         ("applied", True, ["mac:untracked_collision"]))
+        self.assertEqual((c.git(c.mac, "rev-parse", "HEAD"), (c.mac / "Trace.log").read_text()), (old, "mine"))
+        (c.mac / "Trace.log").unlink()
+        self.assertTrue(self.apply(c, "--apply", "--ff")["ff_applied"])
+        self.assertEqual((c.mac / "out/keep").read_text(), "mine")
+        (c.mac / ".claude").mkdir()
+        (c.mac / ".claude/s.json").write_text("mine")
+        c.commit(c.server, ".claude/s.json", b"theirs")
+        self.assertEqual(self.apply(c, "--apply", "--ff", code=1)["ff_reasons"], ["mac:untracked_collision"])
+        self.assertEqual((c.mac / ".claude/s.json").read_text(), "mine")
+
+    def test_sync_apply_receiver_checks_the_bundle_itself_and_keeps_refused_objects_out(self):
+        c = self._clones()
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        big = c.commit(c.server, "big.bin", b"x" * (2 * 1024 * 1024 + 1))
+        c.git(c.server, "reset", "-q", "--hard", old)
+        small = c.commit(c.server, "small.txt")
+        stray = subprocess.run(["git", "-C", c.server, "hash-object", "-w", "--stdin"], input=b"stray", check=True,
+                               capture_output=True).stdout.decode().strip()
+
+        def git_bytes(*args, data=None):
+            return subprocess.run(["git", "-C", c.server, *args], input=data, check=True, capture_output=True).stdout
+
+        def bundle(new, base, extra=()):
+            listed = git_bytes("rev-list", "--objects", new, "^" + base).decode().split("\n")
+            names = [line.split()[0] for line in listed if line] + list(extra)
+            packed = git_bytes("pack-objects", "-q", "--stdout", data=("\n".join(names) + "\n").encode())
+            return f"# v2 git bundle\n-{base}\n{new} HEAD\n\n".encode() + packed
+
+        def take(data, new, branch="main", env=c.env, sent=None):
+            argv = ["take", str(c.mac), "refs/xmsg/alpha/gpu/x", old, branch,
+                    hashlib.sha256(b"example.org/o/r").hexdigest(), new, "", str(len(data)),
+                    hashlib.sha256(sent or data).hexdigest(), hashlib.sha256(json.dumps([]).encode()).hexdigest()]
+            res = subprocess.run([sys.executable, "-B", "-c", xmsg_spaces.APPLY_HELPER, *argv], input=data,
+                                 check=True, capture_output=True, env=env)
+            return json.loads(res.stdout)
+
+        before = self._everything(c.mac)
+        for data, new, error in ((bundle(big, old), big, "content_refused:file_too_big"),
+                                 (bundle(small, old, [stray]), small, "unexpected_objects"),
+                                 (bundle(small, big), small, "base_not_held"),
+                                 (bundle(small, old), big, "head_mismatch"),
+                                 (b"# v2 git bundle\n" + bytes(7 * 1024 * 1024), small, "bundle_too_big")):
+            with self.subTest(error=error):
+                self.assertEqual(take(data, new), {"error": error})
+                self.assertEqual(self._everything(c.mac), before)
+        self.assertEqual(take(bundle(small, old), small, branch="other"), {"error": "branch_changed"})
+        tmp = self.root / "tmp"
+        parent = tmp / f"herdr-xmsg-apply-{os.getuid()}"
+        parent.mkdir(parents=True, mode=0o700)
+        for folder in (tmp / "xmsg-apply-personal", parent / "dead", parent / "live", parent / "unmarked"):
+            folder.mkdir()
+            if folder.name != "unmarked":
+                (folder / ".herdr-xmsg-tmp").write_text("")
+            if folder.name != "live":
+                os.utime(folder, (0, 0))
+        env = dict(c.env, TMPDIR=str(tmp))
+        self.assertEqual(take(bundle(small, old), small, env=env, sent=b"other"), {"error": "bundle_mismatch"})
+        self.assertTrue((parent / "dead").exists(), "a refused transfer sweeps nothing")
+        # A ref the receiver gains meanwhile does not take its commits out of the check.
+        c.git(c.mac, "fetch", "-q", str(c.server), f"{big}:refs/remotes/origin/late")
+        self.assertEqual(take(bundle(big, old), big, env=env), {"error": "content_refused:file_too_big"})
+        self.assertEqual(take(bundle(small, old), small, env=env), {"ok": True})
+        self.assertEqual(sorted(p.name for p in parent.iterdir()), ["live", "unmarked"])
+        self.assertTrue((tmp / "xmsg-apply-personal").exists())
+        self.assertEqual(c.git(c.mac, "rev-parse", "refs/xmsg/alpha/gpu/x"), small)
+        shutil.rmtree(parent)
+        parent.symlink_to(tmp / "xmsg-apply-personal")
+        self.assertEqual(take(bundle(small, old), small, env=env), {"error": "unsafe_tmp"})
+
+    def test_sync_apply_ff_looks_again_right_before_and_after_the_merge(self):
+        c = self._clones()
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        new = c.commit(c.server, "a.txt")
+        ref = "refs/xmsg/alpha/gpu/x"
+        c.git(c.mac, "fetch", "-q", str(c.server), f"main:{ref}")
+        real = shutil.which("git")
+        shims = self.root / "shims"
+        shims.mkdir()
+        shim = shims / "git"
+
+        merges = self.root / "merges"
+        switch = f"subprocess.run([{real!r}, '-C', {str(c.mac)!r}, 'checkout', '-q', '-B', 'other'], check=True)"
+
+        def ff(at, does=switch):  # something else changes the Mac clone as the helper reaches `at`
+            shim.write_text(f"#!{sys.executable}\nimport os, pathlib, subprocess, sys\n"
+                            f"if 'merge' in sys.argv:\n"
+                            f"    pathlib.Path({str(merges)!r}).write_text('x')\n"
+                            f"if {at!r} in sys.argv:\n"
+                            f"    {does}\n"
+                            f"os.execv({real!r}, ['git', *sys.argv[1:]])\n")
+            shim.chmod(0o755)
+            argv = ["ff", str(c.mac), ref, old, "main", hashlib.sha256(b"example.org/o/r").hexdigest(), new]
+            res = subprocess.run([sys.executable, "-B", "-c", xmsg_spaces.APPLY_HELPER, *argv], check=True,
+                                 capture_output=True, env=dict(c.env, PATH=f"{shims}{os.pathsep}{c.env['PATH']}"))
+            return json.loads(res.stdout)
+
+        self.assertEqual(ff("diff"), {"error": "branch_changed"})  # during the inspection
+        self.assertEqual(c.git(c.mac, "rev-parse", "other"), old)
+        c.git(c.mac, "checkout", "-q", "main")
+        tracked, loose = c.mac / ".gitignore", c.mac / "loose"  # neither is a path the merge would touch
+        was = tracked.read_bytes()
+        last = "--ignored"  # only the final status read asks for ignored files
+        for does, error in ((f"pathlib.Path({str(tracked)!r}).write_text('edited')", "not_clean"),
+                            (f"pathlib.Path({str(loose)!r}).write_text('new')", "not_clean"),
+                            (switch, "branch_changed")):
+            with self.subTest(at_the_last_status=error):
+                self.assertEqual(ff(last, does), {"error": error})
+                self.assertFalse(merges.exists())
+                self.assertEqual(c.git(c.mac, "rev-parse", "main"), old)
+                tracked.write_bytes(was)
+                loose.unlink(missing_ok=True)
+                c.git(c.mac, "checkout", "-q", "main")
+        self.assertEqual(ff("merge"), {"error": "changed_during_ff"})  # after the last look: seen, not prevented
+        self.assertEqual(c.git(c.mac, "rev-parse", "main"), old)
+        c.git(c.mac, "checkout", "-q", "main")
+        allowed = c.mac / ".claude" / "notes"
+        self.assertEqual(ff(last, f"os.makedirs({str(allowed.parent)!r}); pathlib.Path({str(allowed)!r}).write_text('x')"),
+                         {"ok": True})
+        self.assertEqual(c.git(c.mac, "rev-parse", "main"), new)
+
+    def test_sync_apply_leaves_out_what_any_receiver_ref_holds_and_checks_all_of_it_before_ff(self):
+        c = self._clones()
+        self._apply_env(c)
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        for i in range(6):  # over 10 MiB of history in all: shown, no longer a reason to refuse
+            seen = c.commit(c.server, "rolling.bin", bytes([i]) * (2 * 1024 * 1024))
+        out = self.apply(c)
+        self.assertEqual((out["status"], out["total_blob_bytes"]), ("planned", 12 * 1024 * 1024))
+
+        c.git(c.mac, "fetch", "-q", str(c.server), "main:refs/remotes/origin/main")
+        out = self.apply(c)  # the receiver holds the commit under another ref: nothing travels
+        self.assertEqual((out["status"], out["held"], "bundle" in out), ("planned", True, False))
+        new = c.commit(c.server, "next.txt")
+        out = self.apply(c, "--apply")
+        self.assertEqual((out["status"], out["held"], out["bases"]), ("applied", False, [seen]))
+        self.assertLess(out["total_blob_bytes"], 100)
+
+        # A symlink that came in through another ref is not transferred, but the fast-forward must still see it.
+        (c.server / "link").symlink_to(".gitignore")
+        c.git(c.server, "add", "-A")
+        c.git(c.server, "commit", "-qm", "link")
+        c.git(c.mac, "fetch", "-q", str(c.server), "main:refs/remotes/origin/main")
+        c.commit(c.server, "after.txt")
+        out = self.apply(c, "--apply", "--ff", code=1)
+        self.assertEqual((out["status"], out["ff_applied"], out["ff_reasons"]),
+                         ("applied", False, ["mac:content_refused:symlink"]))
+        self.assertEqual(c.git(c.mac, "rev-parse", "HEAD"), old)
+
+        c.git(c.mac, "fetch", "-q", str(c.server), "main:refs/remotes/origin/main")
+        ref = f"refs/xmsg/alpha/gpu/{c.row['space']}"
+        c.git(c.mac, "update-ref", "-d", ref)
+        out = self.apply(c, "--apply", code=1)  # a held commit still has to pass before it gets an xmsg ref
+        self.assertEqual((out["status"], out["reasons"]), ("refused", ["mac:content_refused:symlink"]))
+
+    def test_sync_apply_refuses_a_bundle_over_7_mib_a_read_only_host_and_a_failed_merge(self):
+        c = self._clones()
+        self._apply_env(c)
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        for i in range(5):
+            c.commit(c.server, f"noise{i}", os.urandom(2 * 1024 * 1024))
+        before = self._everything(c.mac)
+        out = self.apply(c, "--apply", code=1)
+        self.assertEqual((out["status"], out["reasons"]), ("refused", ["bundle_too_big"]))
+        self.assertEqual(self._everything(c.mac), before)
+
+        c.git(c.server, "reset", "-q", "--hard", old)
+        c.commit(c.server, "a.txt")
+        (c.mac / ".git/index.lock").touch()
+        out = self.apply(c, "--apply", "--ff", code=1)
+        self.assertEqual((out["status"], out["ff_applied"], out["ff_reasons"]), ("applied", False, ["mac:ff_failed"]))
+        self.assertEqual(c.git(c.mac, "rev-parse", "HEAD"), old)
+
+        self.cli("config", "--host-cap", "gpu:4:ro")
+        self.assertIn("read-only", self.apply(c, direction="mac-to-server", code=1))
+        self.assertEqual(self.apply(c)["status"], "planned")
+
+    def test_sync_apply_publishes_nothing_after_a_change_during_the_transfer(self):
+        c = self._clones()
+        c.commit(c.server, "a.txt")
+        row = dict(c.row, host="local", repo=str(c.server))
+        ref = f"refs/xmsg/alpha/local/{row['space']}"
+
+        def run(meddle, mode="pack"):
+            def invoke(command, *, data=None, limit=None):
+                which = command[4]
+                if which == mode == "take":
+                    data = meddle(data) or data
+                out = subprocess.run(command, input=data, capture_output=True, check=True, timeout=limit,
+                                     env=c.env).stdout
+                if which == mode == "pack":
+                    out = meddle(out) or out
+                return out
+
+            return xmsg_spaces.sync_apply("alpha", row, direction="server-to-mac", apply=True, ff=False,
+                                          invoke_fn=invoke, publishing=contextlib.nullcontext)
+
+        def has_ref():
+            return subprocess.run(["git", "-C", c.mac, "rev-parse", "-q", "--verify", ref],
+                                  capture_output=True).returncode == 0
+
+        out = run(lambda out: out[:-9])
+        self.assertEqual((out["status"], out["reasons"]), ("failed", ["bundle_truncated"]))
+        out = run(lambda data: data[:-9], "take")
+        self.assertEqual((out["status"], out["reasons"]), ("refused", ["mac:bundle_mismatch"]))
+        out = run(lambda _: c.commit(c.server, "late.txt") and None)
+        self.assertEqual((out["status"], out["reasons"]), ("refused", ["server_head_changed"]))
+        self.assertFalse(has_ref())
+
+        def take_ref(_):
+            c.git(c.mac, "update-ref", ref, "HEAD")
+
+        out = run(take_ref, "take")
+        self.assertEqual((out["status"], out["reasons"]), ("refused", ["mac:ref_changed"]))
+        self.assertEqual(c.git(c.mac, "rev-parse", ref), c.git(c.mac, "rev-parse", "HEAD"))
+
+        def lost(_):
+            raise TimeoutError("lost")
+
+        out = run(lost, "take")
+        self.assertEqual((out["status"], out["reasons"], out["ref_updated"]), ("unknown", ["mac:unreachable"], False))
+
+    def test_sync_apply_counts_only_an_explicit_ok_and_notices_a_branch_switch(self):
+        c = self._clones()
+        c.commit(c.server, "a.txt")
+        row = dict(c.row, host="local", repo=str(c.server))
+
+        def run(fake=None, switch=False):
+            seen = []
+
+            def invoke(command, *, data=None, limit=None):
+                which = command[4]
+                seen.append(which)
+                if fake and which == fake[0]:
+                    return fake[1]
+                out = subprocess.run(command, input=data, capture_output=True, check=True, timeout=limit,
+                                     env=c.env).stdout
+                if switch and which == "pack":  # the same commit on another branch
+                    c.git(c.server, "checkout", "-qb", "other")
+                return out
+
+            return xmsg_spaces.sync_apply("alpha", row, direction="server-to-mac", apply=True, ff=True,
+                                          invoke_fn=invoke, publishing=contextlib.nullcontext), seen
+
+        out, seen = run(switch=True)
+        self.assertEqual((out["status"], out["reasons"], "take" in seen), ("refused", ["server_branch_changed"], False))
+        c.git(c.server, "checkout", "-q", "main")
+        for answer in (b"{}\n", b'{"ok": "yes"}\n', b""):
+            with self.subTest(answer=answer):
+                out, seen = run(("take", answer))
+                self.assertEqual((out["status"], out["ref_updated"], out["ff_applied"], "ff" in seen),
+                                 ("unknown", False, False, False))
+        out, _ = run(("ff", b"{}\n"))
+        self.assertEqual((out["status"], out["ref_updated"], out["ff_applied"]), ("unknown", True, False))
+
+        c.commit(c.server, "b.txt")
+        for tamper in ("unnamed", "bundle"):  # a base the receiver never named, or a bundle that says otherwise
+            def invoke(command, *, data=None, limit=None):
+                out = subprocess.run(command, input=data, capture_output=True, check=True, timeout=limit,
+                                     env=c.env).stdout
+                if command[4] != "pack":
+                    return out
+                line, _, body = out.partition(b"\n")
+                header = json.loads(line)
+                body = body.replace(b"-" + header["bases"][0].encode(), b"-" + b"1" * 40, 1)
+                header.update(sha256=hashlib.sha256(body).hexdigest(), bytes=len(body))
+                if tamper == "unnamed":  # header and bundle agree
+                    header["bases"] = ["1" * 40]
+                return json.dumps(header).encode() + b"\n" + body
+
+            out = xmsg_spaces.sync_apply("alpha", row, direction="server-to-mac", apply=True, ff=False,
+                                         invoke_fn=invoke, publishing=contextlib.nullcontext)
+            with self.subTest(tamper=tamper):
+                self.assertEqual((out["status"], out["reasons"], out["ref_updated"]),
+                                 ("failed", ["server:bad_base"], False))
+
+    def test_sync_apply_rechecks_the_binding_and_needs_one_named_space(self):
+        c = self._clones()
+        self._apply_env(c)
+        c.commit(c.server, "a.txt")
+        unbind = [str(CLI), "--root", str(self.root), "--project", "alpha", "space-unbind",
+                  "--host", "gpu", "--space", c.row["space"]]
+        (c.bin / "during-pack").write_text(json.dumps(unbind))
+        before = self._everything(c.mac)
+        self.assertIn("0 bound spaces match", self.apply(c, "--apply", code=1))
+        self.assertEqual(self._everything(c.mac), before)
+        self._edit_state_of("alpha", lambda st: st.update(spaces=[c.row]))
+        moved = json.dumps([dict(c.row, mac_repo="/elsewhere")])
+        edit = ("import json,sys; p=sys.argv[1]; s=json.load(open(p)); s['spaces']=json.loads(sys.argv[2]); "
+                "open(p,'w').write(json.dumps(s))")
+        (c.bin / "during-pack").write_text(json.dumps([sys.executable, "-c", edit,
+                                                       str(self.root / "alpha/project.json"), moved]))
+        self.assertIn("binding changed", self.apply(c, "--apply", code=1))
+        self.assertEqual(self._everything(c.mac), before)
+        (c.bin / "during-pack").unlink()
+        self._edit_state_of("alpha", lambda st: st.update(spaces=[c.row, dict(c.row, space="sp" + "b" * 32)]))
+        self.assertIn("2 bound spaces match", self.apply(c, code=1))
+        self.assertEqual(self.apply(c, "--space", c.row["space"])["status"], "planned")
+        self.cli("config", "--deny-host", "gpu")
+        (c.bin / "hc.log").write_text("")
+        self.assertIn("denied", self.apply(c, "--space", c.row["space"], code=1))
+        self.assertEqual((c.bin / "hc.log").read_text(), "")
 
 
 if __name__ == "__main__":
