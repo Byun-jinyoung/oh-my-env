@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from .tokens import IMAGE_MAX_BYTES, IMAGE_MAX_PX
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-ALLOWED_TRANSFORMS = ("crop", "aspect_downscale", "lossless_png")
+CORE_TRANSFORMS = ("crop", "aspect_downscale", "lossless_png")
+# Provenance-tracked presentation edits prepared before PNG packaging (never alter underlying measurements).
+ADAPTATION_TRANSFORMS = ("annotate", "highlight", "recompose", "relabel", "mask_clutter")
+ALLOWED_TRANSFORMS = (*CORE_TRANSFORMS, *ADAPTATION_TRANSFORMS)
 SOURCE_KINDS = ("pdf", "png")
 SCOPES = ("internal", "external")
 # These can carry local paths, user names and device details into a published deck.
@@ -237,4 +240,12 @@ def check_recipe(recipe: dict, png_sha256: str) -> list[str]:
     else:
         problems += [f"transform {name!r} is not allowed (only {', '.join(ALLOWED_TRANSFORMS)})"
                      for name in transforms if name not in ALLOWED_TRANSFORMS]
+        if any(name in ADAPTATION_TRANSFORMS for name in transforms) and recipe.get("source_kind") != "png":
+            problems.append("adaptation transforms require source_kind 'png' (prepare the adapted PNG first)")
+    if "adaptation_note" in recipe:
+        note = recipe["adaptation_note"]
+        if not isinstance(note, str) or not note.strip():
+            problems.append("adaptation_note must be a non-empty string")
+        elif isinstance(transforms, list) and not any(name in ADAPTATION_TRANSFORMS for name in transforms):
+            problems.append("adaptation_note requires at least one adaptation transform")
     return problems

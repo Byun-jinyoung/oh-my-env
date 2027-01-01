@@ -106,7 +106,7 @@ Each feature is used by naming it. `/3` has one stylesheet for all of them. In `
 `{"kind": "image", "path": "assets/fig2.png", "recipe": "assets/fig2.json", "alt": "..."}`, with optional `value_refs` (below). `prepare_image.py` writes both files; its header shows the command.
 
 - **What the recipe holds:** `source_id`, `figure_ref`, `license`, `scope` (`internal` or `external`), the source and PNG hashes and the transforms; for a PDF also the page, `bbox_pt`, `dpi` and the smallest text found. `source_id` must be a public name such as a DOI, not a local path.
-- **Load checks:** an undamaged 8-bit PNG, at most 4096 px a side and 12 MB, with no `tEXt`, `zTXt`, `iTXt`, `eXIf`, `iCCP` or unknown chunk, whose hash and size match the recipe. Only `crop`, `aspect_downscale` and `lossless_png` are accepted as transforms. This proves the PNG matches its recipe, not that the recipe tells the truth about the source.
+- **Load checks:** an undamaged 8-bit PNG, at most 4096 px a side and 12 MB, with no `tEXt`, `zTXt`, `iTXt`, `eXIf`, `iCCP` or unknown chunk, whose hash and size match the recipe. Core transforms are `crop`, `aspect_downscale` and `lossless_png`; `--png` recipes may also declare provenance-tracked presentation-clarity adaptations (`annotate`, `highlight`, `recompose`, `relabel`, `mask_clutter`) with an optional non-empty `adaptation_note` (refused on `--pdf` or without an adaptation transform). Data-altering transforms (`ai_generate`, `upscale`, `sharpen`, `color_adjust`, `inpaint`, etc.) remain rejected. This proves the PNG matches its recipe, not that the recipe tells the truth about the source.
 - **Pinned:** the PNG and its recipe (`recipe_sha256`) both join `assets` in the full receipt, so changing either one means building Stage 1 again.
 - **Inlined:** the rendered stage may hold `data:image/png;base64,` only for bytes whose SHA-256 belongs to one of the deck's pictures. Every other `data:` URL is refused, and authored HTML and SVG may not use one at all.
 - **Resolution** is measured on the picture as placed, not on its panel: below 120 PPI fails, 120 to 150 warns. A picture that fills the figure column of a `/2` focus slide needs 962 px for 120 PPI and 1203 px for 150; the `/3` column is slightly narrower. Stage 1 measures it only with `--browser-check`, which Stage 2 requires; without the flag the build says so on stderr and passes.
@@ -144,13 +144,15 @@ The canvas takes 65 percent of the width and the prose 35 percent, 32 px apart, 
 | `duplicate_ratio` | c | half or more of a table's value keys are also in the slide's figure | the same |
 | `duplicate_unmeasured` | c | a table with `value` cells stands beside an SVG or picture that lists no `value_refs` | - |
 | `table_ratio` | c | over 0.35 of the deck's slides hold a table | - |
+| `visual_ratio` | c | under 0.60 of content slides hold a figure, chart or picture (when `content_slides >= 3`; excludes `cover`, `section`, `conclusion`) | - |
+| `section_topic` | - | a numbered section is split across non-contiguous slides or mixes distinct top-level topic prefixes (before `:`) | - |
 | `result_visual` | c | a `result` slide has no figure, chart or picture | the same |
 | `diagram` | d | a `method` or `concept` slide has none | - |
 | `boxes_only` | d | an `overview`, `method` or `concept` figure is only rects, lines and text | - |
 
 - `role` on a slide is optional: `overview`, `claim_dag`, `method`, `concept`, `result`, `limit` or `takeaway`. Without it the role rules stay silent.
 - `value_refs` on an SVG or a picture lists the value keys it shows. Nothing checks the list against the drawing.
-- To keep a finding on purpose, give the slide `"exempt": [{"rule": "...", "reason": "..."}]`, or `table_reason` for the two duplicate rules. The receipt then keeps it as `exempt` with the reason. Loading the manifest refuses a rule name that is misspelt or cannot be exempted, and lists the ones that can: the rules of this table and `placed_text_pt`, which only `/3` acts on. `broken_ref` and `table_ratio` cannot.
+- To keep a finding on purpose, give the slide `"exempt": [{"rule": "...", "reason": "..."}]`, or `table_reason` for the two duplicate rules. The receipt then keeps it as `exempt` with the reason. Loading the manifest refuses a rule name that is misspelt or cannot be exempted, and lists the ones that can: the rules of this table and `placed_text_pt`, which only `/3` acts on. `broken_ref`, `table_ratio`, `visual_ratio` and `section_topic` cannot.
 
 ## TeX math (`/2` and `/3`, R-math)
 

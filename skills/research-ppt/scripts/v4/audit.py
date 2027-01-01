@@ -14,7 +14,7 @@ from .model import ChartItem, HtmlItem, ImageItem, MathItem, SvgItem, TableItem
 
 # Judged on the placed picture by the /3 builders, not by this audit.
 PLACED_RULES = ("placed_text_pt",)
-# What a slide's "exempt" may name. broken_ref is an error, and table_ratio belongs to the whole deck.
+# What a slide's "exempt" may name. broken_ref is an error, and deck-level rules cannot be waived on one slide.
 WAIVABLE_RULES = ("boxes_only", "diagram", "duplicate_ratio", "duplicate_unmeasured", "max_bullet_words",
                   "prose_words", "ref_coverage", "result_visual", "total_words", *PLACED_RULES)
 
@@ -107,6 +107,7 @@ class _Markup(HTMLParser):
 
 _KINDS = {ChartItem: "chart", HtmlItem: "html", ImageItem: "image", MathItem: "math",
           SvgItem: "svg", TableItem: "table"}
+_FRAME_LAYOUTS = frozenset({"cover", "section", "conclusion"})
 
 
 def _canvas(items, svg_texts):
@@ -161,6 +162,43 @@ def _reason(text):
     return (text.strip() or None) if isinstance(text, str) else None
 
 
+def _section(slide) -> tuple[str, str]:
+    if isinstance(slide, dict):
+        sec = slide.get("section")
+        if not isinstance(sec, dict):
+            return ("", "")
+        raw_num, raw_name = sec.get("number", ""), sec.get("name", "")
+    else:
+        raw_num = getattr(slide, "section_number", "")
+        raw_name = getattr(slide, "section_name", "")
+    num = raw_num.strip() if isinstance(raw_num, str) else ""
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
+    return (num, name)
+
+
+def _section_issues(slides) -> list[str]:
+    seen: set[str] = set()
+    prev: str | None = None
+    topics: dict[str, set[str]] = {}
+    problems: list[str] = []
+    for slide in slides:
+        num, name = _section(slide)
+        if not num:
+            continue
+        if num != prev:
+            if num in seen:
+                problems.append(f"section {num!r} is split across non-contiguous slides")
+            seen.add(num)
+            prev = num
+        topic = name.split(":", 1)[0].strip().lower() if name else ""
+        if topic:
+            topics.setdefault(num, set()).add(topic)
+    for num, names in topics.items():
+        if len(names) > 1:
+            problems.append(f"section {num!r} mixes topics ({', '.join(sorted(names))})")
+    return problems
+
+
 def audit_deck(deck, *, svg_texts: dict[str, str] | None = None) -> AuditReport:
     """Measure per-slide word counts, reference coverage, evidence and table usage.
 
@@ -172,11 +210,16 @@ def audit_deck(deck, *, svg_texts: dict[str, str] | None = None) -> AuditReport:
     slides = _get(deck, "slides")
     findings, metrics = [], {}
     table_slides = 0
+    content_slides = 0
+    visual_slides = 0
     for slide in slides:
         sid, role = _get(slide, "id"), _get(slide, "role")
         items = _get(slide, "items") if not isinstance(slide, dict) else slide.get("canvas", ())
         figure, visuals, tables, duplicate, unmeasured, boxes, anchors = _canvas(items, svg_texts or {})
         table_slides += bool(tables)
+        if _get(slide, "layout") not in _FRAME_LAYOUTS:
+            content_slides += 1
+            visual_slides += bool(visuals)
         bullets = _get(slide, "bullets", ())
         lengths = [_words(_get(b, "text", b)) for b in bullets]
         prose, longest = sum(lengths), max(lengths, default=0)
@@ -228,4 +271,17 @@ def audit_deck(deck, *, svg_texts: dict[str, str] | None = None) -> AuditReport:
     if ratio > .35:
         findings.append(AuditFinding("deck", "table_ratio", "table_ratio", ratio, .35, "WARN",
                                      "Replace comparison tables with charts where appropriate."))
-    return AuditReport(_get(deck, "deck_id"), contract, {"slides": metrics, "table_ratio": ratio}, tuple(findings))
+    visual_ratio = visual_slides / content_slides if content_slides else 1.0
+    if content_slides >= 3 and visual_ratio < 0.60:
+        findings.append(AuditFinding(
+            "deck", "visual_ratio", "visual_ratio", visual_ratio, 0.60, "WARN",
+            "Add figures, charts, or diagrams so at least 60% of content slides carry visual evidence."))
+    section_issues = _section_issues(slides)
+    if section_issues:
+        findings.append(AuditFinding(
+            "deck", "section_topic", "section_topic", section_issues, [], "WARN",
+            "Keep each numbered section contiguous and dedicated to a single topic."))
+    return AuditReport(
+        _get(deck, "deck_id"), contract,
+        {"slides": metrics, "table_ratio": ratio, "visual_ratio": visual_ratio},
+        tuple(findings))
