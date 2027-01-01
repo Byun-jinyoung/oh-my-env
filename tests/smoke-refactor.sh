@@ -3188,16 +3188,14 @@ cmp -s "$t39/keep-skill.orig" "$h39sl/.claude/skills/graphify/SKILL.md" \
   || fail "[39:sig-symlink] staging TMPDIR not cleaned up after SIGTERM"
 
 echo "[40] globally linked research-ppt finds the vault by content, not by its install path"
-if [ ! -d "$ROOT/skills/research-ppt" ]; then  # a link into the vault, which CI does not have
-  echo "  SKIP [40]: skills/research-ppt does not resolve here"
-else
+[ -d "$ROOT/skills/research-ppt" ] || fail "[40] skills/research-ppt is missing"
 # sync links ~/.claude/skills/research-ppt to this checkout, whose parent is not a
 # vault; deriving the vault from the install path silently lost SecondBrain/ppt/*.
 t40="$TMP/t40"; h40="$t40/home"; v40="$h40/PROject/vault"; e40="$t40/empty"
 mkdir -p "$h40/.claude/skills" "$v40/SecondBrain/ppt" "$e40" "$t40/elsewhere"
-# skills/research-ppt is itself a symlink into the vault (the vault is the SSOT), and
-# vault_root.py resolves through symlinks, so the "no vault reachable" cases below need a
-# real copy living outside any vault.
+# skills/research-ppt is a copy of the vault's skill. vault_root.py resolves through
+# symlinks and checks the parent of its skills/ directory, so the "no vault reachable"
+# cases below need a copy living outside any checkout.
 cp -RL "$ROOT/skills/research-ppt" "$t40/skill-copy"
 find "$t40/skill-copy" -name __pycache__ -prune -exec rm -rf {} +
 ln -s "$t40/skill-copy" "$h40/.claude/skills/research-ppt"
@@ -3252,7 +3250,6 @@ for rt in .claude .agents; do
 done
 [ "$(readlink "$s40/.codex/skills/paper-analyzer")" = "$ROOT/skills/paper-analyzer/codex" ] \
   || fail "[40] paper-analyzer per-runtime variant lost: $(readlink "$s40/.codex/skills/paper-analyzer")"
-fi
 
 
 echo "[41] cua-driver MCP is wired into agy/claude/codex only where allowed, idempotently, and never over foreign config"

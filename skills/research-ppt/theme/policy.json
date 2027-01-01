@@ -1,0 +1,17 @@
+{
+  "schema": "research-ppt-policy/1",
+  "banned_terms": [
+    {
+      "term": "churn",
+      "pattern": "\\bchurn\\w*\\b",
+      "replacement": "noise-level increase / stochastic noise addition",
+      "exempt_math_symbols": true,
+      "exempt_source_images": true
+    }
+  ],
+  "font_family": "Helvetica Neue",
+  "internal_placeholders": ["[FILL]", "TODO", "TBD"],
+  "min_title_body_ratio": 1.35,
+  "min_text_contrast": 4.5,
+  "max_chromatic_roles_per_slide": 3
+}
