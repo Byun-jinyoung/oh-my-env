@@ -153,7 +153,8 @@ class ManifestExtTests(unittest.TestCase):
                 self.load()
 
     def test_exemption_must_name_a_rule_the_audit_can_waive(self):
-        for rule in ("max_bullet_word", "Diagram", "visual_count", "broken_ref", "table_ratio"):
+        for rule in ("max_bullet_word", "Diagram", "visual_count", "broken_ref", "table_ratio",
+                     "visual_ratio", "section_topic"):
             self.slide["exempt"] = [{"rule": rule, "reason": "Proof"}]
             with self.subTest(rule=rule), self.assertRaisesRegex(ManifestError, "boxes_only, diagram, .*total_words"):
                 self.load()

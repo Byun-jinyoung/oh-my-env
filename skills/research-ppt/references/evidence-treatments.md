@@ -5,9 +5,9 @@ Map each claim to one primary treatment before layout.
 | Evidence type | Preferred treatment | Required checks | Avoid |
 |---|---|---|---|
 | method or mechanism | native process diagram of filled shapes and arrows, plus LaTeX update | insertion point, timing, affected state, direction | generic workflow with no application point |
-| compound source figure | crop exact panels with `scripts/prepare_image.py` and give them the space | panel identity, caption claim, aspect ratio, resolution as placed, compare sheet seen by a person | shrinking the full page, enlarging empty frame, or a screenshot |
-| numeric comparison | chart first; a table only for looking up exact values or stating limits | units, metric direction, matched conditions | decorative infographic, or a table that repeats the chart |
-| experiment result | dominant result panel plus concise bullets | run/config/split/seed when available | unsupported causal claim |
+| compound source figure | extract exact panels with `scripts/prepare_image.py`; for clarity, apply declared `--png` adaptations (`recompose`, `highlight`, `annotate`, `relabel`, `mask_clutter` + `--adaptation-note`) labeled `Adapted from Fig. X` | panel identity, caption claim, aspect ratio, placed resolution, adaptation provenance, compare sheet seen by a person | shrinking the full page, enlarging empty frame, altering data pixels, or leaving out most main figures without reason |
+| numeric comparison | chart/figure first (`visual_ratio >= 0.60`), paired with a corresponding complementary table (`split`/`split_60_40`) for exact metrics, variance/`n`, matched conditions, or failure counts (`table_ratio <= 0.35`) | units, metric direction, matched conditions, controls, negative/losing cases | one-sided/cherry-picked slices, decorative infographic, or a table that repeats the chart without `table_reason` |
+| experiment result | dominant result panel balanced with 2–3 concise bullets (~12–36 words) and complementary control/variance table where helpful | run/config/split/seed, variance/`n`, matched baselines, negative/failure cases when available | unsupported causal claim, favorable-only slices, prose walls, or unexplained bare figures |
 | sequence or timeline | native arrows and ordered stages | temporal order and state changes | disconnected cards |
 | hierarchy | native tree or nested grouping | parent-child meaning | arbitrary boxes |
 | definition or notation | PowerPoint-native Office Math (OMML) plus an adjacent symbol map | source TeX, domain, units or shape, and first-use placement | undefined symbols or notation introduced after use |
@@ -33,23 +33,25 @@ Four habits make a slide hard to follow. Each has a rule, and the audit measures
 
 | | Habit | Rule |
 |---|---|---|
-| a | too much prose | State the conclusion in the title and keep only the words needed to read the figure. Move background to the notes. |
+| a | too much prose or bare visuals | State the conclusion in the title and balance ~55–75% visual area with 2–3 concise bullets (~12–36 words, `<= 14` words/bullet). Move background to the notes; reject both prose walls and unexplained bare figures. |
 | b | figure and text drift apart | Put the explanation beside its figure and name in plain words what it reads, such as "the left panel" or "the guided curve". Link the bullet to the panel with `ref`, which is metadata and prints nothing; never type a panel key or a bracketed tag on the slide. One bullet explains one thing the reader can point at. |
-| c | numbers in a table | Compare with a chart. Keep a table for looking up exact values or for conditions and limits, say why it is there, and do not repeat the chart's numbers in it. |
+| c | numbers in a table or one-sided data | Lead with graphs/figures (`visual_ratio >= 0.60`) and pair them with a corresponding complementary table (`split`/`split_60_40`: exact values, variance/`n`, matched conditions, failure counts; `table_ratio <= 0.35`). State `table_reason` when intentionally echoing exact lookup keys, and never present favorable-only/cherry-picked slices without baselines and negative/failure cases. |
 | d | method told in words or connected text boxes | Draw what changes: the state, where the step acts on it, and its direction. Use shapes with a fill and no outline; the v4 `R-box` gate refuses a box that has both. An equation stands on a soft tint strip with one teal edge, never in an outlined box. |
 
 A lab-seminar deck on a paper mixes three kinds of exhibit: the paper's own panels for what was observed, a chart for a comparison the paper gives only in numbers, and a drawn diagram for the mechanism. Do not redraw a figure the paper already shows well.
 
 The audit counts words, references and value keys. It cannot tell whether a chart is the right one or a diagram is correct, so a clean audit is not a review.
 
-### What may be done to a figure
+### Paper main-figure coverage and what may be done to a figure
 
-A figure that shows data or results is evidence, so its content stays as published:
+For paper decks, default to incorporating **most or all main-text figures** across dedicated slides so readers see the paper's actual evidence; record any intentionally omitted main figure and the reason in the outline and task ledger.
 
-- **Allowed:** cropping, reducing with the aspect ratio kept, and lossless saving. `scripts/prepare_image.py` does only these and records them.
-- **Never:** generating or redrawing it with AI, super-resolution or any other enlargement, sharpening, denoising, retouching, or changing its colours or contrast. When it is too coarse, render the PDF again at a higher `--dpi`, crop fewer panels, or place it smaller. If the source itself holds a coarse raster, a higher `--dpi` adds pixels but no detail.
-- **To restyle a result**, plot it again from the data as a chart. Do not trace the picture.
-- Explain with bullets beside the figure, or in a separate diagram, not with marks painted into the picture.
+A figure that shows data or results is evidence, so its underlying scientific content must stay faithful to what was published:
+
+- **Core extraction (`--pdf` and `--png`):** cropping, reducing with the aspect ratio kept (`aspect_downscale`), and lossless saving (`lossless_png`). Raw `--pdf` extraction in `scripts/prepare_image.py` performs only cropping and lossless saving.
+- **Allowed presentation-clarity adaptations (`--png`, provenance-tracked):** `recompose` (isolating or rearranging panels), `highlight` (focus boxes/frames), `annotate` (callouts/arrows), `relabel` (clean legible labels replacing tiny/cluttered text), and `mask_clutter` (masking non-data background clutter). Declare them in `--transforms` with `--adaptation-note`, and label the slide credit `Adapted from Fig. X`.
+- **Allowed faithful redraws and replots:** redrawing a conceptual/method schematic cleanly in SVG using the A2 palette, or replotting numeric data from source tables/values as a `chart` item.
+- **Never (scientific integrity):** generating or inventing data figures with AI, super-resolution/upscaling, sharpening, denoising, retouching, altering underlying measurements/curves/error bars/microscopy pixels, changing data colours to misrepresent groups, or cherry-picking favorable-only slices. When a crop is too coarse, render the PDF again at a higher `--dpi`, crop fewer panels, or place it smaller.
 
 ## Whitespace discipline and layout-aspect fit
 

@@ -202,6 +202,13 @@ class PdfTests(Case):
         with mock.patch.object(prepare_image.subprocess, "run", run):
             self.refuse("did not finish", "--pdf", source, "--page", 1, "--bbox", RED_BOX[0])
 
+    def test_pdf_refuses_adaptation_transforms_and_notes(self):
+        source = self.source()
+        self.refuse("annotate", "--pdf", source, "--page", 1, "--bbox", RED_BOX[0],
+                    transforms="crop,annotate,lossless_png")
+        self.refuse("adaptation-note", "--pdf", source, "--page", 1, "--bbox", RED_BOX[0],
+                    adaptation_note="Added highlight")
+
 
 class PngTests(Case):
     def source(self, picture=None, **save) -> Path:
@@ -258,6 +265,25 @@ class PngTests(Case):
                 self.refuse(name, "--png", source, transforms=f"lossless_png,{name}")
         self.refuse("crop", "--png", source, transforms="crop,lossless_png")
         self.refuse("lossless_png", "--png", source, transforms="aspect_downscale")
+
+    def test_png_accepts_declared_presentation_adaptations_with_note(self):
+        source = self.source()
+        note = "Combined panels a and c with teal focus box"
+        code, errors = self.run_cli("--png", source, transforms="recompose,highlight,lossless_png",
+                                    adaptation_note=note)
+        self.assertEqual(code, 0, errors)
+        _, found = self.result()
+        self.assertEqual(found["transforms"], ["recompose", "highlight", "lossless_png"])
+        self.assertEqual(found["adaptation_note"], note)
+
+        code, errors = self.run_cli("--png", source, transforms="annotate,annotate,lossless_png")
+        self.assertEqual(code, 0, errors)
+        _, deduped = self.result()
+        self.assertEqual(deduped["transforms"], ["annotate", "lossless_png"])
+        self.assertNotIn("adaptation_note", deduped)
+
+        self.refuse("adaptation-note", "--png", source, adaptation_note="No transform declared")
+        self.refuse("non-empty", "--png", source, transforms="annotate,lossless_png", adaptation_note="   ")
 
     def test_a_source_whose_look_would_change_is_refused(self):
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB")).tobytes()

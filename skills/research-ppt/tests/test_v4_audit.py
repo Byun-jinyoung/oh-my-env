@@ -178,6 +178,63 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(result.metrics["table_ratio"], n / 20)
             self.assertEqual(levels(result), {} if n == 7 else {"table_ratio": "WARN"})
 
+    def test_visual_ratio_excludes_frames_and_warns_below_sixty_percent(self):
+        small = [{"id": "s1", "canvas": []}, {"id": "s2", "canvas": []}]
+        res_small = audit_deck({"deck_id": "test", "slides": small})
+        self.assertEqual(res_small.metrics["visual_ratio"], 0.0)
+        self.assertNotIn("visual_ratio", levels(res_small))
+
+        frames = [{"id": "c", "layout": "cover", "canvas": []},
+                  {"id": "sec", "layout": "section", "canvas": []},
+                  {"id": "end", "layout": "conclusion", "canvas": []}]
+        for vis_count in (3, 2):
+            content = [{"id": f"s{i}", "layout": "split", "canvas": [FIG] if i < vis_count else []}
+                       for i in range(5)]
+            result = audit_deck({"deck_id": "test", "slides": [*frames, *content]})
+            self.assertAlmostEqual(result.metrics["visual_ratio"], vis_count / 5)
+            vr_findings = [f for f in result.findings if f.rule == "visual_ratio"]
+            if vis_count == 3:
+                self.assertEqual(vr_findings, [])
+            else:
+                self.assertEqual(len(vr_findings), 1)
+                self.assertEqual((vr_findings[0].slide, vr_findings[0].level), ("deck", "WARN"))
+
+    def test_section_topic_flags_split_or_mixed_groups_and_allows_subtopic_prefixes(self):
+        good_dicts = [
+            {"id": "s1", "section": {"number": "1", "name": "Overview"}, "canvas": [FIG]},
+            {"id": "s2", "section": {"number": "1", "name": "Overview: Claim Map"}, "canvas": [FIG]},
+            {"id": "s3", "section": {"number": "2", "name": "Method: Input"}, "canvas": [FIG]},
+            {"id": "s4", "section": {"number": "2", "name": "Method: Update"}, "canvas": [FIG]},
+        ]
+        self.assertNotIn("section_topic", levels(audit_deck({"deck_id": "test", "slides": good_dicts})))
+
+        good_typed = tuple(
+            Slide(s["id"], "Title", "split", s["section"]["number"], s["section"]["name"],
+                  (), ("Shown.",), "본문", (), items=(SvgItem("a.svg", BOXES.encode(), "sha", BOXES),))
+            for s in good_dicts
+        )
+        typed_res = audit_deck(Deck("test", "Test", "sha", {}, {}, good_typed, "s1", visual_contract=1))
+        self.assertNotIn("section_topic", levels(typed_res))
+
+        split_sec = [
+            {"id": "s1", "section": {"number": "1", "name": "Overview"}, "canvas": [FIG]},
+            {"id": "s2", "section": {"number": "2", "name": "Method"}, "canvas": [FIG]},
+            {"id": "s3", "section": {"number": "1", "name": "Overview"}, "canvas": [FIG]},
+        ]
+        split_res = audit_deck({"deck_id": "test", "slides": split_sec})
+        self.assertEqual(levels(split_res).get("section_topic"), "WARN")
+        split_finding = next(f for f in split_res.findings if f.rule == "section_topic")
+        self.assertIn("split across non-contiguous slides", split_finding.value[0])
+
+        mixed_sec = [
+            {"id": "s1", "section": {"number": "2", "name": "Method"}, "canvas": [FIG]},
+            {"id": "s2", "section": {"number": "2", "name": "Results"}, "canvas": [FIG]},
+        ]
+        mixed_res = audit_deck({"deck_id": "test", "slides": mixed_sec})
+        self.assertEqual(levels(mixed_res).get("section_topic"), "WARN")
+        mixed_finding = next(f for f in mixed_res.findings if f.rule == "section_topic")
+        self.assertIn("mixes topics", mixed_finding.value[0])
+
     def test_real_legacy_manifest(self):
         root = Path(os.environ.get("VAULT_ROOT", Path(__file__).resolve().parents[3]))
         path = root / "Paper/DynaHelix/deck/manifest.json"

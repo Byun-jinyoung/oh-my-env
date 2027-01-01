@@ -256,6 +256,28 @@ class RecipeTests(unittest.TestCase):
                 self.assert_problem("not allowed", recipe(transforms=["crop", name]))
         self.assert_problem("transforms", recipe(transforms="crop"))
 
+    def test_adaptation_transforms_and_note_on_png_recipes(self):
+        def png_recipe(**changes):
+            base = recipe(source_kind="png", transforms=["lossless_png"])
+            for key in ("page", "bbox_pt", "crop_size_pt", "dpi", "est_min_text_pt"):
+                del base[key]
+            return {**base, **changes}
+
+        for name in image.ADAPTATION_TRANSFORMS:
+            with self.subTest(name=name):
+                self.assertEqual(check_recipe(png_recipe(transforms=[name, "lossless_png"]), "b" * 64), [])
+                self.assertEqual(
+                    check_recipe(png_recipe(transforms=[name, "lossless_png"], adaptation_note="Added callout."),
+                                 "b" * 64),
+                    [])
+                self.assert_problem("source_kind 'png'", recipe(transforms=["crop", name, "lossless_png"]))
+        for bad_note in ("", "   ", 123, None):
+            with self.subTest(bad_note=bad_note):
+                self.assert_problem("adaptation_note",
+                                    png_recipe(transforms=["annotate", "lossless_png"], adaptation_note=bad_note))
+        self.assert_problem("requires at least one adaptation transform",
+                            png_recipe(transforms=["lossless_png"], adaptation_note="Unexpected note"))
+
     def test_closed_choices_and_digests(self):
         self.assert_problem("source_kind", recipe(source_kind="svg"))
         self.assert_problem("source_kind", recipe(source_kind=["pdf"]))

@@ -11,7 +11,9 @@
 """Turn one PDF region or one PNG into a deck-ready PNG with a provenance recipe.
 
 --bbox is in points from the top-left corner of the page as a viewer shows it, after its CropBox and
-rotation. Nothing here redraws, sharpens, enlarges or recolours a figure.
+rotation. Raw --pdf extraction performs only cropping and lossless saving; --png also accepts declared
+presentation-clarity adaptations (annotate, highlight, recompose, relabel, mask_clutter) with
+--adaptation-note, without generating, enlarging, sharpening, denoising, or recolouring underlying data.
 """
 
 from __future__ import annotations
@@ -37,7 +39,8 @@ if _SCRIPTS_DIR not in sys.path:
 
 from PIL import Image, ImageCms, ImageDraw
 from PIL import __version__ as PILLOW_VERSION
-from v4.image import ALLOWED_TRANSFORMS, SCOPES, ImageValidationError, check_recipe, inspect_png, read_png
+from v4.image import (ADAPTATION_TRANSFORMS, ALLOWED_TRANSFORMS, SCOPES, ImageValidationError, check_recipe,
+                      inspect_png, read_png)
 from v4.publish import PublishError, assert_distinct_paths, atomic_publish
 from v4.tokens import IMAGE_MAX_PX
 
@@ -207,7 +210,8 @@ def _from_png(raw: bytes, args: argparse.Namespace) -> tuple[Image.Image, Image.
         see_through = "A" in picture.getbands() or "transparency" in picture.info
         picture = picture.convert("RGBA" if see_through else "RGB")
         picture.thumbnail((args.max_px, args.max_px), Image.Resampling.LANCZOS)
-    done = ["aspect_downscale", "lossless_png"] if reduce else ["lossless_png"]
+    adaptations = [name for name in dict.fromkeys(args.transforms) if name in ADAPTATION_TRANSFORMS]
+    done = [*adaptations, *(["aspect_downscale"] if reduce else []), "lossless_png"]
     return picture, before, done, {"est_min_text_pt": None}
 
 
@@ -255,7 +259,7 @@ def _transforms(args: argparse.Namespace) -> list[str]:
     for name in declared:
         if name not in ALLOWED_TRANSFORMS:
             raise PrepareError(f"transform {name!r} is not allowed (only {', '.join(ALLOWED_TRANSFORMS)})")
-    allowed = done if args.pdf else [*done, "aspect_downscale"]
+    allowed = done if args.pdf else [*done, "aspect_downscale", *ADAPTATION_TRANSFORMS]
     if missing := [name for name in done if name not in declared]:
         raise PrepareError(f"--transforms must also list {', '.join(missing)}, which this command does")
     if extra := [name for name in declared if name not in allowed]:
@@ -275,6 +279,12 @@ def prepare_image(args: argparse.Namespace) -> dict:
     if not 1 <= args.max_px <= IMAGE_MAX_PX:
         raise PrepareError(f"--max-px must be between 1 and {IMAGE_MAX_PX}")
     args.transforms = _transforms(args)
+    note = getattr(args, "adaptation_note", None)
+    if note is not None:
+        if not isinstance(note, str) or not note.strip():
+            raise PrepareError("--adaptation-note must be non-empty")
+        if args.pdf or not any(name in ADAPTATION_TRANSFORMS for name in args.transforms):
+            raise PrepareError("--adaptation-note requires --png and at least one adaptation transform")
     source = args.pdf or args.png
     targets = [path for path in (args.out_png, args.out_recipe, args.out_compare) if path]
     assert_distinct_paths([source], targets)
@@ -296,6 +306,8 @@ def prepare_image(args: argparse.Namespace) -> dict:
                   "figure_ref": args.figure_ref, "license": args.license, "scope": args.scope,
                   "transforms": transforms, "tool_version": version,
                   "width_px": info.width, "height_px": info.height, **facts}
+        if note is not None:
+            recipe["adaptation_note"] = note.strip()
         if problems := check_recipe(recipe, info.sha256):
             raise PrepareError("; ".join(problems))
         contents = [png, (json.dumps(recipe, ensure_ascii=False, indent=2) + "\n").encode("utf-8")]
@@ -321,7 +333,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--figure-ref", required=True)
     parser.add_argument("--license", required=True)
     parser.add_argument("--scope", required=True, choices=SCOPES)
-    parser.add_argument("--transforms", help="comma-separated; aspect_downscale permits reducing a large PNG")
+    parser.add_argument(
+        "--transforms",
+        help=("comma-separated; on --png, aspect_downscale permits reducing a large PNG and "
+              "annotate, highlight, recompose, relabel, mask_clutter record presentation adaptations"))
+    parser.add_argument(
+        "--adaptation-note",
+        help="brief description of declared presentation adaptations on --png")
     parser.add_argument("--max-px", type=int, default=IMAGE_MAX_PX)
     parser.add_argument("--out-png", required=True, type=Path)
     parser.add_argument("--out-recipe", required=True, type=Path)

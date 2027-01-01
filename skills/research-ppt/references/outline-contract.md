@@ -23,6 +23,22 @@ Write the outline before authoring the PPTX. Keep it in the task-local workspace
 | `C1` | `<single claim sentence>` | `—` | `<diagram | graph | table>` | `S3` |
 | `C2` | `<single claim sentence>` | `C1` | `<diagram | graph | table>` | `S4` |
 
+## Section / Topic Groups
+
+Keep every numbered section contiguous and dedicated to a single coherent topic (never mix unrelated topics inside one section; open a new section when the topic shifts).
+
+| Section number | Single topic name | Contiguous slides | Why grouped |
+|---|---|---|---|
+| `1` | `<Topic>` | `S1–S2` | `<single coherent topic>` |
+
+## Paper Main-Figure Coverage (paper decks only)
+
+Default to using most or all main-text figures from the source paper; log any intentionally omitted main figure with its reason.
+
+| Figure | Slide | Treatment (`reproduced` / `adapted` / `schematic redraw` / `chart replot` / `omitted + reason`) |
+|---|---|---|
+| `Fig. 1` | `S3` | `<treatment and Adaptation note if adapted>` |
+
 ## Content obligation matrix
 
 | Topic or method | Definition and notation | Governing equation or objective | Derivation bridge | Training algorithm | Sampling or inference algorithm | Connection or contrast | Assumptions and failure boundary | Source |
@@ -31,6 +47,7 @@ Write the outline before authoring the PPTX. Keep it in the task-local workspace
 
 ## Slide `<n>` — `<single declarative claim sentence (one sentence = one slide)>`
 
+- Section group (single topic): `<number — topic>`
 - Narrative role: `<context | claim-dag | claim | evidence | method | uncertainty | decision | close>`
 - Primary exhibit: `<diagram | graph | table | equation+diagram>`
 - Claim (one sentence): `<exact single sentence headline matching Claim DAG node>`
@@ -51,7 +68,7 @@ Write the outline before authoring the PPTX. Keep it in the task-local workspace
 
 Before authoring, perform a Ghost Deck check: read only the ordered action titles. They must form a source-supported argument from problem through evidence to conclusion. Repair a missing logical bridge in the outline before choosing artwork; retain uncertainty in the title when the evidence is conditional.
 
-Use one primary exhibit per evidence slide and one explicit conclusion sentence that follows from it. An exhibit can be a matched comparison or a short derivation when the comparison itself is the claim. Keep the exhibit, action title and conclusion aligned; a theory-heavy slide still owes its definition, assumptions and algorithm obligations.
+Use one primary exhibit per evidence slide and one explicit conclusion sentence that follows from it. Aim for `visual_ratio >= 0.60` across content slides (`table_ratio <= 0.35`), pairing primary graphs/figures with corresponding complementary tables (`split`/`split_60_40`) for exact metrics, matched conditions, variance/`n`, or failure counts. Balance ~55–75% visual area with 2–3 concise bullets (~12–36 words) per slide, and avoid one-sided or cherry-picked data by pairing gains with matched baselines and negative/losing/failure cases. An exhibit can be a matched comparison or a short derivation when the comparison itself is the claim. Keep the exhibit, action title and conclusion aligned; a theory-heavy slide still owes its definition, assumptions and algorithm obligations.
 
 Include a cover, only the evidence-bearing slides needed for the core message, and finish the main argument with Conclusions that state the supported takeaway and next research decision or question. Place a References slide or source appendix before the final Conclusions when needed. Do not create a back cover that only says “Thank you” or “Questions?”.
 
