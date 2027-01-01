@@ -134,7 +134,7 @@ test("Cmd-click: link.js opens a path from a remote terminal, and problems show 
   symlinkSync(path("open.mjs"), join(me, ".local/bin/viewer-3d"));
 
   const said = [];
-  globalThis.herdrStub = { appHome: () => home, home: () => me, notify: (n) => said.push(n), readTextFile: (f) => readFileSync(f, "utf8"), exec: (cmd, args) => run([cmd, ...args]) };
+  globalThis.herdrStub = { appHome: () => home, home: () => me, notify: (n) => said.push(n), panes: () => [], readTextFile: (f) => readFileSync(f, "utf8"), exec: (cmd, args) => run([cmd, ...args]) };
   const source = readFileSync(join(mod, "link.js"), "utf8").replace(/import (\{.*?\}) from "herdr";/, "const $1 = globalThis.herdrStub;");
   const { handleLink } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
   const click = (raw) => handleLink({ link: { kind: "file", raw, path: null }, source: { machine: far[0], cwd: null } });
@@ -186,7 +186,7 @@ test("the engine quits and deletes its folder after the last view leaves", async
 
 test("without a vault launcher, a click runs ~/.local/bin/viewer-3d (what setup.sh sync installs)", async () => {
   const calls = [];
-  globalThis.herdrStub = { appHome: () => "/app", home: () => "/me", notify: () => {}, readTextFile: async () => { throw new Error("no file"); },
+  globalThis.herdrStub = { appHome: () => "/app", home: () => "/me", notify: () => {}, panes: () => [], readTextFile: async () => { throw new Error("no file"); },
     exec: async (cmd, args) => { calls.push([cmd, ...args.slice(0, 3)]); return { code: 0, stderr: "" }; } };
   const source = readFileSync(join(modSource, "link.js"), "utf8").replace(/import (\{.*?\}) from "herdr";/, "const $1 = globalThis.herdrStub;");
   const { handleLink } = await import(`data:text/javascript,${encodeURIComponent(source)}#sync`);
@@ -252,7 +252,7 @@ test("the oh-my-env copy uses only a complete synced mod: it never installs, rew
     }
     assert.deepEqual(readdirSync(mod), ["main.js"]);
     assert.equal(readFileSync(join(mod, "main.js"), "utf8"), "// half a sync\n");
-    for (const f of ["mod.json", "link.js"]) cpSync(join(modSource, f), join(mod, f));
+    for (const f of ["mod.json", "link.js", "layout.js"]) cpSync(join(modSource, f), join(mod, f));
     const ok = await run("--dry-run", sample);
     assert.deepEqual([ok.code, JSON.parse(ok.stdout).mod], [0, "installed, used as it is"]);
   } finally { rmSync(tree, { recursive: true, force: true }); }

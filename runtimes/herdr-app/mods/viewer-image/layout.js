@@ -112,13 +112,10 @@ export function planViewerLayout({
  */
 export function findOwnAndSiblingPane(allPanes, modName, { sourceTab = null, sourcePane = null } = {}) {
   const list = Array.isArray(allPanes) ? allPanes : [];
-  let own = null;
-  if (sourceTab) {
-    own = list.find((p) => p?.mod === modName && p?.tab === sourceTab) ?? null;
-  }
-  if (!own) {
-    own = list.find((p) => p?.mod === modName && p?.focused) ?? list.find((p) => p?.mod === modName) ?? null;
-  }
+  // A viewer that knows its tab is only ever found there: another tab's pane must not be split, resized or closed.
+  const own = (sourceTab
+    ? list.find((p) => p?.mod === modName && p?.tab === sourceTab)
+    : list.find((p) => p?.mod === modName && p?.focused) ?? list.find((p) => p?.mod === modName)) ?? null;
   const tab = own?.tab ?? sourceTab ?? null;
   let sibling = null;
   if (tab) {

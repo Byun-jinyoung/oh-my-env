@@ -121,7 +121,7 @@ export default class HtmlPane extends View {
     const socket = (this.socket = await connect("127.0.0.1", port));
     if (this.closed) { socket.close(); return false; }
     this.sentStage = null;
-    this.send({ t: "hello", role: "view", token });
+    this.send({ t: "hello", role: "view", token, scope: this.sourceTab ?? "default" });
     this.syncStageSize(true);
     let rest = "";
     for (let bytes; !this.closed && (bytes = await socket.read()); ) {
@@ -194,6 +194,11 @@ export default class HtmlPane extends View {
       };
     }
     if (this.pendingResize) {
+      // The pane may have moved since the resize: only the same pane in the same tab may be corrected.
+      const now = findOwnAndSiblingPane(panes(), "viewer-html", { sourceTab: this.sourceTab, sourcePane: this.sourcePane });
+      if (now.ownPane !== this.pendingResize.pane || now.tab !== this.pendingResize.tab) this.pendingResize = null;
+    }
+    if (this.pendingResize) {
       const p = this.pendingResize;
       const curAxis = p.splitDir === "right" ? size.width : size.height;
       const actualDelta = curAxis - p.prevAxis;
@@ -217,7 +222,7 @@ export default class HtmlPane extends View {
 
   applyLayout({ allowFlip = false } = {}) {
     if (!this.rootSize) return;
-    const { ownPane, siblingPane } = findOwnAndSiblingPane(panes(), "viewer-html", {
+    const { ownPane, siblingPane, tab } = findOwnAndSiblingPane(panes(), "viewer-html", {
       sourceTab: this.sourceTab,
       sourcePane: this.sourcePane,
     });
@@ -238,6 +243,7 @@ export default class HtmlPane extends View {
     } else if (plan.resizeDir && plan.resizePx > 0) {
       this.pendingResize = {
         pane: ownPane,
+        tab,
         dir: plan.resizeDir,
         px: plan.resizePx,
         splitDir: this.splitDir,
@@ -250,7 +256,7 @@ export default class HtmlPane extends View {
   }
 
   flipSplit(nextDir = this.splitDir === "right" ? "down" : "right") {
-    const { ownPane, siblingPane, tab } = findOwnAndSiblingPane(panes(), "viewer-html", {
+    const { ownPane, siblingPane } = findOwnAndSiblingPane(panes(), "viewer-html", {
       sourceTab: this.sourceTab,
       sourcePane: this.sourcePane,
     });
@@ -259,7 +265,8 @@ export default class HtmlPane extends View {
       direction: nextDir,
       pane: siblingPane,
       mod: "viewer-html",
-      props: { splitDir: nextDir, sourcePane: siblingPane, sourceTab: tab, autoLayout: "resize-only" },
+      // sourceTab is the pane's scope in the engine: it keeps the one it has.
+      props: { splitDir: nextDir, sourcePane: siblingPane, autoLayout: "resize-only", ...(this.sourceTab ? { sourceTab: this.sourceTab } : {}) },
     });
     run("pane.close", { pane: ownPane });
   }

@@ -14,6 +14,7 @@ import {
   openOrReusePane,
   resolveAppHome,
   resolveTerminalPane,
+  resolveTerminalPlace,
   splitPaneWithRetry,
   syncModDir,
   writeIfChanged,
@@ -144,10 +145,20 @@ test("resolveTerminalPane & openOrReusePane target calling HC_TERMINAL_ID pane a
   };
   assert.equal(resolveTerminalPane(fakeLs, "t7"), "p-local-7");
   assert.equal(resolveTerminalPane(fakeLs, "lcdd-local/t7"), "p-remote-7");
-  assert.equal(resolveTerminalPane(fakeLs, "t140"), "p-remote-140");
+  assert.equal(resolveTerminalPane(fakeLs, "t140"), null, "only another host has a t140");
   assert.equal(resolveTerminalPane(fakeLs, ""), null);
   assert.equal(resolveTerminalPane(fakeLs, "t999"), null);
   assert.equal(resolveTerminalPane(() => { throw new Error("offline"); }, "t11v"), null);
+  const tabbed = () => JSON.stringify({ spaces: [{ tabs: [{ id: "tb-a", terminals: [{ terminal: "t7", pane: "p7", sub_agents: ["t9"] }] }] }] });
+  assert.deepEqual(resolveTerminalPlace(tabbed, "t7"), { pane: "p7", tab: "tb-a" });
+  assert.deepEqual(resolveTerminalPlace(tabbed, "t9"), { pane: "p7", tab: "tb-a" }, "a sub-agent without a pane");
+  const twoHosts = () => JSON.stringify({ spaces: [
+    { tabs: [{ id: "tb-b", terminals: [{ terminal: "lab/t7", pane: "pB", sub_agents: ["lab/t9"] }] }] },
+    { tabs: [{ id: "tb-a", terminals: [{ terminal: "t1", pane: "pA", sub_agents: ["t7"] }] }] },
+  ] });
+  assert.deepEqual(resolveTerminalPlace(twoHosts, "t7"), { pane: "pA", tab: "tb-a" }, "a local sub-agent, not lab/t7");
+  assert.deepEqual(resolveTerminalPlace(twoHosts, "lab/t9"), { pane: "pB", tab: "tb-b" });
+  assert.equal(resolveTerminalPlace(twoHosts, "t9"), null);
 
   let splitPayload = null;
   openOrReusePane({

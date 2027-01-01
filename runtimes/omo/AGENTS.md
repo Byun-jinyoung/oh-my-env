@@ -19,6 +19,7 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 
 <!-- shared:peer-start -->
 - Start a peer from the Main terminal: `herdr-peer --role <role> -- <cli> --model <id> [args]`. It names the peer `<role>_<alias>` from the model (`_2`, `_3` … when taken), records the parent, which gives the tree, and checks the result. Do not pick the name yourself and do not call `hc run` for a peer.
+- An `agy` peer always runs with `--dangerously-skip-permissions` (`herdr-peer` adds it): it runs every tool call without asking. Give it only work that is safe to run unattended.
 - After exit 1, run `hc ls` before anything else: the peer may already be running.
 - The tab is made on the Mac (`command -v herdr-app` succeeds): `herdr-agent-tree` (dry run), then `herdr-agent-tree --apply` (`--main <addr>` to limit). A remote Main stops after `herdr-peer` and asks the user to run `herdr-agent-tree --apply` on the Mac.
 - Use `--switch-layout`, `--adopt --only` and `--move-across-spaces` only when asked.
@@ -41,6 +42,13 @@ hc run --bg --name <이름> -- <명령>     # main 터미널 안에서 실행하
 - Size workers from `nproc` or `len(os.sched_getaffinity(0))`, never `os.cpu_count()` (it ignores the cap and reports the whole host).
 - It is a guard, not a sandbox: terminals older than the cap, running tmux servers and plain `ssh` sessions are outside it. Do not call it an absolute limit.
 <!-- /shared:cpu-cap -->
+
+## Showing a file from a remote server
+<!-- shared:remote-viewer -->
+- On a remote Linux server, show a file with `herdr-view <file>`; never `viewer-image`, `viewer-3d`, `viewer-html` or `viewer-pdf`, which are Mac only.
+- `herdr-view` asks the Mac to open the file next to that terminal and prints a Cmd-clickable path (`--print` only prints).
+- A PDF has no Cmd-click handler: run `herdr-view` again to retry.
+<!-- /shared:remote-viewer -->
 
 ## Background computer use (never take the user's mouse, keyboard or focus)
 - With the `cua-driver` MCP, use `delivery_mode="background"` (default). On macOS, if background input fails or an isolated canvas is needed, use `agent_display` + `set_window_frame` and remove the display when done.

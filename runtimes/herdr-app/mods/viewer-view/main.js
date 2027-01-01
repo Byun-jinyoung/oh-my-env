@@ -1,8 +1,8 @@
 // Block mod: a terminal on any machine runs `herdr-view <file>`, which sets the herdr.view label; this opens the file in the viewer on the right.
 // The label is untrusted input: planViews (view.js) checks and rate-limits it. Nothing here reads the file or runs anything from the label.
 import { View, div } from "gpui-kit";
-import { appHome, checking, exec, home, notify, panes, readTextFile, run, setShared, terminals } from "herdr";
-import { createGate, planViews, resolvePaneTarget } from "./view.js";
+import { appHome, checking, exec, home, notify, panes, readTextFile, run, setShared, shared, terminals } from "herdr";
+import { createGate, deliverImage, ownerTerminal, planViews, resolvePaneTarget } from "./view.js";
 
 const POLL_MS = 1000;
 const OPEN_TIMEOUT_MS = 25000;
@@ -15,32 +15,21 @@ async function openWithLauncher(name, click) {
   if (code) notify({ title: "Cannot open in the viewer", body: stderr.trim().slice(-300), level: "error" });
 }
 
-function openInImagePane(req) {
+function openInImagePane(req, owner) {
   const payload = { path: req.path, machine: req.machine, cwd: null, cacheSubdir: "image", nonce: Date.now(), ...(req.kind === "pdf" ? { pdf: true } : {}) };
-  const target = resolvePaneTarget(panes(), req.address, "viewer-image");
-  setShared("viewer.image.target", payload);
-  if (target.existingPane) {
-    if (!target.sourcePane) run("pane.focus", { pane: target.existingPane });
-  } else {
-    run("pane.split", {
-      direction: "right",
-      mod: "viewer-image",
-      ...(target.sourcePane ? { pane: target.sourcePane } : {}),
-      props: {
-        ...payload,
-        splitDir: "right",
-        autoLayout: true,
-        ...(target.sourcePane ? { sourcePane: target.sourcePane } : {}),
-        ...(target.sourceTab ? { sourceTab: target.sourceTab } : {}),
-      },
-    });
-  }
+  const { sourceTab: tab, sourcePane: pane } = resolvePaneTarget(panes(), owner, "viewer-image");
+  deliverImage({ panes, shared, setShared, run }, payload, { tab, pane });
 }
 
 function openRequest(req) {
-  if (req.kind === "image" || req.kind === "pdf") return openInImagePane(req);
+  const owner = ownerTerminal(panes(), terminals(), req.address);
+  if (!owner) {
+    notify({ title: "herdr-view not opened", body: `${req.address}: neither it nor a parent has a pane, so there is no tab to show the file in.`, level: "info" });
+    return;
+  }
+  if (req.kind === "image" || req.kind === "pdf") return openInImagePane(req, owner);
   const modName = req.kind === "html" ? "viewer-html" : "viewer-3d";
-  const target = resolvePaneTarget(panes(), req.address, modName);
+  const target = resolvePaneTarget(panes(), owner, modName);
   // Same shape a cmd-click gives: a remote terminal has no local path, only the raw text and the machine.
   const click = {
     link: { kind: "file", path: req.machine ? null : req.path, raw: req.path },

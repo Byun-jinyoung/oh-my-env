@@ -21,6 +21,8 @@ import {
   openOrReusePane,
   resolveAppHome,
   resolveTerminalPane,
+  resolveTerminalPlace,
+  runHerdr,
   splitPaneWithRetry as sharedSplitPaneWithRetry,
   syncModDir as sharedSyncModDir,
   writeJsonAtomic,
@@ -137,6 +139,12 @@ export function planOpen(
   };
 }
 
+/** What target.json and a new pane get: with `place`, the image goes to the tab the command ran in. */
+export function launchPayload(props, place, nonce = Date.now()) {
+  const from = place?.tab ? { sourceTab: place.tab, sourcePane: place.pane } : {};
+  return { ...props, nonce, splitDir: "right", autoLayout: true, ...from };
+}
+
 export function main(argv, env = process.env) {
   const plan = planOpen(argv, { env });
   if (plan.dryRun) {
@@ -163,7 +171,8 @@ export function main(argv, env = process.env) {
     syncModDir(MOD_SRC, plan.modDir, plan.appHome);
   }
 
-  const payload = { ...plan.props, nonce: Date.now(), splitDir: "right", autoLayout: true };
+  const place = resolveTerminalPlace(runHerdr, env.HC_TERMINAL_ID, execEnv);
+  const payload = launchPayload(plan.props, place);
   writeTargetJson(plan.appHome, payload);
   const mode = openOrReusePane({ modName: MOD_NAME, payload, execEnv });
   const out = { ok: true, action: "open", mode, mod: MOD_NAME, target: payload.path, machine: payload.machine };

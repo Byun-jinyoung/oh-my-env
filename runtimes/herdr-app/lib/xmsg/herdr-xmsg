@@ -850,6 +850,44 @@ def print_sync(args, folder, repo):
         sys.exit(1)
 
 
+def run_apply(args, folder, repo):
+    """sync-apply has its own 120 s budget; the project lock is held only to read and to publish."""
+    project_id = None  # pinned by the first read: --repo alone does not name a project
+
+    def load():
+        proj = Project(folder, repo=repo)
+        if not proj.state:
+            raise ValueError("initialize project first")
+        if (args.project is not None and proj.project_id != args.project) or proj.project_id != (project_id or proj.project_id):
+            raise ValueError("project mismatch")
+        return proj, xmsg_spaces.select_row(proj, args.host, args.space, args.direction == "mac-to-server")
+
+    @contextlib.contextmanager
+    def locked():
+        fd = open_lock(folder / "lock", min(DEADLINE, time.monotonic() + 30))
+        try:
+            yield load()
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def publishing():
+        with locked() as (_proj, current):
+            if current != row:
+                raise ValueError("the binding changed during the transfer; nothing was written")
+            yield
+
+    reset_deadline(120)
+    with locked() as (proj, row):
+        project_id = proj.project_id
+    result = xmsg_spaces.sync_apply(project_id, row, direction=args.direction, apply=args.apply, ff=args.ff,
+                                    invoke_fn=invoke, publishing=publishing)
+    print(json.dumps(result))
+    missed_ff = args.ff and args.apply and result["status"] == "applied" and not result["ff_applied"]
+    if result["status"] not in ("same", "planned", "applied") or missed_ff:
+        sys.exit(1)
+
+
 def _add_common_flags(sub):
     sub.add_argument("--root", default=argparse.SUPPRESS, type=Path)
     sub.add_argument("--repo", default=argparse.SUPPRESS, type=Path)
@@ -918,6 +956,13 @@ def main():
     plan.add_argument("--host", type=identifier)
     plan.add_argument("--manifest", action="store_true", help="list each sample file with its SHA-256")
 
+    take = commands.add_parser("sync-apply", help="copy committed work between the two clones of a bound space")
+    _add_common_flags(take)
+    take.add_argument("--direction", required=True, choices=("server-to-mac", "mac-to-server"))
+    take.add_argument("--host")
+    take.add_argument("--space")
+    take.add_argument("--apply", action="store_true", help="write; without it only the checks run")
+    take.add_argument("--ff", action="store_true", help="also fast-forward the Mac clone (server-to-mac only)")
     state = commands.add_parser("sync-status")
     _add_common_flags(state)
     state.add_argument("--local-only", action="store_true", help="contact no remote machine")
@@ -967,6 +1012,8 @@ def main():
     os.umask(0o077)
     reset_deadline(22)
 
+    if args.command == "sync-apply" and args.ff and args.direction != "server-to-mac":
+        parser.error("--ff only fast-forwards the Mac clone: use it with --direction server-to-mac")
     if args.root is not None and args.repo is not None:
         parser.error("cannot combine --root with --repo")
     if args.command == "list-projects":
@@ -1020,6 +1067,9 @@ def main():
     private(folder, create=create)
     if args.command in ("sync-plan", "sync-status"):
         print_sync(args, folder, repo)
+        return
+    if args.command == "sync-apply":
+        run_apply(args, folder, repo)
         return
     fd = open_lock(folder / "lock", DEADLINE)
     try:
