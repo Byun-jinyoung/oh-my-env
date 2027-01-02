@@ -59,7 +59,7 @@ herdr-xmsg --project <id> handoff --to <peer|all> --message-id <mid> \
   --task "..." --ref "..." --next "..." --needs "..." [--text="..."]
 herdr-xmsg --project <id> config --auto-sync on|off --interval 15 \
   --wake on|off --cooldown 60
-herdr-xmsg watch [--project <id>] [--once]
+herdr-xmsg watch [--project <id>] [--once] [--state-dir <dir>]
 
 # Capacity, permissions, and hygiene
 herdr-xmsg --project <id> config --max-members <n> --host-cap <host>:<n>[:rw|ro] \
@@ -103,9 +103,13 @@ herdr-xmsg --project <id> space-bind --host <machine> --space <sp...> \
   [--repo '~/dir'] [--mac-repo '~/dir']                               # --repo: clone on <machine>
 herdr-xmsg --project <id> space-unbind --host <machine> --space <sp...>
 herdr-xmsg --project <id> sync-plan [--host <machine>] [--manifest]   # read only
-herdr-xmsg --project <id> sync-status [--local-only]                  # read only
+herdr-xmsg --project <id> sync-status [--local-only] [--json]         # read only
 herdr-xmsg --project <id> sync-apply --direction server-to-mac|mac-to-server \
   [--host <machine>] [--space <sp...>] [--apply] [--ff]              # dry run without --apply
+herdr-xmsg --project <id> config --auto-code-sync off|server-to-mac|both --code-sync-interval <N>
+herdr-xmsg --project <id> config --auto-mirror on|off --mirror-interval <N>
+herdr-xmsg --project <id> mirror-pull [--host <machine>] [--space <sp...>] [--apply] [--json]  # dry run without --apply
+herdr-xmsg --project <id> mirror-status [--json]                      # read only, this Mac
 ```
 
 - A space is `(machine, space id)`; its name is for search only. It belongs to
@@ -124,6 +128,25 @@ herdr-xmsg --project <id> sync-apply --direction server-to-mac|mac-to-server \
   a transfer over 7 MiB. It writes: run the dry run first.
 - Exit `1` means a query failed or gave a malformed answer; do not read the
   other rows as a full result.
+
+### Unattended copying and the mirror
+
+Both are off by default per project and are run by `watch`, one per account (a
+second one exits `1`). `--auto-code-sync` (interval 30..86400 s, default 120)
+only sets `refs/xmsg/...` between clean clones: no branch or file changes, no
+push; local and `:ro` hosts are skipped. `--auto-mirror` (15..86400 s, default
+30), like `mirror-pull`, copies uncommitted source and document files **from the
+server to the Mac only**, to read, under
+`$HOME/.local/state/herdr-xmsg/mirrors/<project>/<host>/<space>/files`: nothing
+is installed or written on the server; a file you changed in the mirror is kept
+and listed under `conflicts`; the limits are 2 MiB a file and 1000 files or
+50 MiB a space; secrets are filtered by file name only, so a key written inside
+an allowed file is copied. A full mirror does not take a change that both removes
+and adds files: move your edits out, delete that space's folder under `mirrors/`
+and pull again. After sleep or a lost answer a copy shows `clock_gap_paused` or
+`unknown`, and nothing is resent until the other clone has been read again.
+`watch` and `mirror-pull --apply` refuse a state folder inside a git, Syncthing
+or Obsidian folder.
 
 ## Remote Peer (`herdr-xmsg-peer`)
 
