@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mailbox_io import exchange, format_handoff_text, identifier, message_key, private, read, save
 from wake_probe import PROBE_GAP_S, RETRY_LADDER_S, SEND_TIMEOUT_S, evaluate_probe, send_pointer
 from xmsg_doctor import run_doctor
+import xmsg_mirror
 import xmsg_spaces
 from xmsg_store import (
     ACCOUNT_RE,
@@ -28,6 +29,7 @@ from xmsg_store import (
     MAX_WOKEN,
     ROLES,
     admission_error,
+    check_state_parents,
     default_root,
     guard_repo_xmsg,
     host_block,
@@ -49,6 +51,7 @@ from xmsg_store import (
 
 DEADLINE = time.monotonic() + 22
 HELPER = Path(__file__).resolve().with_name("mailbox_io.py").read_text()
+ACTIVE = set()  # process groups of the calls in flight; a stopped code-sync child ends them
 
 
 def reset_deadline(seconds=22):
@@ -66,6 +69,7 @@ def invoke(command, *, data=None, limit=None, env=None):
     with subprocess.Popen(command, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           env=env, start_new_session=True) as process:
+        ACTIVE.add(process.pid)
         try:
             output, err = process.communicate(data, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -75,6 +79,8 @@ def invoke(command, *, data=None, limit=None, env=None):
             except ProcessLookupError:
                 pass
             raise TimeoutError(f"{command[0]} timed out") from None
+        finally:
+            ACTIVE.discard(process.pid)
         if process.returncode:
             detail = err.decode("utf-8", errors="replace").strip() if err else ""
             exc = subprocess.CalledProcessError(process.returncode, command, output=output, stderr=err)
@@ -339,9 +345,14 @@ class Project:
             limits["strict_hosts"] = strict_hosts == "on"
         self.state["limits"] = merge_limits(limits)
 
-    def configure(self, *, auto_sync=None, interval=None, wake=None, cooldown=None, **limit_changes):
+    def configure(self, *, auto_sync=None, interval=None, wake=None, cooldown=None, auto_code_sync=None,
+                  code_sync_interval=None, auto_mirror=None, mirror_interval=None, **limit_changes):
         self._require_writable()
         pol = self.policy()
+        stored = self.state.get("policy")
+        if isinstance(stored, dict):  # merge_policy knows only the message keys
+            kept = (*xmsg_spaces.CODE_KEYS, *xmsg_mirror.MIRROR_KEYS)
+            pol.update({key: stored[key] for key in kept if key in stored})
         if auto_sync is not None:
             pol["auto_sync"] = auto_sync == "on"
         if interval is not None:
@@ -354,6 +365,16 @@ class Project:
             if cooldown < 0:
                 raise ValueError("wake cooldown must be >= 0 seconds")
             pol["wake_cooldown_s"] = cooldown
+        if auto_code_sync is not None:
+            pol["auto_code_sync"] = auto_code_sync
+        if code_sync_interval is not None:
+            pol["code_sync_interval_sec"] = code_sync_interval
+        if auto_mirror is not None:
+            pol["auto_mirror"] = auto_mirror == "on"
+        if mirror_interval is not None:
+            pol["mirror_interval_sec"] = mirror_interval
+        xmsg_spaces.code_policy(pol)  # an invalid value is refused before anything is saved
+        xmsg_mirror.mirror_policy(pol)
         self.state["policy"] = pol
         # Only an explicit limit flag writes `limits`; otherwise the defaults stay implicit.
         if any(value not in (None, []) for value in limit_changes.values()):
@@ -718,7 +739,9 @@ class Project:
             return self.rebind(args.name, args.terminal, args.host)
         if args.command == "config":
             return self.configure(auto_sync=args.auto_sync, interval=args.interval,
-                                  wake=args.wake, cooldown=args.cooldown,
+                                  wake=args.wake, cooldown=args.cooldown, auto_code_sync=args.auto_code_sync,
+                                  code_sync_interval=args.code_sync_interval, auto_mirror=args.auto_mirror,
+                                  mirror_interval=args.mirror_interval,
                                   max_members=args.max_members, host_caps=args.host_cap,
                                   deny=args.deny_host, allow=args.allow_host, strict_hosts=args.strict_hosts)
         if args.command in ("pause", "resume", "archive"):
@@ -781,19 +804,325 @@ def _watch_targets(args):
     return targets
 
 
+def _bound_targets(args, interval_of, rows_of):
+    """Active projects for which interval_of(policy) is not None, with their rows_of(spaces, limits); a bad policy
+    or state stops only its own project."""
+    if args.repo is not None or args.project is not None:
+        folder, repo = resolve_project_folder(args, create=False)
+        found = [(args.project or folder.name, folder, repo)]
+    else:
+        base = args.root if args.root is not None else default_root()
+        found = [(row["project"], Path(row["repo"]) / ".xmsg" if row["repo"] else base / row["project"],
+                  Path(row["repo"]) if row["repo"] else None)
+                 for row in list_projects(args.root, include_archived=False)
+                 if row["status"] == "active" and not row.get("missing")]
+    targets = []
+    for slug, folder, repo in found:
+        try:
+            private(folder, create=False)
+            state = read(folder / "project.json", {})
+            if not state or state.get("status", "active") != "active":
+                continue
+            slug = state.get("project") or folder.name
+            interval = interval_of(state.get("policy"))
+            if interval is None:
+                continue
+            rows = rows_of(state.get("spaces", []), merge_limits(state.get("limits")))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            targets.append({"project": slug, "error": str(exc)})
+            continue
+        targets.append({"project": slug, "folder": folder, "repo": repo, "interval": interval, "rows": rows})
+    return targets
+
+
+def _code_interval(raw):
+    mode, interval = xmsg_spaces.code_policy(raw)
+    return None if mode == "off" else interval
+
+
+def _mirror_interval(raw):
+    on, interval = xmsg_mirror.mirror_policy(raw)
+    return interval if on else None
+
+
+def _child_command(verb, state_dir, generation, target, row):
+    where = (["--repo", str(target["repo"])] if target["repo"] is not None
+             else ["--root", str(target["folder"].parent)])
+    return [sys.executable, "-B", str(Path(__file__).resolve()), *where, "--project", target["project"],
+            verb, "--host", row["host"], "--space", row["space"], "--state-dir", str(state_dir),
+            "--watch-gen", generation, "--watch-pid", str(os.getpid())]
+
+
+def _code_command(state_dir, generation, target, row, probe, held):
+    return [*_child_command("code-sync-row", state_dir, generation, target, row),
+            *(["--probe"] if probe else []), *(["--held", held] if held else [])]
+
+
+def _end_calls_on_stop():
+    """A watch child that is told to stop ends its own hc and git calls, which have process groups of their own."""
+    def _stop(_signum, _frame):
+        for pid in list(ACTIVE):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+        os._exit(143)
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+
+def _check_before_writing(args, started):
+    """Raises when the machine slept since `started`, or the watch that asked for this child is gone."""
+    if xmsg_spaces.clock_gap(started, (time.monotonic(), time.time())):
+        raise xmsg_spaces.ClockGap()
+    # A dead watch leaves this process with another parent; a newer watch leaves another generation.
+    current = read(args.state_dir / "watch_gen.json", {}).get("gen")
+    if os.getppid() != args.watch_pid or current != args.watch_gen:
+        raise ValueError("the watch that started this copy is gone; nothing was sent")
+
+
+def run_code_row(args, folder, repo):
+    """The watch child: one unattended ref-only pass over one bound space; prints a short summary."""
+    started = (time.monotonic(), time.time())
+    key = f"{args.host}/{args.space}"
+
+    _end_calls_on_stop()
+    reset_deadline(120)
+
+    def load():
+        proj = Project(folder, repo=repo)
+        if not proj.state or proj.project_id != args.project or proj.status != "active":
+            raise ValueError("the project is not active")
+        mode, _ = xmsg_spaces.code_policy(proj.state.get("policy"))
+        rows = [r for r in xmsg_spaces.code_rows(proj.state.get("spaces", []), proj.limits())
+                if (r["host"], r["space"]) == (args.host, args.space)]
+        if mode == "off" or len(rows) != 1:
+            raise ValueError("the space is no longer a target of unattended code sync")
+        return proj, mode, rows[0]
+
+    @contextlib.contextmanager
+    def locked():
+        fd = open_lock(folder / "lock", min(DEADLINE, time.monotonic() + 30))
+        try:
+            yield load()
+        finally:
+            os.close(fd)
+
+    def before_write(write):
+        """The last thing before the receiver is changed: record what is about to be written, then make sure this
+        is still the copy the running watch asked for."""
+        xmsg_spaces.update_code_row(folder, key, lambda stored: dict(stored or {}, intent=write))
+        _check_before_writing(args, started)
+
+    @contextlib.contextmanager
+    def publishing(direction):
+        with locked() as (_proj, now_mode, current):
+            if current != row or (direction == "mac-to-server" and now_mode != "both"):
+                raise ValueError("the binding or policy changed during the transfer; nothing was written")
+            yield before_write
+
+    only = None
+    try:
+        try:
+            # Held for as long as this process lives, also after its watch has died: no second copy runs beside it.
+            only = open_lock(args.state_dir / "code_sync.lock", time.monotonic() + 0.05)
+        except TimeoutError:
+            summary = {"status": "busy", "reasons": ["code_sync_running"]}
+        else:
+            with locked() as (proj, mode, row):
+                limits = proj.limits()
+            if args.probe:
+                stored = xmsg_spaces.load_code_state(folder)["rows"].get(key) or {}
+                summary = xmsg_spaces.reconcile(stored.get("intent"), limits, invoke_fn=invoke)
+            else:
+                summary = xmsg_spaces.sync_row(proj.project_id, row, mode, limits, held=args.held,
+                                               invoke_fn=invoke, publishing=publishing)
+    except xmsg_spaces.ClockGap:
+        summary = {"status": "clock_gap", "reasons": ["clock_gap"]}
+    except (ValueError, OSError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as exc:
+        summary = {"status": "failed", "reasons": [str(exc)[:200]]}  # every write error is sync_apply's to report
+    finally:
+        if only is not None:
+            os.close(only)
+    print(json.dumps(summary))
+
+
+def _bound_clones(args):
+    """The repositories of every registered project, paused and archived ones too: mirrored code may not land in
+    any of them. Reads only."""
+    found = []
+    if args.repo is not None or args.project is not None:
+        found.append(resolve_project_folder(args, create=False))
+    base = args.root if args.root is not None else default_root()
+    for row in list_projects(args.root, include_archived=True):
+        if not row.get("missing"):
+            repo = Path(row["repo"]) if row["repo"] else None
+            found.append((repo / ".xmsg" if repo else base / row["project"], repo))
+    clones = []
+    for folder, repo in found:
+        clones.append(repo)
+        try:
+            private(folder, create=False)
+            clones += [row.get("mac_repo") for row in read(folder / "project.json", {}).get("spaces", [])]
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue  # an unreadable project stops only itself; a git clone is still refused by its .git
+    return clones
+
+
+def _state_dir(args, *, create):
+    """Where the watcher lock and the mirrors live. Its place is checked before anything is created there."""
+    chosen = getattr(args, "state_dir", None) or os.environ.get("HERDR_XMSG_STATE_DIR")
+    if chosen:
+        base = Path(os.path.abspath(chosen))
+    else:
+        base = default_root()
+    if base.is_symlink():
+        raise ValueError("linked state root")
+    if create:
+        xmsg_mirror.check_location(base, _bound_clones(args))
+        if not chosen:
+            check_state_parents(True)
+        private(base, create=True)
+    return base
+
+
+def _local_clones(proj, repo):
+    return [repo, *(row.get("mac_repo") for row in proj.state.get("spaces", []))]
+
+
+def run_mirror_row(args, folder, repo):
+    """The watch child for one mirror pass; prints a short summary."""
+    started = (time.monotonic(), time.time())
+    _end_calls_on_stop()
+    reset_deadline(120)
+
+    def check():  # cheap enough to run before every change
+        try:
+            _check_before_writing(args, started)
+        except ValueError:
+            raise ValueError("the watch that started this pass is gone; it stopped here") from None
+
+    def load():
+        fd = open_lock(folder / "lock", min(DEADLINE, time.monotonic() + 30))
+        try:
+            proj = Project(folder, repo=repo)
+            if not proj.state or proj.project_id != args.project or proj.status != "active":
+                raise ValueError("the project is not active")
+            on, _ = xmsg_mirror.mirror_policy(proj.state.get("policy"))
+            rows = [r for r in xmsg_mirror.mirror_rows(proj.state.get("spaces", []), proj.limits())
+                    if (r["host"], r["space"]) == (args.host, args.space)]
+            if not on or len(rows) != 1:
+                raise ValueError("the space is no longer mirrored")
+            return rows[0], _local_clones(proj, repo)
+        finally:
+            os.close(fd)
+
+    only = None
+    try:
+        xmsg_mirror.check_segments(args.project, {"host": args.host, "space": args.space})  # before any file
+        try:
+            # The one lock of all watch children, held for life: one left by a dead watch is never joined by another.
+            only = open_lock(args.state_dir / "code_sync.lock", time.monotonic() + 0.05)
+        except TimeoutError:
+            summary = {"status": "busy", "error": "another watch child is still running"}
+        else:
+            row, clones = load()
+
+            def guard():  # after the fetch, before the first change
+                if load()[0] != row:
+                    raise ValueError("the binding changed during the transfer; nothing was written")
+                check()
+
+            result = xmsg_mirror.pull_space(args.state_dir, args.project, row, apply=True, invoke_fn=invoke,
+                                            guard=guard, check=check, clones=clones)
+            summary = {"status": result["status"], "error": result.get("error")}
+    except xmsg_spaces.ClockGap:
+        summary = {"status": "clock_gap", "error": "clock_gap"}
+    except (ValueError, OSError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as exc:
+        summary = {"status": "error", "error": str(exc)[:200]}
+    finally:
+        if only is not None:
+            os.close(only)
+    print(json.dumps(summary))
+
+
+def run_mirror(args, folder, repo):
+    """mirror-pull and mirror-status: the project is read under its lock, then released."""
+    with project_lock(folder):
+        proj = Project(folder, repo=repo)
+        if not proj.state:
+            raise ValueError("initialize project first")
+        if args.project is not None and proj.project_id != args.project:
+            raise ValueError("project mismatch")
+        if args.command == "mirror-pull":
+            proj._require_writable()
+        rows = xmsg_mirror.mirror_rows(proj.state.get("spaces", []), proj.limits())
+        clones = _local_clones(proj, repo)
+    if args.command == "mirror-status":
+        state_dir = _state_dir(args, create=False)
+        print(json.dumps({"project": proj.project_id, "spaces": [
+            xmsg_mirror.space_status(state_dir, proj.project_id, row) for row in rows]}))
+        return
+    rows = [row for row in rows if (not args.host or row["host"] == args.host)
+            and (not args.space or row["space"] in args.space)]
+    if (args.host or args.space) and not rows:
+        raise ValueError("no mirrorable bound space matches (local, denied, disabled and unlisted hosts are left out)")
+    state_dir = _state_dir(args, create=False)
+    if args.apply:
+        for row in rows:
+            xmsg_mirror.space_dir(state_dir, proj.project_id, row)  # plain path segments, or nothing is created
+        _state_dir(args, create=True)
+    results = []
+    for row in rows:
+        reset_deadline(120)  # each space gets the same time as a watch child
+        try:
+            results.append(xmsg_mirror.pull_space(state_dir, proj.project_id, row, apply=args.apply,
+                                                  invoke_fn=invoke, clones=clones))
+        except (ValueError, OSError, KeyError, TypeError, TimeoutError, subprocess.SubprocessError) as exc:
+            results.append({"host": row["host"], "space": row["space"], "status": "error", "error": str(exc)[:200]})
+    print(json.dumps({"project": proj.project_id, "apply": args.apply, "spaces": results}))
+    if any(result["status"] in ("error", "busy") for result in results):
+        sys.exit(1)
+
+
+def _watch_lock(args):
+    """One watcher per account: a second one exits instead of working on the same projects."""
+    base = _state_dir(args, create=True)
+    try:
+        return open_lock(base / "watch.lock", time.monotonic() + 0.2), base.resolve()
+    except TimeoutError:
+        raise ValueError(f"another herdr-xmsg watch is already running (lock: {base / 'watch.lock'})") from None
+
+
 def run_watch(args):
     next_due, stop = {}, False
+    lock, state_dir = _watch_lock(args)
+    generation = uuid.uuid4().hex
+    save(state_dir / "watch_gen.json", {"gen": generation, "pid": os.getpid()})
+    code = xmsg_spaces.CodeSync(
+        functools.partial(_bound_targets, args, _code_interval, xmsg_spaces.code_rows),
+        functools.partial(_code_command, state_dir, generation))
+    mirror = xmsg_mirror.MirrorSync(
+        functools.partial(_bound_targets, args, _mirror_interval, xmsg_mirror.mirror_rows),
+        functools.partial(_child_command, "mirror-row", state_dir, generation))
+    children = xmsg_mirror.Children(code, mirror)
 
     def _handle_stop(_signum, _frame):
         nonlocal stop
         stop = True
+        children.interrupt()
 
     prev_term, prev_int = signal.signal(signal.SIGTERM, _handle_stop), signal.signal(signal.SIGINT, _handle_stop)
     try:
         while not stop:
             now = time.monotonic()
             cycle_results, soonest = {}, now + 5.0
+            if not args.once:
+                children.tick()
             for slug, folder, repo, pol in _watch_targets(args):
+                if stop:
+                    break
+                if not args.once:
+                    children.tick()
                 due = next_due.get(slug, 0.0)
                 if not args.once and now < due:
                     soonest = min(soonest, due)
@@ -802,7 +1131,15 @@ def run_watch(args):
                 proj = None
                 try:
                     private(folder, create=False)
-                    fd = open_lock(folder / "lock", DEADLINE)
+                    busy = code.busy(slug)  # its child may hold the lock: never make the other projects wait on it
+                    try:
+                        fd = open_lock(folder / "lock", time.monotonic() + 0.05 if busy else DEADLINE)
+                    except TimeoutError:
+                        if not busy:
+                            raise
+                        cycle_results[slug] = {"skipped": "code_sync_busy"}
+                        soonest = min(soonest, now + 1.0)
+                        continue
                     try:
                         proj = Project(folder, repo=repo)
                         if proj.status == "active":
@@ -811,20 +1148,49 @@ def run_watch(args):
                         os.close(fd)
                 except (ValueError, OSError, KeyError, TimeoutError, subprocess.SubprocessError) as exc:
                     cycle_results[slug] = {"error": str(exc)}
-                if proj is not None and proj.wake_jobs:  # also after a partial sync failure
+                if not args.once:
+                    children.tick(start=False)  # the sync above blocked: look after the child before going on
+                if proj is not None and proj.wake_jobs and not code.busy(slug):  # also after a partial sync failure
                     try:
-                        proj.deliver_wakes(proj.wake_jobs, functools.partial(project_lock, folder))
+                        for name in proj.wake_jobs:  # one at a time: each can take a minute to type
+                            proj.deliver_wakes([name], functools.partial(project_lock, folder))
+                            if not args.once:
+                                children.tick(start=False)
                     except (ValueError, OSError, KeyError, TimeoutError, subprocess.SubprocessError) as exc:
                         cycle_results[slug] = {"wake_error": str(exc)}
                 next_due[slug] = time.monotonic() + max(5, int(pol.get("sync_interval_s", 15)))
                 soonest = min(soonest, next_due[slug])
             if args.once:
-                return {"results": cycle_results}
+                while not stop:
+                    children.tick(once=True)
+                    if not children.running:
+                        break
+                    time.sleep(0.2)
+                children.close()
+                extra = {"code_sync": code.results, "mirror": mirror.results}
+                return {"results": cycle_results, **{name: value for name, value in extra.items() if value}}
             time.sleep(max(0.5, min(5.0, soonest - time.monotonic())))
         return {"stopped": True}
     finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
+        try:
+            children.close()
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            os.close(lock)
+
+
+def _code_summary(folder, state):
+    """What sync-status says about unattended code sync: the setting and the last outcome of each space."""
+    try:
+        mode, interval = xmsg_spaces.code_policy(state.get("policy"))
+        records = xmsg_spaces.load_code_state(folder)["rows"]
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    names = ("state", "direction", "reasons", "failures", "at", "retry_at")
+    rows = [dict({name: record.get(name) for name in names}, host=key.partition("/")[0],
+                 space=key.partition("/")[2]) for key, record in sorted(records.items())]
+    return {"mode": mode, "interval_sec": interval, "rows": rows}
 
 
 def print_sync(args, folder, repo):
@@ -837,10 +1203,12 @@ def print_sync(args, folder, repo):
             raise ValueError("project mismatch")
         rows, routes, limits = proj.state.get("spaces", []), proj.routes, proj.limits()
         board = proj.board() if args.command == "sync-status" else None
+        code = _code_summary(folder, proj.state) if args.command == "sync-status" else None
     reset_deadline(22)
     if args.command == "sync-status":
         report, failed = xmsg_spaces.sync_status(board, rows, routes, limits, invoke_fn=invoke,
                                                  local_only=args.local_only)
+        report["auto_code_sync"] = code
     else:
         entries, failed = xmsg_spaces.sync_plan(rows, limits, invoke_fn=invoke, host=args.host,
                                                 manifest=args.manifest)
@@ -930,6 +1298,12 @@ def main():
     cfg.add_argument("--interval", type=int, default=None)
     cfg.add_argument("--wake", choices=("on", "off"), default=None)
     cfg.add_argument("--cooldown", type=int, default=None)
+    cfg.add_argument("--auto-code-sync", choices=xmsg_spaces.CODE_MODES, default=None,
+                     help="let watch copy committed work into refs/xmsg (never a fast-forward or push)")
+    cfg.add_argument("--code-sync-interval", type=int, default=None, metavar="SECONDS")
+    cfg.add_argument("--auto-mirror", choices=("on", "off"), default=None,
+                     help="let watch keep a read-only Mac copy of each server clone's uncommitted code")
+    cfg.add_argument("--mirror-interval", type=int, default=None, metavar="SECONDS")
     cfg.add_argument("--max-members", type=int)
     cfg.add_argument("--host-cap", action="append", default=[], metavar="HOST:N[:rw|ro]")
     cfg.add_argument("--deny-host", action="append", default=[], type=identifier)
@@ -966,6 +1340,33 @@ def main():
     state = commands.add_parser("sync-status")
     _add_common_flags(state)
     state.add_argument("--local-only", action="store_true", help="contact no remote machine")
+    state.add_argument("--json", action="store_true", help="the output is always JSON")
+
+    row = commands.add_parser("code-sync-row", help="one unattended pass over one space; started by watch")
+    _add_common_flags(row)
+    row.add_argument("--host", type=identifier, required=True)
+    row.add_argument("--space", required=True)
+    row.add_argument("--probe", action="store_true", help="only read the ref of the write that is not known")
+    row.add_argument("--held", help="leave the space alone while its two HEADs are still this pair")
+    mirror_row = commands.add_parser("mirror-row", help="one mirror pass over one space; started by watch")
+    mirror_row.add_argument("--host", type=identifier, required=True)
+    mirror_row.add_argument("--space", required=True)
+    _add_common_flags(mirror_row)
+    for child in (row, mirror_row):
+        child.add_argument("--state-dir", type=Path, required=True, help="the watcher's lock folder")
+        child.add_argument("--watch-gen", required=True)
+        child.add_argument("--watch-pid", type=int, required=True)
+
+    pull = commands.add_parser("mirror-pull", help="copy each server clone's uncommitted code to a read-only mirror")
+    _add_common_flags(pull)
+    pull.add_argument("--host", type=identifier)
+    pull.add_argument("--space", nargs="+")
+    pull.add_argument("--apply", action="store_true", help="write the mirror; without it only the listing is read")
+    shown = commands.add_parser("mirror-status")
+    _add_common_flags(shown)
+    for sub in (pull, shown):
+        sub.add_argument("--state-dir", type=Path)
+        sub.add_argument("--json", action="store_true", help="the output is always JSON")
 
     disc = commands.add_parser("space-discover")
     _add_common_flags(disc)
@@ -990,6 +1391,7 @@ def main():
     watch = commands.add_parser("watch")
     _add_common_flags(watch)
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--state-dir", type=Path, help="where the single-watcher lock lives")
 
     doc = commands.add_parser("doctor")
     _add_common_flags(doc)
@@ -1070,6 +1472,15 @@ def main():
         return
     if args.command == "sync-apply":
         run_apply(args, folder, repo)
+        return
+    if args.command == "code-sync-row":
+        run_code_row(args, folder, repo)
+        return
+    if args.command == "mirror-row":
+        run_mirror_row(args, folder, repo)
+        return
+    if args.command in ("mirror-pull", "mirror-status"):
+        run_mirror(args, folder, repo)
         return
     fd = open_lock(folder / "lock", DEADLINE)
     try:

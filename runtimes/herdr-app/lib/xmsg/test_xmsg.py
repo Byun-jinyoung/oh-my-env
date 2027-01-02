@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,10 @@ class ProjectTest(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.project = "alpha"
+        # A test watcher must never take, or wait on, the real account's single-watcher lock.
+        state_dir = patch.dict(os.environ, {"HERDR_XMSG_STATE_DIR": str(self.root / "watch-state")})
+        state_dir.start()
+        self.addCleanup(state_dir.stop)
 
     def cli(self, *args, error=None, env=None):
         result = subprocess.run([CLI, "--root", self.root, "--project", self.project, *args],
@@ -1741,6 +1746,16 @@ elif a[0] == "exec":
         subprocess.run(json.loads((here / "during-pack").read_text()), check=True, capture_output=True)
     if (here / ("down-" + host)).exists():
         sys.exit(1)
+    if (here / "lose-take").exists() and "take" in a:  # the receiver writes, the answer never arrives
+        import subprocess
+        cmd = a[a.index("--") + 1:]
+        subprocess.run([sys.executable, *cmd[1:]], input=sys.stdin.buffer.read(), capture_output=True, check=True,
+                       env=dict(os.environ, HOME=str(here.parent / ("home-" + host))))
+        sys.exit(0)
+    if (here / "hang").exists():
+        import time
+        (here / "hang.pid").write_text(str(os.getpid()))
+        time.sleep(60)
     cmd = a[a.index("--") + 1:]
     os.execvpe(sys.executable, [sys.executable, *cmd[1:]], dict(os.environ, HOME=str(here.parent / ("home-" + host))))
 else:
@@ -2407,7 +2422,7 @@ else:
 
         self.cli("config", "--host-cap", "gpu:4:ro")
         self.assertIn("read-only", self.apply(c, direction="mac-to-server", code=1))
-        self.assertEqual(self.apply(c)["status"], "planned")
+        self.assertEqual(self.apply(c)["status"], "same")  # the ref is already in place: still allowed from :ro
 
     def test_sync_apply_publishes_nothing_after_a_change_during_the_transfer(self):
         c = self._clones()
@@ -2534,6 +2549,440 @@ else:
         (c.bin / "hc.log").write_text("")
         self.assertIn("denied", self.apply(c, "--space", c.row["space"], code=1))
         self.assertEqual((c.bin / "hc.log").read_text(), "")
+
+    # --- unattended ref-only code sync (`watch`) ---
+
+    def _code_env(self, mode="server-to-mac"):
+        c = self._clones()
+        self._apply_env(c)
+        self.cli("config", "--auto-code-sync", mode)
+        c.ref = f"refs/xmsg/alpha/gpu/{c.row['space']}"
+        c.key = f"gpu/{c.row['space']}"
+        c.has_ref = lambda repo: subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", c.ref],
+                                                capture_output=True).returncode == 0
+        return c
+
+    def _watch_once(self, c):
+        res = subprocess.run([CLI, "--root", self.root, "--project", self.project, "watch", "--once"], env=c.env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout).get("code_sync", {}).get(self.project, {})
+
+    def _records(self):
+        return json.loads((self.root / self.project / "auto_code_sync.json").read_text())["rows"]
+
+    def _make_due(self, key="retry_at"):
+        path = self.root / self.project / "auto_code_sync.json"
+        data = json.loads(path.read_text())
+        for record in data["rows"].values():
+            record[key] = 0
+        path.write_text(json.dumps(data))
+
+    def test_sync_apply_ends_at_a_ref_already_in_place_but_ff_still_moves_the_branch(self):
+        c = self._clones()
+        self._apply_env(c)
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        new = c.commit(c.server, "a.txt")
+        self.assertEqual(self.apply(c, "--apply")["status"], "applied")
+        for flags in ((), ("--apply",)):
+            out = self.apply(c, *flags)
+            self.assertEqual((out["status"], out["ref_updated"], "bundle" in out), ("same", False, False))
+        self.assertEqual(c.git(c.mac, "rev-parse", "HEAD"), old)
+        (c.mac / ".gitignore").write_text("changed")  # a ref in place does not lift the clean-tree rule
+        self.assertEqual(self.apply(c, "--apply", code=1)["reasons"], ["mac_dirty"])
+        c.git(c.mac, "checkout", "-q", ".gitignore")
+        out = self.apply(c, "--apply", "--ff")
+        self.assertEqual((out["status"], out["ff_applied"]), ("applied", True))
+        self.assertEqual(c.git(c.mac, "rev-parse", "HEAD"), new)
+
+    def test_unattended_apply_requires_the_same_branch_and_a_receiver_that_is_behind(self):
+        c = self._clones()
+        c.commit(c.server, "a.txt")
+        row = dict(c.row, host="local", repo=str(c.server))
+
+        def run():
+            def invoke(command, *, data=None, limit=None):
+                return subprocess.run(command, input=data, capture_output=True, check=True, timeout=limit,
+                                      env=c.env).stdout
+
+            out = xmsg_spaces.sync_apply("alpha", row, direction="server-to-mac", apply=True, ff=False,
+                                         invoke_fn=invoke, publishing=contextlib.nullcontext, require_forward=True)
+            return out["status"], out["reasons"], out["ref_updated"]
+
+        c.git(c.mac, "checkout", "-qb", "topic")
+        self.assertEqual(run(), ("refused", ["branch_mismatch"], False))
+        c.git(c.mac, "checkout", "-q", "main")
+        c.commit(c.mac, "own.txt")
+        self.assertEqual(run(), ("refused", ["diverged"], False))
+
+    def test_code_policy_is_fail_closed_and_config_keeps_it(self):
+        self.assertEqual(xmsg_spaces.code_policy(None), ("off", 120))
+        for raw in ("on", {"auto_code_sync": True}, {"auto_code_sync": "mac-to-server"},
+                    {"code_sync_interval_sec": 29}, {"code_sync_interval_sec": 86401},
+                    {"code_sync_interval_sec": True}, {"code_sync_interval_sec": "120"}):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                xmsg_spaces.code_policy(raw)
+        self.cli("init-project", "--expect", "w1")
+        self.cli("config", "--auto-code-sync", "both", "--code-sync-interval", "30")
+        policy = self.cli("config", "--auto-sync", "on")["policy"]
+        self.assertEqual((policy["auto_code_sync"], policy["code_sync_interval_sec"]), ("both", 30))
+        self.assertNotIn("auto_code_sync", self.cli("board")["policy"])  # the frozen board contract
+        path = self.root / "alpha/project.json"
+        before = path.read_bytes()
+        self.cli("config", "--code-sync-interval", "29", error="code_sync_interval_sec")
+        self.assertEqual(path.read_bytes(), before)
+        self._edit_state_of("alpha", lambda st: st["policy"].update(auto_code_sync="yes"))
+        self.cli("config", "--auto-sync", "off", error="auto_code_sync")
+        self.assertIn("auto_code_sync", self.cli("sync-status", "--json")["auto_code_sync"]["error"])
+        res = subprocess.run([CLI, "--root", self.root, "watch", "--once"], capture_output=True, text=True, timeout=30)
+        self.assertIn("auto_code_sync", json.loads(res.stdout)["code_sync"]["alpha"]["error"])
+        self.cli("config", "--auto-code-sync", "off")
+        self.assertEqual(self.cli("sync-status")["auto_code_sync"], {"mode": "off", "interval_sec": 30, "rows": []})
+
+    def test_code_rows_leave_out_local_read_only_denied_and_unbound_spaces(self):
+        row = {"host": "gpu", "space": "s", "repo": "~/r", "mac_repo": "/m"}
+        rows = [row, dict(row, host="local"), dict(row, host="ro"), dict(row, host="no"), dict(row, repo=None)]
+        limits = merge_limits({"denied_hosts": ["no"],
+                               "hosts": {"ro": {"max_members": 2, "allow_write": False, "enabled": True}}})
+        self.assertEqual(xmsg_spaces.code_rows(rows, limits), [row])
+
+    def test_code_backoff_resets_on_success_or_a_new_head(self):
+        step, due = xmsg_spaces.next_record, xmsg_spaces.run_kind
+        refused = step(None, {"status": "refused", "heads": "a:b"}, 1000, 120)
+        self.assertEqual(refused["retry_at"], 1300)
+        self.assertIsNone(due(refused, 1119, 120))
+        self.assertEqual(due(refused, 1120, 120), (False, "a:b"))  # only the heads are compared
+        self.assertEqual(step(refused, {"status": "held"}, 1120, 120)["retry_at"], 1300)
+        self.assertEqual(due(refused, 1300, 120), (False, None))
+        record, delays = None, []
+        for _ in range(7):
+            record = step(record, {"status": "failed", "heads": "a:b"}, 0, 120)
+            delays.append(record["retry_at"])
+        self.assertEqual(delays, [60, 120, 240, 480, 960, 1800, 1800])
+        self.assertEqual(step(record, {"status": "failed", "heads": "c:b"}, 0, 120)["retry_at"], 60)
+        for status in ("applied", "same"):
+            self.assertEqual(step(record, {"status": status, "heads": "c:b"}, 0, 120)["failures"], 0)
+
+        unknown = step(None, {"status": "unknown"}, 0, 120)
+        self.assertIsNone(due(unknown, 59, 120))
+        self.assertEqual(due(unknown, 60, 120), (True, None))  # looks, never resends
+        still = step(unknown, {"status": "failed"}, 60, 120)
+        self.assertEqual((still["state"], still["retry_at"]), ("unknown", 180))
+        self.assertEqual(step(still, {"status": "reconciled"}, 180, 120)["state"], "reconciled")
+        for status in ("same", "refused", "skipped"):  # none of these says the ref of that write was read
+            self.assertEqual(step(still, {"status": status}, 180, 120)["state"], "unknown")
+        busy = step(dict(still, state="running"), {"status": "busy"}, 200, 120)
+        self.assertEqual((busy["state"], busy["retry_at"], due(busy, 201, 120)), ("unknown", 230, None))
+        self.assertEqual(due(dict(still, state="running"), 0, 120), (True, None))
+        paused = step(None, {"status": "clock_gap"}, 0, 120)
+        self.assertEqual((paused["state"], due(paused, 119, 120), due(paused, 120, 120)),
+                         ("clock_gap_paused", None, (True, None)))
+
+    def test_watch_copies_committed_work_into_the_xmsg_ref_only(self):
+        c = self._code_env()
+        old = c.git(c.mac, "rev-parse", "HEAD")
+        new = c.commit(c.server, "a.txt")
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "applied")
+        self.assertEqual((c.git(c.mac, "rev-parse", c.ref), c.git(c.mac, "rev-parse", "HEAD")), (new, old))
+        self.assertFalse((c.mac / "a.txt").exists())
+        self.assertEqual((self.root / "alpha/auto_code_sync.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self._watch_once(c), {})  # not due again yet
+        self._make_due()
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "same")
+        shown = self.cli("sync-status", env=c.env)["auto_code_sync"]
+        self.assertEqual((shown["mode"], shown["rows"][0]["state"], shown["rows"][0]["host"]),
+                         ("server-to-mac", "same", "gpu"))
+
+        (c.server / "loose").write_text("x")
+        c.commit(c.mac, "mine.txt")  # ahead on the Mac only: nothing to do in this mode
+        c.git(c.mac, "reset", "-q", "--hard", old)
+        self._make_due()
+        self.assertEqual(self._watch_once(c)[c.key], {"status": "refused", "reasons": ["server_untracked"]})
+        self.assertEqual(self._watch_once(c), {})
+        self._make_due("checked_at")
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "held")  # same heads: still backing off
+        newer = c.commit(c.server, "loose")
+        self._make_due("checked_at")
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "applied")
+        self.assertEqual(c.git(c.mac, "rev-parse", c.ref), newer)
+
+    def test_watch_sends_mac_commits_to_the_server_only_with_both(self):
+        c = self._code_env()
+        old = c.git(c.server, "rev-parse", "HEAD")
+        new = c.commit(c.mac, "mine.txt")
+        self.assertEqual(self._watch_once(c)[c.key], {"status": "skipped", "reasons": ["mac_ahead"]})
+        self.assertFalse(c.has_ref(c.server))
+        self.cli("config", "--auto-code-sync", "both")
+        self._make_due()
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "applied")
+        self.assertEqual((c.git(c.server, "rev-parse", c.ref), c.git(c.server, "rev-parse", "HEAD")), (new, old))
+        c.commit(c.server, "theirs.txt")
+        self._make_due()
+        out = self._watch_once(c)[c.key]
+        self.assertEqual(out["status"], "refused")
+        self.assertIn(out["reasons"][0], ("diverged", "unknown"))
+
+    def test_watch_never_touches_a_read_only_or_denied_host(self):
+        c = self._code_env("both")
+        c.commit(c.mac, "mine.txt")
+        for flags in (("--host-cap", "gpu:2:ro"), ("--deny-host", "gpu")):
+            self.cli("config", *flags)
+            (c.bin / "hc.log").write_text("")
+            self.assertEqual(self._watch_once(c), {})
+            self.assertEqual((c.bin / "hc.log").read_text(), "")
+        self.assertFalse(c.has_ref(c.server))
+
+    def test_watch_child_writes_nothing_after_a_policy_change_or_a_clock_gap(self):
+        c = self._code_env()
+        c.commit(c.server, "a.txt")
+        off = [str(CLI), "--root", str(self.root), "--project", "alpha", "config", "--auto-code-sync", "off"]
+        (c.bin / "during-pack").write_text(json.dumps(off))
+        out = self._watch_once(c)[c.key]
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("no longer a target", out["reasons"][0])
+        self.assertFalse(c.has_ref(c.mac))
+        (c.bin / "during-pack").unlink()
+        self.cli("config", "--auto-code-sync", "server-to-mac")
+
+
+    def _run_row(self, c, during=None, **changes):
+        """The watch child run inside this process, as a child of `watch_pid`; `during(command)` sees every call."""
+        state_dir = self.root.resolve() / "watch-state"
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        (state_dir / "watch_gen.json").write_text(json.dumps({"gen": "g1", "pid": os.getppid()}))
+        (state_dir / "watch_gen.json").chmod(0o600)
+        args = SimpleNamespace(**dict({"project": "alpha", "host": "gpu", "space": c.row["space"], "probe": False,
+                                       "held": None, "state_dir": state_dir, "watch_gen": "g1",
+                                       "watch_pid": os.getppid()}, **changes))
+        ns = runpy.run_path(str(CLI))
+        real, calls = ns["invoke"], []
+
+        def invoke(command, **kwargs):
+            out = real(command, **kwargs)
+            calls.extend(word for word in ("state", "pack", "take") if word in command)
+            if during:
+                during(calls)
+            return out
+
+        handlers = [signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT)]
+        try:
+            with patch.dict(os.environ, c.env), patch.dict(ns["run_code_row"].__globals__, {"invoke": invoke}), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                ns["run_code_row"](args, self.root / "alpha", None)
+        finally:
+            for number, handler in zip((signal.SIGTERM, signal.SIGINT), handlers):
+                signal.signal(number, handler)
+        return json.loads(printed.getvalue()), calls
+
+    def test_watch_child_stops_when_the_clock_jumps_while_the_sender_is_read_again(self):
+        c = self._code_env()
+        c.commit(c.server, "a.txt")
+        slept, real_time = [0], time.time
+
+        def sleep_during_the_second_look(calls):
+            if calls[-1:] == ["state"] and "pack" in calls:  # unchanged(): the last query before the write
+                slept[0] = 60
+
+        with patch("time.time", lambda: real_time() + slept[0]):
+            out, calls = self._run_row(c, sleep_during_the_second_look)
+        self.assertEqual((out["status"], "pack" in calls, "take" in calls), ("clock_gap", True, False))
+        self.assertFalse(c.has_ref(c.mac))
+
+    def test_watch_child_of_a_dead_or_replaced_watch_publishes_nothing_and_never_runs_twice(self):
+        c = self._code_env()
+        c.commit(c.server, "a.txt")
+        for changes in ({"watch_gen": "older"}, {"watch_pid": 1}):
+            with self.subTest(changes=changes):
+                out, calls = self._run_row(c, **changes)
+                self.assertEqual((out["status"], "take" in calls), ("failed", False))
+                self.assertIn("watch that started this copy is gone", out["reasons"][0])
+        self.assertFalse(c.has_ref(c.mac))
+
+        state_dir = self.root.resolve() / "watch-state"
+        other = os.open(state_dir / "code_sync.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(other, 0o600)
+            fcntl.flock(other, fcntl.LOCK_EX)  # an orphaned child still running
+            (c.bin / "hc.log").write_text("")
+            out, calls = self._run_row(c)
+            self.assertEqual((out["status"], calls, (c.bin / "hc.log").read_text()), ("busy", [], ""))
+            self.assertEqual(self._watch_once(c)[c.key]["status"], "busy")
+        finally:
+            os.close(other)
+        self.assertFalse(c.has_ref(c.mac))
+        self.assertEqual(self._run_row(c)[0]["status"], "applied")
+
+    def test_watch_releases_an_unknown_write_only_after_reading_its_ref_where_it_was_sent(self):
+        c = self._code_env("both")
+        old = c.git(c.server, "rev-parse", "HEAD")
+        new = c.commit(c.mac, "mine.txt")
+        (c.bin / "lose-take").write_text("")
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "unknown")
+        (c.bin / "lose-take").unlink()
+        intent = self._records()[c.key]["intent"]
+        self.assertEqual((intent["direction"], intent["receiver"], intent["ref"], intent["new"]),
+                         ("mac-to-server", ["gpu", c.row["repo"]], c.ref, new))
+        self.assertEqual(c.git(c.server, "rev-parse", c.ref), new)  # it did arrive
+
+        c.git(c.mac, "reset", "-q", "--hard", old)  # both HEADs equal now: comparing them would say "same"
+        (c.bin / "down-gpu").write_text("")
+        self._make_due()
+        self.assertEqual(self._watch_once(c)[c.key], {"status": "failed", "reasons": ["receiver:unreachable"]})
+        record = self._records()[c.key]
+        self.assertEqual((record["state"], record["intent"]["new"]), ("unknown", new))
+        (c.bin / "down-gpu").unlink()
+        c.commit(c.server, "theirs.txt")  # the direction has turned round: the old receiver is still the one read
+        (c.bin / "hc.log").write_text("")
+        self._make_due()
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "applied")
+        self.assertEqual(len((c.bin / "hc.log").read_text().splitlines()), 1)
+        record = self._records()[c.key]
+        self.assertEqual((record["state"], "intent" in record), ("applied", False))
+
+    def test_watch_keeps_a_write_unsettled_while_its_ref_cannot_be_read(self):
+        c = self._code_env("both")
+        old = c.git(c.server, "rev-parse", "HEAD")
+        new = c.commit(c.mac, "mine.txt")
+        (c.bin / "lose-take").write_text("")
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "unknown")
+        (c.bin / "lose-take").unlink()
+        c.git(c.mac, "reset", "-q", "--hard", old)
+
+        # A git that fails fatally on the ref lookup, then a ref file git silently reports as absent.
+        fake, marker = c.bin / "git", c.bin / "fail-ref"
+        fake.write_text(f"""#!/bin/sh
+if [ -e "{marker}" ]; then case "$*" in *"--verify {c.ref}"*) exit 128;; esac; fi
+exec "{shutil.which('git')}" "$@"
+""")
+        fake.chmod(0o700)
+        loose = c.server / ".git" / c.ref
+        for broken, mend in ((lambda: marker.write_text(""), marker.unlink),
+                             (lambda: loose.chmod(0), lambda: loose.chmod(0o644))):
+            broken()
+            self._make_due()
+            self.assertEqual(self._watch_once(c)[c.key],
+                             {"status": "failed", "reasons": ["receiver:ref_unreadable"]})
+            record = self._records()[c.key]
+            self.assertEqual((record["state"], record["intent"]["new"]), ("unknown", new))
+            mend()
+        self._make_due()
+        self.assertEqual(self._watch_once(c)[c.key]["status"], "applied")
+        self.assertNotIn("intent", self._records()[c.key])
+
+    def test_sync_apply_takes_only_a_truly_missing_ref_as_absent(self):
+        c = self._clones()
+        self._apply_env(c)
+        new = c.commit(c.server, "a.txt")
+        loose = c.mac / ".git/refs/xmsg/alpha/gpu" / c.row["space"]
+        loose.parent.mkdir(parents=True)
+        loose.write_text("garbage\n")
+        self.assertEqual(self.apply(c, "--apply", code=1)["reasons"], ["mac:ref_unreadable"])
+        loose.unlink()
+        loose.mkdir()  # an empty folder left at the name is no ref
+        self.assertEqual(self.apply(c, "--apply")["status"], "applied")
+        self.assertEqual(loose.read_text().strip(), new)
+
+    def test_code_sync_keeps_one_child_and_stops_it_on_a_clock_gap_or_timeout(self):
+        folder = self.root.resolve() / "state"
+        folder.mkdir(mode=0o700)
+        clocks, asked = [0.0, 1000.0], []
+        answer = ["import time; time.sleep(60)"]
+        rows = [{"host": "gpu", "space": "a"}, {"host": "gpu", "space": "b"}]
+
+        def command(target, row, probe, held):
+            asked.append((row["space"], probe))
+            return [sys.executable, "-c", answer[0]]
+
+        code = xmsg_spaces.CodeSync(
+            lambda: [{"project": "alpha", "folder": folder, "repo": None, "interval": 120, "rows": rows}],
+            command, now=lambda: clocks[1], mono=lambda: clocks[0])
+        self.addCleanup(code.close)
+
+        def state(space):
+            return xmsg_spaces.load_code_state(folder)["rows"][f"gpu/{space}"]["state"]
+
+        def advance(mono, wall):
+            clocks[0] += mono
+            clocks[1] += wall
+            code.tick()
+
+        code.tick()
+        first = code.child["process"]
+        code.tick()
+        self.assertEqual((asked, code.busy("alpha"), code.busy("beta")), ([("a", False)], True, False))
+        advance(1, 100)  # asleep: the wall clock ran, the monotonic clock did not
+        self.assertIsNotNone(first.poll())
+        self.assertEqual((state("a"), code.child), ("clock_gap_paused", None))  # nothing new in that tick
+        advance(1, 1)
+        self.assertEqual(asked[-1], ("b", False))
+        second = code.child["process"]
+        answer[0] = "import json; print(json.dumps(dict(status='reconciled', reasons=[])))"
+        advance(131, 131)
+        self.assertIsNotNone(second.poll())
+        self.assertEqual(state("b"), "unknown")
+        self.assertEqual(asked[-1], ("a", True))  # the paused row is due again: reconciled by looking, not resending
+        code.child["process"].wait(20)
+        code.tick()
+        self.assertEqual((state("a"), code.child), ("reconciled", None))
+        answer[0] = "pass"  # dies without an answer
+        clocks[0] += 200
+        clocks[1] += 200
+        code.tick()
+        code.child["process"].wait(20)
+        space = code.child["key"].rpartition("/")[2]
+        code.close()
+        self.assertEqual(state(space), "unknown")
+
+    def test_watch_is_single_and_a_busy_project_never_delays_the_loop(self):
+        self.cli("init-project", "--expect", "w1")
+        ns = runpy.run_path(str(CLI))
+        state_dir = self.root / "watch-state"
+        state_dir.mkdir(mode=0o700)
+        held = os.open(state_dir / "watch.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(held, 0o600)
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.cli("watch", "--once", error="already running")
+        finally:
+            os.close(held)
+        self.cli("watch", "--once")
+        args = SimpleNamespace(repo=None, project="alpha", root=self.root, once=True)
+        project = os.open(self.root / "alpha/lock", os.O_RDWR)
+        try:
+            fcntl.flock(project, fcntl.LOCK_EX)
+            began = time.monotonic()
+            with patch.object(xmsg_spaces.CodeSync, "busy", return_value=True):
+                out = ns["run_watch"](args)
+        finally:
+            os.close(project)
+        self.assertEqual(out["results"], {"alpha": {"skipped": "code_sync_busy"}})
+        self.assertLess(time.monotonic() - began, 10)
+
+    def test_stopping_watch_ends_the_child_and_its_calls(self):
+        c = self._code_env()
+        c.commit(c.server, "a.txt")
+        (c.bin / "hang").write_text("")
+        watch = subprocess.Popen([CLI, "--root", self.root, "--project", "alpha", "watch"], env=c.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(watch.kill)
+        deadline = time.monotonic() + 20
+        while not (c.bin / "hang.pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self._records()[c.key]["state"], "running")
+        called = int((c.bin / "hang.pid").read_text())
+        watch.send_signal(signal.SIGTERM)
+        out, err = watch.communicate(timeout=20)
+        self.assertEqual((watch.returncode, json.loads(out)), (0, {"stopped": True}), err)
+        self.assertEqual(self._records()[c.key]["state"], "unknown")
+        for _ in range(100):
+            try:
+                os.kill(called, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the child's hc call outlived the watch")
+        self.assertFalse(c.has_ref(c.mac))
 
 
 if __name__ == "__main__":

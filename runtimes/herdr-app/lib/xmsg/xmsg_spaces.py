@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 
 from mailbox_io import private, read, save
 from xmsg_store import check_state_parents, default_root, host_block, host_rule, list_projects, open_lock
@@ -413,12 +416,31 @@ def must_be(head, report, expected, branch, origin):
         stop("not_clean")
 
 
+def ref_value(ref):
+    # "" only for a ref known to be absent. git also says "no such ref" (rc 1) for a loose ref it cannot open or
+    # parse, so the file has to be missing too.
+    found = git("rev-parse", "-q", "--verify", ref)
+    if found.returncode == 0:
+        return found.stdout.decode("ascii", "replace").strip()
+    where = git("rev-parse", "--git-path", ref)
+    if found.returncode == 1 and not where.returncode:
+        try:
+            info = os.lstat(os.path.join(repo, where.stdout.decode("utf-8", "surrogateescape").rstrip("\n")))
+        except FileNotFoundError:
+            return ""
+        except OSError:
+            info = None
+        if info and stat.S_ISDIR(info.st_mode):  # a folder is not a ref; git clears an empty one on update
+            return ""
+    stop("ref_unreadable")
+
+
 def state(ref, sender_head):
     head, report = open_repo(sys.argv[2])
     if ref:
         if git("check-ref-format", ref).returncode:
             stop("bad_ref")
-        report["ref"] = text("rev-parse", "-q", "--verify", ref) or ""
+        report["ref"] = ref_value(ref)
         report["contains"] = ancestor(sender_head, head)
         report["behind"] = ancestor(head, sender_head)
         report["held"] = held_by_a_ref(sender_head)
@@ -888,10 +910,12 @@ class _Refused(Exception):
         self.status, self.reasons = status, list(reasons)
 
 
-def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing):
+def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing, require_forward=False):
     """Copy the sender's new commits into refs/xmsg/<project>/<host>/<space> of the receiver; with ff, then
     fast-forward the Mac clone. Without apply nothing is written anywhere. `publishing()` is a context that
-    re-reads the project and holds its lock while the receiver is changed."""
+    re-reads the project and holds its lock while the receiver is changed. `require_forward` (unattended sync)
+    also refuses another branch and a receiver HEAD that is not behind the sender's. What `publishing()` yields,
+    if anything, is called with the write about to happen, after every other check; it raises to stop it."""
     server, mac = (row["host"], row["repo"]), ("local", row["mac_repo"])
     to_mac = direction == "server-to-mac"
     sender, receiver = (server, mac) if to_mac else (mac, server)
@@ -930,11 +954,14 @@ def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing):
         target = state(sides[1], receiver, ref, source["head"])
         reasons = [] if source["origin"] and source["origin"] == target["origin"] else ["other_origin"]
         reasons += unclean(zip(sides, (source, target)))
+        if require_forward and not (source["branch"] and source["branch"] == target["branch"]):
+            reasons.append("branch_mismatch")
         if reasons:
             raise _Refused("refused", *reasons)
         result["head"] = {sides[0]: source["head"], sides[1]: target["head"]}
         result["ignored_untracked"] = {sides[0]: source.get("ignored_untracked"), sides[1]: target.get("ignored_untracked")}
-        if target["contains"]:
+        # Without ff the ref is all there is to write, so a ref already at the sender's HEAD ends here.
+        if target["contains"] or (not ff and target["ref"] == source["head"]):
             result["status"] = "same"
             return result
 
@@ -960,6 +987,8 @@ def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing):
                 raise _Refused("failed", f"{sides[0]}:bad_base")
             if header["reasons"]:
                 raise _Refused("refused", *header["reasons"])
+        if require_forward and not header["fast_forward"]:
+            raise _Refused("refused", "diverged")
         if ff:
             branch_ok = bool(source["branch"]) and source["branch"] == target["branch"]
             result["ff_reasons"] = [*([] if branch_ok else ["branch_mismatch"]),
@@ -976,8 +1005,11 @@ def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing):
                      if line.startswith(b"-")]
             if named != header["bases"]:
                 raise _Refused("failed", f"{sides[0]}:bad_base")
-        with publishing():
+        with publishing() as before_write:
             unchanged()
+            if before_write:  # last, because reading the sender again can take long enough for the machine to sleep
+                before_write({"direction": direction, "receiver": list(receiver), "ref": ref, "old": target["ref"],
+                              "new": source["head"], "binding": row})
             writing = True
             call(sides[1], receiver, "take", [ref, *pinned(target), source["head"], target["ref"], str(len(bundle)),
                                               header["sha256"], header["samples"]["digest"]], data=bundle, check=_done)
@@ -997,3 +1029,290 @@ def sync_apply(project_id, row, *, direction, apply, ff, invoke_fn, publishing):
     except _Refused as refused:
         result.update(status=refused.status, reasons=refused.reasons)
     return result
+
+
+# Unattended ref-only copies, run by `herdr-xmsg watch`: one `code-sync-row` child at a time, never --ff or a push.
+CODE_MODES = ("off", "server-to-mac", "both")
+CODE_KEYS = ("auto_code_sync", "code_sync_interval_sec")
+CODE_INTERVAL_S, CODE_INTERVAL_MIN_S, CODE_INTERVAL_MAX_S = 120, 30, 86400
+CODE_STATE = "auto_code_sync.json"
+CLOCK_GAP_S = 30
+CHILD_TIMEOUT_S = 130
+REFUSED_RETRY_S = 300
+FAILED_RETRY_S, FAILED_RETRY_MAX_S = 60, 1800
+UNSETTLED = ("running", "unknown", "clock_gap_paused")  # a write may or may not have happened: look before sending
+BUSY_RETRY_S = 30
+CHILD_STATUSES = ("applied", "same", "reconciled", "skipped", "held", "busy", "refused", "failed", "unknown",
+                  "clock_gap")
+
+
+class ClockGap(Exception):
+    """The machine slept or its clock jumped while a transfer was running."""
+
+
+def code_policy(raw):
+    """(mode, interval) of a stored project policy; anything but the known values raises (fail closed)."""
+    raw = {} if raw is None else raw
+    if not isinstance(raw, dict):
+        raise ValueError("invalid policy")
+    mode = raw.get("auto_code_sync", "off")
+    interval = raw.get("code_sync_interval_sec", CODE_INTERVAL_S)
+    if mode not in CODE_MODES:
+        raise ValueError("invalid policy.auto_code_sync (off, server-to-mac or both)")
+    if type(interval) is not int or not CODE_INTERVAL_MIN_S <= interval <= CODE_INTERVAL_MAX_S:
+        raise ValueError(f"invalid policy.code_sync_interval_sec ({CODE_INTERVAL_MIN_S}..{CODE_INTERVAL_MAX_S})")
+    return mode, interval
+
+
+def code_rows(rows, limits):
+    """The bound spaces unattended sync may touch: a remote host that is allowed and writable, with both clones."""
+    return [row for row in rows if row["host"] != "local" and row.get("repo") and row.get("mac_repo")
+            and not host_block(limits, row["host"]) and host_rule(limits, row["host"])["allow_write"]]
+
+
+def clock_gap(before, after):
+    """True when wall and monotonic time drifted apart between two (monotonic, wall) readings."""
+    return abs((after[1] - before[1]) - (after[0] - before[0])) > CLOCK_GAP_S
+
+
+def sync_row(project_id, row, mode, limits, *, held, invoke_fn, publishing):
+    """One pass over one bound space: compare the clones, then copy from the one that is ahead. A head pair equal
+    to `held` (the last refusal or failure) is left alone. `publishing(direction)` is the context sync_apply
+    publishes under."""
+    entries, failed = sync_plan([row], limits, invoke_fn=invoke_fn)
+    entry = entries[0]
+    heads = entry.get("head")
+    summary = {"heads": f"{heads['server']}:{heads['mac']}" if heads else None, "direction": None, "reasons": []}
+    if held and summary["heads"] == held:
+        return dict(summary, status="held")
+    if failed:
+        return dict(summary, status="failed", reasons=entry["reasons"])
+    if entry["state"] == "same":
+        return dict(summary, status="same")
+    direction = {"server_ahead": "server-to-mac", "mac_ahead": "mac-to-server"}.get(entry["state"])
+    if direction == "mac-to-server" and mode != "both":
+        return dict(summary, status="skipped", reasons=["mac_ahead"])
+    if not entry["eligible"]:
+        return dict(summary, status="refused", reasons=entry["reasons"])
+    result = sync_apply(project_id, row, direction=direction, apply=True, ff=False, invoke_fn=invoke_fn,
+                        publishing=lambda: publishing(direction), require_forward=True)
+    return dict(summary, direction=direction, status=result["status"], reasons=result["reasons"])
+
+
+def reconcile(intent, limits, *, invoke_fn):
+    """Settle a write whose outcome is not known by reading its ref where it was sent, whatever the clones or the
+    binding look like now. `intent` is None when no write was ever about to happen."""
+    summary = {"heads": None, "direction": None, "reasons": []}
+    if not intent:  # it is recorded before every write, so nothing was sent
+        return dict(summary, status="reconciled", reasons=["nothing_sent"])
+    host, repo = intent["receiver"]
+    summary["direction"] = intent["direction"]
+    blocked = host != "local" and host_block(limits, host)
+    if blocked:
+        return dict(summary, status="failed", reasons=[blocked])
+    try:
+        answer = _apply_call((host, repo), "state", [intent["ref"], intent["new"]], invoke_fn)[0]
+        if "error" in answer:
+            return dict(summary, status="failed", reasons=[f"receiver:{answer['error']}"])
+        if not _well_formed_state(answer, True):
+            raise ValueError("unexpected answer")
+    except ValueError:
+        return dict(summary, status="failed", reasons=["receiver:bad_answer"])
+    except QUERY_ERRORS:
+        return dict(summary, status="failed", reasons=["receiver:unreachable"])
+    arrived = answer["ref"] == intent["new"] or answer["contains"]
+    return dict(summary, status="applied" if arrived else "reconciled")
+
+
+def load_code_state(folder):
+    data = read(folder / CODE_STATE, {"v": 1, "rows": {}})
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, dict) or not all(
+            isinstance(r, dict) and isinstance(r.get("intent", {}), dict)
+            and all(isinstance(r.get(k, 0), (int, float)) for k in ("at", "checked_at", "retry_at", "failures"))
+            for r in rows.values()):
+        raise ValueError(f"invalid {CODE_STATE}")
+    return data
+
+
+def update_code_row(folder, key, change):
+    """Replace one row of the state file by change(row or None). The watch and its child both write it."""
+    lock = open_lock(folder / "auto_code_sync.lock", time.monotonic() + 5)
+    try:
+        data = load_code_state(folder)
+        data["rows"][key] = change(data["rows"].get(key))
+        save(folder / CODE_STATE, data)
+    finally:
+        os.close(lock)
+
+
+def run_kind(record, now, interval):
+    """None when nothing is due, else (probe, held head pair) for the next child."""
+    if not record:
+        return False, None
+    state = record.get("state")
+    if state == "running":  # no child is running when this is asked: the watch stopped before it saw the result
+        return True, None
+    if now >= record.get("retry_at", 0):
+        return state in UNSETTLED, None
+    # While backing off, a new commit on either side ends the wait: look at the heads once per interval.
+    if state in ("refused", "failed") and record.get("heads") and now >= record.get("checked_at", 0) + interval:
+        return False, record["heads"]
+    return None
+
+
+def next_record(old, summary, now, interval):
+    """The stored outcome of one child and when the next one is due (wall clock)."""
+    old, status = old or {}, summary["status"]
+    if status == "held":
+        return dict(old, checked_at=now)
+    if status == "busy":  # an earlier child is still running: this one did nothing
+        state = "unknown" if old.get("state") == "running" else old.get("state", "waiting")
+        return dict(old, state=state, checked_at=now, retry_at=now + BUSY_RETRY_S)
+    heads = summary.get("heads")
+    unsettled = old.get("state") in UNSETTLED
+    if status == "clock_gap":
+        state = "clock_gap_paused"
+    elif unsettled and status not in ("applied", "reconciled"):  # its ref was not read, so it is still not known
+        state = "clock_gap_paused" if old["state"] == "clock_gap_paused" else "unknown"
+    else:
+        state = status
+    failures = 0
+    if status in ("failed", "unknown"):
+        failures = 1 if heads and heads != old.get("heads") else old.get("failures", 0) + 1
+    if failures:
+        delay = min(FAILED_RETRY_S * 2 ** min(failures - 1, 10), FAILED_RETRY_MAX_S)
+    else:
+        delay = REFUSED_RETRY_S if status == "refused" else interval
+    return {"state": state, "direction": summary.get("direction"), "reasons": list(summary.get("reasons") or [])[:8],
+            "heads": heads or old.get("heads"), "failures": failures, "at": now, "checked_at": now,
+            "retry_at": now + delay}
+
+
+def _signal_group(process, signum):
+    try:
+        os.killpg(process.pid, signum)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class CodeSync:
+    """At most one child at a time, started and polled from the watch loop; never a thread.
+
+    `targets()` gives {project, folder, repo, interval, rows} or {project, error} for each project that has
+    unattended code sync on; `command(target, row, probe, held)` is the child's argv."""
+
+    def __init__(self, targets, command, *, now=time.time, mono=time.monotonic):
+        self.targets, self.command, self.now, self.mono = targets, command, now, mono
+        self.child, self.ran, self.results = None, set(), {}
+        self.seen = (mono(), now())
+
+    def busy(self, project):
+        return self.child is not None and self.child["project"] == project
+
+    def tick(self, *, once=False, start=True):
+        """Collect or stop the child, then start the next one that is due. `once` runs each row at most once;
+        `start=False` only looks after the running child."""
+        reading = (self.mono(), self.now())
+        gap, self.seen = clock_gap(self.seen, reading), reading
+        if self.child:
+            if self.child["process"].poll() is not None:
+                self._finish()
+            elif gap:
+                self._abort("clock_gap", "clock_gap")
+            elif reading[0] - self.child["started"] > CHILD_TIMEOUT_S:
+                self._abort("unknown", "child_timeout")
+        if start and not gap and not self.child:
+            self._start(once)
+
+    def interrupt(self):
+        """Safe in a signal handler: ask the child to stop its own calls and exit."""
+        if self.child:
+            _signal_group(self.child["process"], signal.SIGTERM)
+
+    def close(self):
+        if self.child:
+            if self.child["process"].poll() is not None:
+                self._finish()
+            else:
+                self._abort("unknown", "watch_stopped")
+
+    def _start(self, once):
+        due = []
+        try:
+            targets = self.targets()
+        except (OSError, ValueError) as exc:
+            self.results["(projects)"] = {"error": str(exc)}
+            return
+        for target in targets:
+            name = target["project"]
+            try:
+                if "error" in target:
+                    raise ValueError(target["error"])
+                records = load_code_state(target["folder"])["rows"]
+            except (OSError, ValueError) as exc:
+                self.results[name] = {"error": str(exc)}
+                continue
+            for row in target["rows"]:
+                key = f"{row['host']}/{row['space']}"
+                if once and (name, key) in self.ran:
+                    continue
+                record = records.get(key)
+                kind = run_kind(record, self.now(), target["interval"])
+                if kind:
+                    due.append(((record or {}).get("at", 0), name, key, target, row, record, kind))
+        if not due:
+            return
+        _, name, key, target, row, record, (probe, held) = min(due, key=lambda item: item[:3])
+        self.ran.add((name, key))
+        output = tempfile.TemporaryFile()
+        try:
+            # Recorded before the child exists: a watch that dies now finds "running" and looks before sending.
+            update_code_row(target["folder"], key, lambda stored: dict(stored or {}, state="running"))
+            process = subprocess.Popen(self.command(target, row, probe, held), stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
+        except (OSError, ValueError) as exc:
+            output.close()
+            self.results[name] = {"error": str(exc)}
+            return
+        self.child = {"process": process, "output": output, "project": name, "key": key, "record": record,
+                      "folder": target["folder"], "interval": target["interval"], "started": self.mono()}
+
+    def _finish(self):
+        self.child["output"].seek(0)
+        try:
+            summary = json.loads(self.child["output"].read())
+            if not isinstance(summary, dict) or summary.get("status") not in CHILD_STATUSES:
+                raise ValueError("unexpected answer")
+        except ValueError:  # it died without saying whether it wrote
+            summary = {"status": "unknown", "reasons": ["child_no_answer"]}
+        self._settle(summary)
+
+    def _abort(self, status, reason):
+        process = self.child["process"]
+        _signal_group(process, signal.SIGTERM)  # its hc and git calls have groups of their own; it ends them
+        try:
+            process.wait(3)
+        except subprocess.TimeoutExpired:
+            _signal_group(process, signal.SIGKILL)
+            process.wait()
+        self._settle({"status": status, "reasons": [reason]})
+
+    def _settle(self, summary):
+        child, self.child = self.child, None
+        child["output"].close()
+        outcome = {"status": summary["status"], "reasons": summary.get("reasons") or []}
+
+        def settled(stored):
+            record = next_record(child["record"], summary, self.now(), child["interval"])
+            intent = (stored or {}).get("intent")  # the child wrote it; it stays until the outcome is known
+            record.pop("intent", None)
+            if intent and (record.get("state") in UNSETTLED or summary["status"] == "busy"):
+                record["intent"] = intent
+            return record
+
+        try:
+            update_code_row(child["folder"], child["key"], settled)
+        except (OSError, ValueError) as exc:  # the record stays "running", so the next look writes nothing
+            outcome = {"status": "unknown", "reasons": [str(exc)]}
+        self.results.setdefault(child["project"], {})[child["key"]] = outcome
