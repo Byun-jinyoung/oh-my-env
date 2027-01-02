@@ -143,10 +143,16 @@ and listed under `conflicts`; the limits are 2 MiB a file and 1000 files or
 50 MiB a space; secrets are filtered by file name only, so a key written inside
 an allowed file is copied. A full mirror does not take a change that both removes
 and adds files: move your edits out, delete that space's folder under `mirrors/`
-and pull again. After sleep or a lost answer a copy shows `clock_gap_paused` or
-`unknown`, and nothing is resent until the other clone has been read again.
-`watch` and `mirror-pull --apply` refuse a state folder inside a git, Syncthing
-or Obsidian folder.
+and pull again. `watch` and `mirror-pull --apply` refuse a state folder inside a
+git, Syncthing or Obsidian folder.
+
+Sleep and lost answers differ between the two. Only the ref copy
+(`--auto-code-sync`) holds back: a space in `clock_gap_paused` or `unknown`
+(see `sync-status`) is only checked until the intended ref has been read on its
+receiver, and nothing is resent before that. The mirror only reads the server,
+so it holds nothing back: after a `clock_gap` it tries again on the next
+interval, and a failed or unanswered pass is an `error`, retried after 60 s
+doubling to 1800 s (or after the interval, if that is longer).
 
 ## Remote Peer (`herdr-xmsg-peer`)
 
